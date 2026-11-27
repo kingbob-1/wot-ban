@@ -190,6 +190,16 @@ class ThemePalette:
     group_green_text: str = ""
     group_red_bg: str = ""
     group_red_text: str = ""
+    # 「对局中」左右双队面板（src/ui/live_teams.py）：队伍归属色（我方固定绿 / 敌方固定红）。
+    # 昵称列整格队伍底色；队头 / 卡片边框 / 队头文字各一套（浅深主题各一版，只增不改既有 key）。
+    team_own_bg: str = ""
+    team_own_header_bg: str = ""
+    team_own_border: str = ""
+    team_own_text: str = ""
+    team_enemy_bg: str = ""
+    team_enemy_header_bg: str = ""
+    team_enemy_border: str = ""
+    team_enemy_text: str = ""
     # 选中行半透明叠加（0-255）与叠加色
     selection_overlay_alpha: int = 46
     selection_overlay_color: str = COLOR_ACCENT
@@ -277,6 +287,15 @@ LIGHT_PALETTE = ThemePalette(
     group_green_text="#166534",
     group_red_bg="#fdecec",
     group_red_text="#991b1b",
+    # 「对局中」双队面板：我方绿 / 敌方红（WCAG 对比度实测 ≥4.5，见侦查报告 §2.8）。
+    team_own_bg="#e6f7ec",
+    team_own_header_bg="#cdeedd",
+    team_own_border="#7cc99a",
+    team_own_text="#14532d",
+    team_enemy_bg="#fdeaea",
+    team_enemy_header_bg="#f9d4d4",
+    team_enemy_border="#e88b8b",
+    team_enemy_text="#7f1d1d",
     selection_overlay_alpha=46,
     selection_overlay_color=COLOR_ACCENT,
     badges={
@@ -369,6 +388,15 @@ DARK_PALETTE = ThemePalette(
     group_green_text="#86efac",
     group_red_bg="#351418",
     group_red_text="#fca5a5",
+    # 「对局中」双队面板：深色系队伍归属色（昵称列底色 / 队头 / 边框 / 文字）。
+    team_own_bg="#0d2b1e",
+    team_own_header_bg="#123a28",
+    team_own_border="#2f7a54",
+    team_own_text="#86efac",
+    team_enemy_bg="#2e1417",
+    team_enemy_header_bg="#3d1a1e",
+    team_enemy_border="#8f3a3a",
+    team_enemy_text="#fca5a5",
     selection_overlay_alpha=64,
     selection_overlay_color="#60a5fa",
     badges={
@@ -672,6 +700,96 @@ QToolTip {
     color: %(tooltip_text)s;
     border: none;
     padding: 5px 8px;
+}
+/* ---- 「对局中」左右双队 7 列面板（src/ui/live_teams.py；只影响新页面，录像页零变化）----
+   队伍卡 / 队头（我方绿、敌方红；颜色语义固定，与游戏内阵营红绿无关）/ 7 列表格 /
+   密度三档字号（字号由 live_teams 按块宽动态设置 density 动态属性后 unpolish/polish）。 */
+QFrame#TeamCard {
+    background: %(card_bg)s;
+    border: 1px solid %(card_border)s;
+    border-radius: 8px;
+}
+QFrame#TeamHeader {
+    border-bottom: 1px solid %(card_border)s;
+    border-top-left-radius: 7px;
+    border-top-right-radius: 7px;
+}
+QFrame#TeamHeader[team="own"] {
+    background: %(team_own_header_bg)s;
+    border-bottom: 1px solid %(team_own_border)s;
+}
+QFrame#TeamHeader[team="enemy"] {
+    background: %(team_enemy_header_bg)s;
+    border-bottom: 1px solid %(team_enemy_border)s;
+}
+QLabel#TeamTitle {
+    font-size: 11pt;
+    font-weight: 700;
+}
+QLabel#TeamTitle[team="own"] {
+    color: %(team_own_text)s;
+}
+QLabel#TeamTitle[team="enemy"] {
+    color: %(team_enemy_text)s;
+}
+QLabel#TeamMeta {
+    color: %(window_text)s;
+    font-size: 9pt;
+}
+QLabel#TeamPlaceholder {
+    color: %(muted)s;
+    font-size: 11pt;
+}
+QLabel#LiveSummary {
+    color: %(window_text)s;
+    font-size: 9pt;
+}
+QFrame#LiveFilterBar {
+    background: transparent;
+    border: none;
+}
+QTableView#TeamTable {
+    background: %(table_bg)s;
+    alternate-background-color: %(table_alt_bg)s;
+    border: none;
+    gridline-color: %(table_grid)s;
+    selection-background-color: transparent;
+}
+QTableView#TeamTable QHeaderView::section {
+    background: %(header_section_bg)s;
+    color: %(header_section_text)s;
+    border: none;
+    border-right: 1px solid %(table_grid)s;
+    border-bottom: 1px solid %(header_border)s;
+    padding: 2px 4px;
+    font-weight: 600;
+}
+QTableView#TeamTable[density="compact"] {
+    font-size: 9.5pt;
+}
+QTableView#TeamTable[density="normal"] {
+    font-size: 11pt;
+}
+QTableView#TeamTable[density="large"] {
+    font-size: 12.5pt;
+}
+QTableView#TeamTable[density="compact"] QHeaderView {
+    font-size: 9.5pt;
+}
+QTableView#TeamTable[density="normal"] QHeaderView {
+    font-size: 11pt;
+}
+QTableView#TeamTable[density="large"] QHeaderView {
+    font-size: 12.5pt;
+}
+QTableView#TeamTable[density="compact"] QHeaderView::section {
+    font-size: 9.5pt;
+}
+QTableView#TeamTable[density="normal"] QHeaderView::section {
+    font-size: 11pt;
+}
+QTableView#TeamTable[density="large"] QHeaderView::section {
+    font-size: 12.5pt;
 }
 %(extra_qss)s"""
 

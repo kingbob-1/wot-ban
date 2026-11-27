@@ -379,11 +379,11 @@ class MainWindow(QMainWindow):
         self.theme_combo.setCurrentIndex(max(0, current_index))
         self.theme_combo.currentIndexChanged.connect(self._on_theme_mode_changed)
         layout.addWidget(self.theme_combo)
-        # T16：「对局中」入口（不依赖录像；切到独立页面骨架，不影响当前录像与查询结果）。
+        # T16：「对局中」入口（不依赖录像；切到独立页面，不影响当前录像与查询结果）。
         self.live_battle_button = QPushButton("对局中")
         self.live_battle_button.setObjectName("Ghost")
         self.live_battle_button.setToolTip(
-            "切换到「对局中」页面（当前为页面骨架，待插件 / 本机桥接接入实时数据；"
+            "切换到「对局中」页面（实时查看本局玩家与历史封禁记录；"
             "再点一次返回录像页，不丢当前录像）"
         )
         # T5：「查昵称」入口（不依赖录像，打开非模态查询窗口，不影响当前对局）。

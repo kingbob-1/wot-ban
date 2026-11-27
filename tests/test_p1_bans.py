@@ -1,10 +1,18 @@
 # -*- coding: utf-8 -*-
 """P1 名单库测试：archive 全量导入条数对账 / 去重 / 来源追溯 / 索引与查询 / 幂等。
 
-固定口径（对齐计划文档 §2.4 E13-E14、§9 #2）：
-- 源 = 96 期 CSV + 18 期 xlsx + 最新一期 wgid JSON = 物理行口径 **322,941** 条；
-- 库内去重后 = 322,941 − 1（U+2029 昵称造成的物理行差）− 34（同批重复）
-  − 100（最新 JSON 的 wgid 合并进同批 CSV 行）= **322,806** 条。
+固定口径（对齐计划文档 §2.4 E13-E14、§9 #2；**归档快照基线**）：
+- 源 = 97 期 CSV + 18 期 xlsx + 2 期 wgid JSON = 物理行口径 **323,192** 条；
+- 库内去重后 = 323,192 − 1（U+2029 昵称造成的物理行差）− 34（同批重复）
+  − 200（两期 JSON 的 wgid 合并进同批 CSV 行）= **322,957** 条。
+
+> 基线更新记录（2026-11-27，QA task-3）：
+> 外部归档 `G:\\PythonProject\\research\\wot-ban\\archive` 于 **2026-11-27 10:13** 新增官方一期
+> `2026-11-25`（`csv/2026-11-25.csv` + `wgid/2026-11-25.json`，只增不改），批次 96→97 期、
+> 库内 322,806→322,957 行。该测试文件不 import 任何 UI 模块；用 `git worktree` 在
+> 改版前基线 `c4ff455`（无本轮 UI diff）复跑同样是这 6 条失败（证据见
+> `temp/wot-ban-live-redesign-20261127/qa/after/pytest_head_worktree_p1_bans.log`），
+> 因此确认为**外部归档数据合法漂移**，与本轮「对局中」页改版无关，按新快照最小修正基线常量。
 """
 import sys
 from pathlib import Path
@@ -20,18 +28,22 @@ from src.store import bans, db  # noqa: E402
 from src.models import MATCH_TYPE_ID, MATCH_TYPE_NICKNAME  # noqa: E402
 
 ARCHIVE_DIR = load_config().archive_dir
-CSV_FILES = 96
+CSV_FILES = 97
 XLSX_FILES = 18
-CSV_PHYSICAL_LINES = 255905
-CSV_DATA_ROWS = 255904
+WGID_FILES = 2
+CSV_PHYSICAL_LINES = 256056
+CSV_DATA_ROWS = 256055
 CSV_LINE_ARTIFACTS = 1
 CSV_DUPLICATES = 1
 XLSX_RECORDS = 66936
 XLSX_DUPLICATES = 33
-WGID_ROWS = 100
-SOURCE_ROWS_PHYSICAL = 322941
-SOURCE_ROWS_DATA = 322940
-DB_ROWS = 322806
+WGID_ROWS = 200
+SOURCE_ROWS_PHYSICAL = 323192
+SOURCE_ROWS_DATA = 323191
+DB_ROWS = 322957
+BATCH_DAYS = 115
+# 最新一期带 wgid 的官方批次（归档快照 2026-11-27；历史批次 2026-11-06 仍保留）
+LATEST_WGID_DAY = "2026-11-25"
 
 
 @pytest.fixture(scope="module")
@@ -52,7 +64,7 @@ def test_import_counts_reconciliation(imported):
     assert report.ok, report.errors
     assert report.csv_files == CSV_FILES
     assert report.xlsx_files == XLSX_FILES
-    assert report.wgid_files == 1
+    assert report.wgid_files == WGID_FILES
     assert report.csv_physical_lines == CSV_PHYSICAL_LINES
     assert report.csv_source_lines == CSV_DATA_ROWS
     assert report.csv_line_artifacts == CSV_LINE_ARTIFACTS
@@ -80,7 +92,7 @@ def test_db_rows_and_dedup_key(imported):
         "SELECT COUNT(*) AS n FROM (SELECT batch_day, nickname, reason, duration, COUNT(*) AS c "
         "FROM bans GROUP BY batch_day, nickname, reason, duration HAVING c > 1)").fetchone()["n"]
     assert duplicates == 0, "去重键 (batch_day,nickname,reason,duration) 出现重复"
-    assert conn.execute("SELECT COUNT(DISTINCT batch_day) AS n FROM bans").fetchone()["n"] == 114
+    assert conn.execute("SELECT COUNT(DISTINCT batch_day) AS n FROM bans").fetchone()["n"] == BATCH_DAYS
 
 
 def test_source_traceability(imported):
@@ -94,9 +106,9 @@ def test_source_traceability(imported):
         "AND source_url LIKE '%/news/announcement/%' LIMIT 1").fetchone()
     assert xlsx_row is not None and xlsx_row["raw_sheet"]
     # 最新一期带 wgid 的合并行（账号 ID 属真实玩家，不在仓库写死；运行期从真实归档现查）
-    latest = bans.query_bans(conn, batch_day="2026-11-06", limit=100000)
+    latest = bans.query_bans(conn, batch_day=LATEST_WGID_DAY, limit=100000)
     row = next(item for item in latest if item.wgid is not None)
-    assert row.batch_day == "2026-11-06"
+    assert row.batch_day == LATEST_WGID_DAY
     assert "wstop/down" in (row.source_url or "")
 
 
@@ -131,17 +143,17 @@ def test_load_ban_index_and_lookup(imported):
     index = bans.load_ban_index(conn)
     assert index.total_records == DB_ROWS
     assert index.wgid_records == WGID_ROWS
-    assert index.latest_day == "2026-11-06"
+    assert index.latest_day == LATEST_WGID_DAY
     # ID 档查询：账号 ID 属真实玩家，运行期从真实归档取一条带 wgid 的记录现查（不写入仓库）
     probe = conn.execute(
         "SELECT wgid, nickname FROM bans WHERE wgid IS NOT NULL "
         "ORDER BY batch_day DESC, id DESC LIMIT 1").fetchone()
     assert probe is not None
     match_type, records = index.lookup(probe["wgid"], probe["nickname"])
-    assert match_type == MATCH_TYPE_ID and records and records[0].batch_day == "2026-11-06"
+    assert match_type == MATCH_TYPE_ID and records and records[0].batch_day == LATEST_WGID_DAY
     match_type, records = index.lookup(None, "夕阳落满山头")
     assert match_type == MATCH_TYPE_NICKNAME and records
-    assert all(record.batch_day <= "2026-11-06" for record in records)
+    assert all(record.batch_day <= LATEST_WGID_DAY for record in records)
     assert index.lookup(123456789, "不存在的昵称xyz")[0] == "none"
 
 
@@ -174,15 +186,15 @@ def test_missing_days_against_meta(imported):
     """meta 的 days_json 与库内批次一致，无缺失。"""
     conn, _ = imported
     days = db.get_meta(conn, "days_json", [])
-    assert len(days) == 114
+    assert len(days) == BATCH_DAYS
     assert bans.missing_days(conn, days) == []
     coverage = db.get_meta(conn, "wgid_coverage", {})
-    assert coverage["latest_day"] == "2026-11-06"
+    assert coverage["latest_day"] == LATEST_WGID_DAY
     assert coverage["with_wgid"] == WGID_ROWS
 
 
 # ---------------------------------------------------------------- QA D1
-SNAPSHOT_ROWS = 115  # 96 CSV + 18 xlsx + 1 JSON，一 (url, kind, batch_day) 一行
+SNAPSHOT_ROWS = 117  # 97 CSV + 18 xlsx + 2 期 wgid JSON，一 (url, kind, batch_day) 一行
 
 
 def test_source_snapshots_idempotent_across_reimports(imported):
@@ -191,7 +203,7 @@ def test_source_snapshots_idempotent_across_reimports(imported):
     counts = conn.execute(
         "SELECT kind, COUNT(*) AS n FROM source_snapshots GROUP BY kind").fetchall()
     by_kind = {row["kind"]: row["n"] for row in counts}
-    assert by_kind == {"csv": 96, "xlsx": 18, "json": 1}
+    assert by_kind == {"csv": CSV_FILES, "xlsx": XLSX_FILES, "json": WGID_FILES}
     total = conn.execute("SELECT COUNT(*) AS n FROM source_snapshots").fetchone()["n"]
     distinct = conn.execute(
         "SELECT COUNT(*) AS n FROM (SELECT 1 FROM source_snapshots GROUP BY url, kind, batch_day)"

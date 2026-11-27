@@ -348,6 +348,9 @@ class PlayerDetailPanel(QWidget):
         self._records: list = []
         self._current_source_url = ""
         self._recorder_team: Any = None
+        # 实时「对局中」页模式：True 时隐藏「当局战绩 / 综合战绩 / 军团档案」三张卡
+        # （实时名册没有战斗数据与军团 ID，三卡恒为「—」）；默认 False ⇒ 录像页行为零变化。
+        self._live_mode = False
         # T7 军团档案卡片状态：玩家 / 已展示结果 / 是否查询中 / 状态语义（主题取色用）。
         self._clan_player: Any = None
         self._clan_profile: Any = None
@@ -468,9 +471,9 @@ class PlayerDetailPanel(QWidget):
         layout.addWidget(self.clan_card)
 
         # 当局战绩（盒子同款明细，紧凑多列）
-        battle_card = QFrame()
-        battle_card.setObjectName("Card")
-        battle_layout = QVBoxLayout(battle_card)
+        self.battle_card = QFrame()
+        self.battle_card.setObjectName("Card")
+        battle_layout = QVBoxLayout(self.battle_card)
         battle_layout.setContentsMargins(14, 12, 14, 12)
         battle_layout.setSpacing(8)
         battle_title = QLabel("当局战绩（本局，来自偶游盒子）")
@@ -491,12 +494,12 @@ class PlayerDetailPanel(QWidget):
             self.battle_grid.addWidget(name_label, row, column)
             self.battle_grid.addWidget(value_label, row, column + 1)
         battle_layout.addLayout(self.battle_grid)
-        layout.addWidget(battle_card)
+        layout.addWidget(self.battle_card)
 
         # 综合战绩（缓存优先展示 + 标题行右上角单个「刷新」按钮）
-        player_card = QFrame()
-        player_card.setObjectName("Card")
-        player_layout = QVBoxLayout(player_card)
+        self.player_stats_card = QFrame()
+        self.player_stats_card.setObjectName("Card")
+        player_layout = QVBoxLayout(self.player_stats_card)
         player_layout.setContentsMargins(14, 12, 14, 12)
         player_layout.setSpacing(8)
         title_row = QHBoxLayout()
@@ -541,7 +544,7 @@ class PlayerDetailPanel(QWidget):
             self.player_grid.addWidget(name_label, row, column)
             self.player_grid.addWidget(value_label, row, column + 1)
         player_layout.addLayout(self.player_grid)
-        layout.addWidget(player_card)
+        layout.addWidget(self.player_stats_card)
         layout.addStretch(1)
 
         self.refresh_player_stats_button.clicked.connect(self._on_player_stats_refresh_clicked)
@@ -647,6 +650,20 @@ class PlayerDetailPanel(QWidget):
             self.player_stats_refresh_requested.emit(self._player)
 
     # ------------------------------------------------------------ 更新
+    def set_live_mode(self, enabled: bool = True) -> None:
+        """切换实时「对局中」页模式：隐藏当局战绩 / 综合战绩 / 军团档案三张无数据卡片。
+
+        - 默认 ``False``：录像页行为与既有测试零变化；
+        - 实时页构造后显式 ``set_live_mode(True)``；不改变 ``set_player()`` 现有行为。
+        """
+        self._live_mode = bool(enabled)
+        visible = not self._live_mode
+        for card in (getattr(self, "battle_card", None),
+                     getattr(self, "player_stats_card", None),
+                     getattr(self, "clan_card", None)):
+            if card is not None:
+                card.setVisible(visible)
+
     def clear(self) -> None:
         """清空为初始空态。"""
         self._player = None

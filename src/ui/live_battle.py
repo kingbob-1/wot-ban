@@ -1,21 +1,22 @@
 # -*- coding: utf-8 -*-
-"""「对局中」页面：接收本机桥接的实时名册，显示与录像结果页同款的封禁记录（T21）。
+"""「对局中」页面：接收本机桥接的实时名册，按「左右双队、每侧 7 列」展示本局玩家与封禁记录。
 
-背景（用户 2026-11-27 新口径）
-------------------------------
-工具开着打一局，切到「对局中」页面就能看到本局玩家与封禁记录；**显示与已有录像
-结果页一模一样**（同一套结果表列 / 绿方·我方·红方·敌方分组 / 黄红标色 / 组内排序 /
-筛选（只看命中、仅看 ID 命中、标色）/ 人数汇总 / 明细面板的封禁记录、来源、批次）。
-不抓实时伤害：战斗数据列显示「—」；对局结束后保留显示并标注已结束；切回录像页不丢
-录像结果、切回对局页不丢本局结果（两者独立）；全程无需命令行。
+背景（2026-11-27 改版口径）
+---------------------------
+工具开着打一局，切到「对局中」页面就能看到本局玩家与历史封禁记录：左块 = 我方
+（``own_team`` 那一队，固定绿）、右块 = 敌方（固定红），每侧 7 列（昵称 / 车型 /
+军团缩写 / 封禁次数 / 最近封禁日期 / 原因 / 时长）；昵称列整格队伍底色、本人昵称加粗、
+命中行封禁黄/红标色 + 昵称列竖条；不再复用录像页 24 列结果表（**录像页零改动**）。
+不抓实时伤害：本页列契约里没有战斗数据列；对局结束后保留显示并标注已结束；
+切回录像页不丢录像结果、切回对局页不丢本局结果（两者独立）；全程无需命令行。
 
 数据链路
 --------
 游戏内 mod 通过 127.0.0.1 上报本局名册 → ``LiveBattleController``（``src/live/``，
 T20）发出 ``battle_started`` / ``battle_ended`` / ``status_changed`` 信号 →
 本页在 ``ServiceWorker`` 后台线程调用 ``AppService.match_live_roster(players)``
-（T20）→ ``list[models.MatchedPlayer]`` → 复用 ``ResultTablePanel``（与录像页同一套
-模型 / 列 / 分组 / 筛选 / 汇总）与 ``PlayerDetailPanel`` 渲染。
+（T20）→ ``list[models.MatchedPlayer]`` → ``LiveTeamsPanel``（``live_teams``）左右
+双队 7 列渲染 + ``PlayerDetailPanel``（live 模式隐藏战绩 / 军团三张无关卡片）渲染。
 
 降级与测试
 ----------
@@ -49,10 +50,15 @@ try:
     from .. import models
     from ..app.workers import ServiceWorker
     from . import theme
-    from .result_table import (
-        RESULT_TITLE_BASE,
-        ResultTablePanel,
-        summary_text_for_matches,
+    from .live_teams import (
+        COLUMN_TITLES,
+        LiveTeamsPanel,
+        SelfIdentity,
+        build_nickname_overrides,
+        live_summary_text,
+        resolve_own_team,
+        resolve_self_identity,
+        split_sides,
     )
     from .table_model import STATS_STATE_UNAVAILABLE
     from .widgets import PlayerDetailPanel
@@ -61,10 +67,15 @@ except ImportError:  # 直接以脚本方式运行时的兜底
     from src import models  # type: ignore[no-redef]
     from src.app.workers import ServiceWorker  # type: ignore[no-redef]
     from src.ui import theme  # type: ignore[no-redef]
-    from src.ui.result_table import (  # type: ignore[no-redef]
-        RESULT_TITLE_BASE,
-        ResultTablePanel,
-        summary_text_for_matches,
+    from src.ui.live_teams import (  # type: ignore[no-redef]
+        COLUMN_TITLES,
+        LiveTeamsPanel,
+        SelfIdentity,
+        build_nickname_overrides,
+        live_summary_text,
+        resolve_own_team,
+        resolve_self_identity,
+        split_sides,
     )
     from src.ui.table_model import STATS_STATE_UNAVAILABLE  # type: ignore[no-redef]
     from src.ui.widgets import PlayerDetailPanel  # type: ignore[no-redef]
@@ -73,8 +84,12 @@ except ImportError:  # 直接以脚本方式运行时的兜底
 PAGE_TITLE = "对局中"
 BACK_BUTTON_TEXT = "返回录像"
 LIVE_DEFAULT_PORT = 39301
-SPLITTER_RIGHT_MIN_WIDTH = 430
-SPLITTER_SIZES = (1420, 500)
+# 右侧明细面板：宽 26% 自适应、clamp 500–620；< 自动收起阈值（1700 逻辑宽）时收起明细。
+# 阈值依据（审计 N3）：明细可见时双队区宽 = 页面宽 − 24(外边距) − 500(明细) − 3(句柄)，
+# 7 列最小宽合计 576px + 每块边框/间距 ⇒ 页面宽 ≥1691 才能无横向滚动条；取整 1700 留余量。
+DETAIL_MIN_WIDTH = 500
+DETAIL_MAX_WIDTH = 620
+DETAIL_AUTO_HIDE_WIDTH = 1700
 
 STATUS_UNCONNECTED = "未连接"
 STATUS_WAITING = "等待本机桥接数据"
@@ -102,7 +117,8 @@ BADGE_STOPPED = "已停止"
 BADGE_NO_CONTROLLER = "桥接未就绪"
 
 EMPTY_TITLE = "尚无实时对局数据"
-EMPTY_HINT = "待插件 / 本机桥接接入：打开游戏打一局后，本页将显示与录像结果页同款的封禁记录。"
+EMPTY_HINT = ("待插件 / 本机桥接接入：打开游戏打一局后，本页将按「我方 / 敌方」"
+              "左右双队 7 列显示本局玩家与历史封禁记录。")
 EMPTY_HINT_LISTENING = "桥接监听中：进入对局后这里会自动显示本局玩家与封禁记录。"
 EMPTY_TITLE_NO_CONTROLLER = "桥接模块未就绪"
 EMPTY_HINT_NO_CONTROLLER = "插件桥接模块尚未集成：集成后打开工具即自动监听本机端口，无需命令行。"
@@ -113,7 +129,7 @@ EMPTY_TITLE_NO_MATCHER = "匹配服务未就绪"
 EMPTY_HINT_NO_MATCHER = "封禁匹配服务尚未集成：当前仅显示本局名单，封禁记录待匹配服务接入后展示。"
 SCOPE_NOTE = ("只读本机桥接名册 · 展示官方公开历史封禁记录 · "
               "不抓实时伤害/战绩 · 不读游戏内存 · 不做 overlay")
-DETAIL_SCOPE_NOTE = "实时对局不抓取战斗数据（战斗数据列显示「—」）；只展示官方公开历史封禁记录。"
+DETAIL_SCOPE_NOTE = "实时对局不抓取战斗数据；只展示官方公开历史封禁记录。"
 
 # 筛选控件变化时重建选中行的兜底（与录像页一致的交互）。
 LEVEL_FILTER_COUNT = 3
@@ -190,14 +206,15 @@ def battle_own_team(battle: dict) -> Optional[int]:
 
 
 class LiveBattlePage(QWidget):
-    """「对局中」页面：实时名册 + 与录像页同款的封禁记录表 / 明细面板。
+    """「对局中」页面：实时名册按左右双队 7 列渲染 + 右侧明细面板。
 
     对外入口（主窗口 / 测试用）：
     - ``start_listener(port=None)`` / ``stop_listener()`` / ``is_listening()`` /
       ``is_connected()``：内嵌本机监听生命周期；
     - ``shutdown()``：窗口关闭时优雅停止（先停匹配线程，再停 controller）；
-    - ``refresh_theme()``：主题切换后刷新结果表颜色；
-    - ``get_matches()`` / ``get_battle()`` / ``status_text()``：状态读取；
+    - ``refresh_theme()``：主题切换后刷新双队面板取色；
+    - ``get_matches()`` / ``get_battle()`` / ``get_sides()`` / ``selected_player()`` /
+      ``status_text()``：状态读取；
     - 信号 ``back_requested``（页内「返回录像」）、``status_message(str)``（状态栏同步）。
     """
 
@@ -218,8 +235,14 @@ class LiveBattlePage(QWidget):
         self._battle_seq = 0
         self._battle: dict = {}
         self._matches: list = []
+        self._raw_roster: list = []
         self._own_team: Optional[int] = None
+        self._self_identity = SelfIdentity()
+        self._own_team_note = ""
+        self._identity_note = ""
         self._battle_ended = False
+        self._detail_hidden = False
+        self._detail_user_choice: Optional[bool] = None
         self._listening = False
         self._listen_requested = False
         self._listener_error = ""
@@ -229,7 +252,7 @@ class LiveBattlePage(QWidget):
 
     # ------------------------------------------------------------ 构建界面
     def _build_ui(self) -> None:
-        """构建页面：状态行（标题 / 徽标 / 状态 / 返回）+ 结果表与明细面板（与录像页同构）。"""
+        """构建页面：状态行（标题 / 徽标 / 状态 / 返回）+ 左右双队 7 列面板 + 明细面板。"""
         outer = QVBoxLayout(self)
         outer.setContentsMargins(12, 8, 12, 4)
         outer.setSpacing(4)
@@ -256,40 +279,43 @@ class LiveBattlePage(QWidget):
         status_layout.addWidget(self.back_button)
         outer.addWidget(status_card)
 
-        # 结果表 + 明细面板：与录像页同一套组件（左侧结果表约 74%、右侧明细最小 430）。
+        # 左：左右双队 7 列面板（实时页专用，不再复用录像页 24 列结果表）；
+        # 右：明细面板（live 模式隐藏「当局战绩 / 综合战绩 / 军团档案」三张无关卡片）。
         self._splitter = QSplitter(Qt.Orientation.Horizontal)
         self._splitter.setChildrenCollapsible(False)
-        self.table_panel = ResultTablePanel(
-            title_base=RESULT_TITLE_BASE, empty_title=EMPTY_TITLE, empty_hint=EMPTY_HINT)
+        self.teams_panel = LiveTeamsPanel()
+        self.teams_panel.connect_interactions()
         self.detail_panel = PlayerDetailPanel()
-        self.detail_panel.setMinimumWidth(SPLITTER_RIGHT_MIN_WIDTH)
-        self._splitter.addWidget(self.table_panel)
+        self.detail_panel.setMinimumWidth(DETAIL_MIN_WIDTH)
+        self.detail_panel.set_live_mode(True)
+        self._splitter.addWidget(self.teams_panel)
         self._splitter.addWidget(self.detail_panel)
         self._splitter.setStretchFactor(0, 1)
         self._splitter.setStretchFactor(1, 0)
-        self._splitter.setSizes(list(SPLITTER_SIZES))
         outer.addWidget(self._splitter, 1)
+        self._apply_splitter_sizes()
 
-        # 与录像页同名的属性别名：既有代码 / 测试可直接访问；
-        # view（表 / 模型 / 筛选控件 / 空态 / 汇总）全部来自公共 ResultTablePanel。
-        self.model = self.table_panel.model
-        self.table = self.table_panel.table
-        self.stack = self.table_panel.stack
-        self.result_title = self.table_panel.result_title
-        self.empty_title = self.table_panel.empty_title
-        self.empty_hint = self.table_panel.empty_hint
-        self.id_only_check = self.table_panel.id_only_check
-        self.hits_only_check = self.table_panel.hits_only_check
-        self.level_combo = self.table_panel.level_combo
-        self.count_label = self.table_panel.count_label
-        self.summary_label = self.table_panel.summary_label
+        # 兼容别名（§4.6）：空态 / 筛选 / 汇总控件由 teams_panel 持有，既有脚本与测试可直接访问；
+        # ``model`` / ``table`` / ``result_title`` 语义已不存在，不再保留（避免误导）。
+        self.empty_title = self.teams_panel.empty_title
+        self.empty_hint = self.teams_panel.empty_hint
+        self.id_only_check = self.teams_panel.id_only_check
+        self.hits_only_check = self.teams_panel.hits_only_check
+        self.level_combo = self.teams_panel.level_combo
+        self.count_label = self.teams_panel.count_label
+        self.summary_label = self.teams_panel.summary_label
+        self.stack = self.teams_panel.stack
+        # 初始空态文案与状态机常量逐字一致（桥接未启动 / 等待本局）。
+        self.teams_panel.show_empty(EMPTY_TITLE, EMPTY_HINT)
 
     def _connect_signals(self) -> None:
         self.back_button.clicked.connect(self._on_back_clicked)
-        self.table_panel.id_only_check.stateChanged.connect(self._on_filters_changed)
-        self.table_panel.hits_only_check.stateChanged.connect(self._on_filters_changed)
-        self.table_panel.level_combo.currentIndexChanged.connect(self._on_filters_changed)
-        self.table.selectionModel().currentRowChanged.connect(self._on_current_row_changed)
+        if self.teams_panel.player_selected is not None:
+            self.teams_panel.player_selected.connect(self._on_player_selected)
+        if self.teams_panel.filter_changed is not None:
+            self.teams_panel.filter_changed.connect(self._on_filters_changed)
+        if self.teams_panel.detail_toggle_requested is not None:
+            self.teams_panel.detail_toggle_requested.connect(self._toggle_detail)
         # 明细面板中与实时页无关的按需联网入口：给出中文说明，不发请求。
         stats_signal = getattr(self.detail_panel, "player_stats_refresh_requested", None)
         if stats_signal is not None:
@@ -305,6 +331,11 @@ class LiveBattlePage(QWidget):
         # 若一局已经开始但页面尚未收到信号（例如页面构建晚于监听启动），用
         # controller.latest_battle() 补齐最近一局；不重复接收已在展示的对局。
         self._restore_latest_battle()
+
+    def resizeEvent(self, event: Any) -> None:  # noqa: N802 - Qt 命名
+        """窗口变宽/变窄：重算明细宽度；<1600 逻辑宽自动收起明细（用户手动 toggle 后尊重用户）。"""
+        super().resizeEvent(event)
+        self._apply_splitter_sizes()
 
     def _restore_latest_battle(self) -> None:
         """页面显示时补齐 controller 已缓存的最近一局（幂等；无 controller 时跳过）。"""
@@ -327,13 +358,31 @@ class LiveBattlePage(QWidget):
             self._on_battle_ended(battle)
 
     def _apply_splitter_sizes(self) -> None:
-        """按页面实际宽度分配结果表 / 明细面板比例（与录像页同一口径）。"""
+        """按页面实际宽度分配双队面板 / 明细面板比例：26% 自适应 clamp 500–620；
+        <1600 逻辑宽自动收起明细（用户手动 toggle 后尊重用户选择）。"""
         total = self._splitter.width()
         if total <= 0:
             return
-        right = max(SPLITTER_RIGHT_MIN_WIDTH, int(total * 0.26))
-        left = max(600, total - right - self._splitter.handleWidth())
-        self._splitter.setSizes([left, right])
+        if self._detail_user_choice is None:
+            hidden = self.width() < DETAIL_AUTO_HIDE_WIDTH
+        else:
+            hidden = bool(self._detail_user_choice)
+        if hidden != self._detail_hidden:
+            self._detail_hidden = hidden
+            self.detail_panel.setVisible(not hidden)
+        self.teams_panel.set_detail_hidden_state(hidden)
+        if hidden:
+            self._splitter.setSizes([max(1, total), 0])
+            return
+        detail = int(round(total * 0.26))
+        detail = max(DETAIL_MIN_WIDTH, min(DETAIL_MAX_WIDTH, detail))
+        left = max(1, total - detail - self._splitter.handleWidth())
+        self._splitter.setSizes([left, detail])
+
+    def _toggle_detail(self) -> None:
+        """筛选行「收起 / 展开明细」按钮：手动切换后不再被窄窗自动收起（尊重用户选择）。"""
+        self._detail_user_choice = not self._detail_hidden
+        self._apply_splitter_sizes()
 
     # ------------------------------------------------------------ 监听生命周期
     def _default_port(self) -> int:
@@ -414,7 +463,7 @@ class LiveBattlePage(QWidget):
             self._set_badge(BADGE_NO_CONTROLLER, "none")
             self._set_status(STATUS_NO_CONTROLLER)
             if not self._matches:
-                self.table_panel.show_empty(EMPTY_TITLE_NO_CONTROLLER, EMPTY_HINT_NO_CONTROLLER)
+                self.teams_panel.show_empty(EMPTY_TITLE_NO_CONTROLLER, EMPTY_HINT_NO_CONTROLLER)
             self._emit_status_message("实时对局桥接未就绪：等待插件集成")
             return False
         self._port = int(port or self._default_port())
@@ -430,14 +479,14 @@ class LiveBattlePage(QWidget):
             self._set_badge(BADGE_LISTENING, "real")
             self._set_status(STATUS_LISTENING_FMT % self._port)
             if not self._matches:
-                self.table_panel.show_empty(EMPTY_TITLE, EMPTY_HINT_LISTENING)
+                self.teams_panel.show_empty(EMPTY_TITLE, EMPTY_HINT_LISTENING)
             self._emit_status_message("实时对局桥接已启动：监听 127.0.0.1:%d" % self._port)
             return True
         reason = self._listener_error or "端口可能被占用"
         self._set_badge(BADGE_ERROR, "red")
         self._set_status(STATUS_LISTEN_FAILED_FMT % self._port)
         if not self._matches:
-            self.table_panel.show_empty(
+            self.teams_panel.show_empty(
                 EMPTY_TITLE_LISTEN_FAILED,
                 EMPTY_HINT_LISTEN_FAILED % (reason, self._port),
             )
@@ -490,6 +539,15 @@ class LiveBattlePage(QWidget):
         """当前展示的 ``MatchedPlayer`` 列表（测试用）。"""
         return list(self._matches)
 
+    def get_sides(self) -> tuple:
+        """当前左右两块展示的玩家列表 ``(own, enemy)``（测试用，不含筛选）。"""
+        return (list(self.teams_panel.own_block.model.players_all()),
+                list(self.teams_panel.enemy_block.model.players_all()))
+
+    def selected_player(self) -> Any:
+        """左右两块当前选中的玩家（无选中返回 None，测试用）。"""
+        return self.teams_panel.selected_player()
+
     def status_text(self) -> str:
         """当前状态行文案（测试 / 截图脚本用）。"""
         return self.status_label.text()
@@ -510,7 +568,7 @@ class LiveBattlePage(QWidget):
             self._set_badge(BADGE_LISTENING, "real")
             self._set_status(STATUS_LISTENING_FMT % self._port)
             if not self._matches:
-                self.table_panel.show_empty(EMPTY_TITLE, EMPTY_HINT_LISTENING)
+                self.teams_panel.show_empty(EMPTY_TITLE, EMPTY_HINT_LISTENING)
             return
         if raw == "stopped":
             self._listening = False
@@ -523,7 +581,7 @@ class LiveBattlePage(QWidget):
             self._set_badge(BADGE_ERROR, "red")
             self._set_status(STATUS_ERROR_FMT % detail)
             if not self._matches:
-                self.table_panel.show_empty(
+                self.teams_panel.show_empty(
                     EMPTY_TITLE_LISTEN_FAILED,
                     EMPTY_HINT_LISTEN_FAILED % (detail, self._port))
             self._emit_status_message("实时对局桥接异常：%s" % detail)
@@ -531,23 +589,43 @@ class LiveBattlePage(QWidget):
         if raw:
             self._set_status(STATUS_ERROR_FMT % raw)
 
+    def _safe_environment(self) -> Any:
+        """安全读取本机环境（``service.current_environment()``）：探测异常不得中断页面。"""
+        if self.service is None:
+            return None
+        probe = getattr(self.service, "current_environment", None)
+        if not callable(probe):
+            return None
+        try:
+            return probe()
+        except Exception:  # noqa: BLE001 - 环境探测失败只影响本人加粗
+            return None
+
     def _on_battle_started(self, payload: Any = None) -> None:
-        """收到本局开始：立即置状态，再在后台线程匹配封禁记录。"""
+        """收到本局开始：解析名册 / 本人 / 我方队伍，立即置状态，再在后台线程匹配封禁记录。"""
         battle = as_battle_dict(payload)
         self._battle_seq += 1
         self._battle = battle
         self._battle_ended = False
-        self._own_team = battle_own_team(battle)
         map_text = battle_map_text(battle)
         players = list(battle.get("players") or [])
+        # 保留原始名册副本：匹配结果 ``MatchedPlayer`` 不带 bot/anonymous 标记（数据层零改动），
+        # 主表昵称占位（「（机器人）/（匿名玩家）」）靠它反查。
+        self._raw_roster = [dict(item) if isinstance(item, dict) else item for item in players]
+        identity = resolve_self_identity(self._safe_environment(), players)
+        own_team, note = resolve_own_team(battle_own_team(battle), players, identity)
+        self._self_identity = identity
+        self._own_team = own_team
+        self._own_team_note = note
+        self._identity_note = ""
         self._set_badge(BADGE_IN_BATTLE, "complete")
         self._set_status(STATUS_MATCHING_FMT % map_text)
         self._emit_status_message(STATUS_BATTLE_STARTED % len(players))
         if not players:
             self._matches = []
-            self.table_panel.model.set_rows([], None, recorder_team=self._own_team)
-            self.table_panel.apply_filters()
-            self.table_panel.show_empty("本局暂无玩家数据", "本局名册为空：等待下一次对局或检查插件上报。")
+            self.teams_panel.clear_matches()
+            self.teams_panel.show_empty("本局暂无玩家数据",
+                                        "本局名册为空：等待下一次对局或检查插件上报。")
             self._set_status(STATUS_NO_PLAYERS)
             return
         self._schedule_match(players, self._battle_seq)
@@ -560,6 +638,7 @@ class LiveBattlePage(QWidget):
             if battle.get("own_team") is not None:
                 self._own_team = battle_own_team(battle)
         self._battle_ended = True
+        self.teams_panel.set_ended(True)
         self._set_badge(BADGE_ENDED, "partial")
         self._set_status(STATUS_ENDED)
         self._refresh_summary()
@@ -626,81 +705,62 @@ class LiveBattlePage(QWidget):
         self._set_status(STATUS_MATCH_FAILED_FMT % (str(message or "").strip() or "未知原因"))
 
     def _apply_rows(self, seq: int, matches: list, degraded: bool = False) -> None:
-        """把匹配结果填进与录像页同款的结果表（战斗数据列固定「—」）。"""
+        """把匹配结果按「我方 / 敌方」拆成左右两块 7 列渲染（实时页无战斗数据列）。"""
         if seq != self._battle_seq:
             return
         self._matches = list(matches or [])
-        panel = self.table_panel
-        panel.model.set_stats(
-            STATS_STATE_UNAVAILABLE, {},
-            "实时对局不抓取战斗数据（战斗数据列显示「—」）")
-        panel.model.set_rows(self._matches, None, recorder_team=self._own_team)
-        panel.apply_filters()
-        panel.show_table()
-        panel.apply_group_spans()
-        self._refresh_summary()
+        own_players, enemy_players = split_sides(self._matches, self._own_team)
+        nickname_overrides = build_nickname_overrides(self._raw_roster, self._matches)
+        self.teams_panel.set_matches(
+            own_players, enemy_players, self._self_identity, self._own_team,
+            ended=self._battle_ended, degraded_note=self._own_team_note,
+            nickname_overrides=nickname_overrides)
+        self._identity_note = self.teams_panel.self_bold_note()
         self._reselect(None)
         if degraded:
             self._set_status(STATUS_NO_MATCHER if self._match_callable() is None
                              else STATUS_MATCH_FAILED_FMT % "匹配结果不可用")
             if not self._matches:
-                panel.show_empty(EMPTY_TITLE_NO_MATCHER, EMPTY_HINT_NO_MATCHER)
+                self.teams_panel.show_empty(EMPTY_TITLE_NO_MATCHER, EMPTY_HINT_NO_MATCHER)
             return
         hits = sum(1 for item in self._matches if getattr(item, "is_hit", False))
-        self._refresh_summary()
         self._set_status(STATUS_READY_FMT % (len(self._matches), hits))
         self._emit_status_message(
             "实时对局数据已就绪：%d 人 · 命中 %d 人" % (len(self._matches), hits))
 
     # ------------------------------------------------------------ 筛选 / 选中 / 汇总
     def _on_filters_changed(self, *_args: Any) -> None:
-        """筛选项变化：重建可见行、刷新汇总、尽量保持原选中玩家。"""
-        selected = self.table_panel.selected_player()
-        self.table_panel.apply_filters()
-        self._refresh_summary()
+        """筛选项变化：重建左右可见行、刷新汇总、尽量保持原选中玩家。"""
+        selected = self.teams_panel.selected_player()
+        if selected is None:
+            selected = self.teams_panel.last_selected_player()
+        self.teams_panel.apply_filters()
         self._reselect(selected)
 
     def _refresh_summary(self) -> None:
-        """人数汇总：与录像页逐字同格式（实时名册为完整名册，无 partial 后缀）。"""
-        if not self._matches:
-            self.summary_label.setText("—")
-            return
-        visible = self.model.player_row_count()
-        text = summary_text_for_matches(self._matches, visible_count=visible)
-        if self._battle_ended:
-            text += " · 对局已结束（结果保留）"
-        self.summary_label.setText(text)
+        """人数汇总：本局总人数 / 命中构成 / 我方敌方人数 / 排序 / 筛选 / 降级 / 结束。"""
+        self.teams_panel.refresh_summary()
 
     def _reselect(self, player: Any) -> None:
-        """筛选 / 刷新后恢复原选中玩家（找不到则选第一行）。"""
-        row = self.model.row_for_player(player) if player is not None else -1
+        """筛选 / 刷新后恢复原选中玩家（找不到则选第一个可见行）；都没有则清空明细。"""
+        row = self.teams_panel.select_player(player) if player is not None else -1
         if row < 0:
-            row = self.model.first_player_row()
-        if row >= 0:
-            self.table.setCurrentIndex(self.model.index(row, 0))
-            self.table.selectRow(row)
-        else:
+            row = self.teams_panel.select_first()
+        if row < 0:
             self.detail_panel.clear()
 
-    def _on_current_row_changed(self, current: Any, previous: Any = None) -> None:
-        if not getattr(current, "isValid", lambda: False)():
-            self.detail_panel.clear()
-            return
-        if self.model.is_group_row(current.row()):
-            return
-        self._show_player_detail(self.model.row_object(current.row()))
+    def _on_player_selected(self, player: Any) -> None:
+        """某侧表格选中行变化：填明细面板（live 模式已隐藏战绩 / 军团三张无关卡片）。"""
+        self._show_player_detail(player)
 
     def _show_player_detail(self, player: Any) -> None:
-        """明细面板：封禁记录 / 来源 / 批次；战斗数据列固定「—」口径。"""
+        """明细面板：封禁记录 / 来源 / 批次；实时页不提供战斗数据与军团档案。"""
         if player is None:
             self.detail_panel.clear()
             return
-        recorder_team = self._own_team
-        if recorder_team is None:
-            recorder_team = self.model.recorder_team()
         self.detail_panel.set_player(
             player, {}, STATS_STATE_UNAVAILABLE, DETAIL_SCOPE_NOTE,
-            recorder_team=recorder_team)
+            recorder_team=self._own_team)
 
     def _on_player_stats_requested(self, _player: Any = None) -> None:
         """实时页不抓战斗/综合战绩：点「刷新」只给中文说明，不发请求。"""
@@ -715,9 +775,24 @@ class LiveBattlePage(QWidget):
             shower("实时对局页不提供军团档案查询（只展示封禁记录与来源）")
 
     # ------------------------------------------------------------ 状态 / 主题 / 生命周期
+    def _status_tooltip(self, text: str) -> str:
+        """状态行 tooltip：状态文案 + 本人识别口径 + 我方队伍降级说明。"""
+        parts = [str(text or "")]
+        identity = self._self_identity
+        if identity is not None and identity.found:
+            source = "账号 ID" if identity.source == "dbid" else "昵称"
+            parts.append("已识别本人：%s（来源：%s）" % (identity.name, source))
+        elif self._battle:
+            parts.append("未识别本人（账号探测失败 / 匿名玩家），昵称加粗不可用")
+        if self._identity_note:
+            parts.append(self._identity_note)
+        if self._own_team_note:
+            parts.append(self._own_team_note)
+        return "\n".join(part for part in parts if part)
+
     def _set_status(self, text: str) -> None:
         self.status_label.setText(str(text or ""))
-        self.status_label.setToolTip(str(text or ""))
+        self.status_label.setToolTip(self._status_tooltip(text))
 
     def _set_badge(self, text: str, kind: str) -> None:
         theme.set_badge(self.battle_badge, str(text), kind)
@@ -734,9 +809,9 @@ class LiveBattlePage(QWidget):
             self.back_requested.emit()
 
     def refresh_theme(self) -> None:
-        """主题切换后刷新结果表颜色（黄/红/本人蓝/组头色走 theme 动态取值）。"""
+        """主题切换后刷新双队面板取色（队伍底色 / 封禁色走 theme 动态取值）。"""
         try:
-            self.table_panel.refresh_theme()
+            self.teams_panel.refresh_theme()
         except RuntimeError:  # 页面已销毁
             pass
 
@@ -768,26 +843,51 @@ class LiveBattlePage(QWidget):
 
 
 def main(argv: list) -> int:
-    """自检：不创建 QApplication，验证文案 / 名册转换 / 队伍口径（独立运行入口）。"""
+    """自检：不创建 QApplication，验证文案 / 名册转换 / 7 列契约 / 本人识别与队伍口径。"""
     import time
+    from types import SimpleNamespace
 
     start = time.time()
     base_path = "."
-    print("[1/4] 实时对局页自检（base_path=%r）：标题=%s 状态行=%s"
+    failures = []
+    print("[1/5] 实时对局页自检（base_path=%r）：标题=%s 状态行=%s"
           % (base_path, PAGE_TITLE, STATUS_LINE_TEXT))
     print("      端口=%d 空态=%s / %s" % (LIVE_DEFAULT_PORT, EMPTY_TITLE, EMPTY_HINT))
+    print("[2/5] 左右双队 7 列契约=%s" % " | ".join(COLUMN_TITLES))
+    if COLUMN_TITLES != ("昵称", "车型", "军团缩写", "封禁次数", "最近封禁日期", "原因", "时长"):
+        failures.append("7 列标题顺序不符")
+
     sample = {"name": "示例玩家", "dbid": "1000000004", "team": "1",
               "tank": "japan:J20_Type_2605", "clan": "HARDY"}
     player = unmatched_player(sample)
-    print("[2/4] 名册条目转换：昵称=%s dbid=%s 队伍=%s 军团=%s 坦克=%s"
+    print("[3/5] 名册条目转换：昵称=%s dbid=%s 队伍=%s 军团=%s 坦克=%s"
           % (player.nickname, player.dbid, player.team, player.clan_abbrev, player.tank))
+    if player.nickname != "示例玩家" or player.team != 1:
+        failures.append("名册条目转换不符")
+
     battle = {"battle_id": "selftest", "map": "99_poland", "own_team": 1,
               "players": [sample]}
-    print("[3/4] battle 规范化：地图=%s 我方队伍=%s 人数=%d"
-          % (battle_map_text(battle), battle_own_team(battle), len(battle["players"])))
+    identity = resolve_self_identity(
+        SimpleNamespace(account_id=1000000004, account_name="示例玩家"), [sample])
+    own_team, note = resolve_own_team(battle_own_team(battle), [sample], identity)
+    print("[4/5] battle 规范化：地图=%s 我方队伍=%s 人数=%d；本人识别=%s/%s"
+          % (battle_map_text(battle), own_team, len(battle["players"]),
+             identity.source, identity.name))
+    if own_team != 1 or identity.source != "dbid":
+        failures.append("我方队伍 / 本人识别口径不符")
+
     matches = [unmatched_player(sample)]
-    print("[4/4] 汇总文案=%s；耗时 %.2f 秒"
-          % (summary_text_for_matches(matches), time.time() - start))
+    summary = live_summary_text(total=len(matches), hits=0, id_hits=0, nickname_hits=0,
+                                yellow=0, red=0, own_total=len(matches), enemy_total=0)
+    print("[5/5] 汇总文案=%s" % summary)
+    for token in ("本局 1 人", "命中 0 人", "我方 1 人 / 敌方 0 人", "默认按封禁次数降序"):
+        if token not in summary:
+            failures.append("汇总文案缺少：%s" % token)
+    elapsed = time.time() - start
+    if failures:
+        print("[失败] %s（耗时 %.2f 秒）" % ("；".join(failures), elapsed))
+        return 1
+    print("[done] 实时对局页自检全部通过，耗时 %.2f 秒" % elapsed)
     return 0
 
 

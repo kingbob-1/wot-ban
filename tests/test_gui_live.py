@@ -3,10 +3,10 @@
 
 覆盖（对齐 task-16 验收）
 ------------------------
-1. 页面骨架：标题「对局中」、状态行（未连接 / 等待本机桥接数据）、占位空态
-   （尚无实时对局数据 / 待插件·桥接接入，中性文案）、预留名单与对局信息区域；
-   全部文本容器只走全局 QSS objectName（Card / SectionTitle / StatsHint / EmptyHint /
-   EmptyState / MetaHint），不写死颜色 ⇒ 浅 / 深 / 跟随系统三档自动适配；
+1. 页面结构：标题「对局中」、状态行（未连接 / 等待本机桥接数据）、占位空态
+   （尚无实时对局数据 / 待插件·桥接接入，中性文案）+ **左右双队 7 列面板**
+   （左=我方 / 右=敌方，昵称/车型/军团缩写/封禁次数/最近封禁日期/原因/时长；旧 24 列
+   结果表已移除）；全部文本容器只走全局 QSS objectName，不写死颜色 ⇒ 三档主题自动适配；
 2. 顶栏入口：与既有按钮同风格（Ghost）、有 tooltip、位于顶栏；主窗口外层页面栈共 2 页；
 3. 切换：点顶栏「对局中」切到页面 1，再点一次返回；页内「返回录像」按钮同样返回；
 4. 哨兵：切页 / 切回不改变当前录像、结果表模型行数、下拉当前对局与选中行（不销毁录像页）；
@@ -49,10 +49,12 @@ from src.ui.live_battle import (  # noqa: E402
     LiveBattlePage,
 )
 from src.ui.main_window import MainWindow  # noqa: E402
-from src.ui.table_model import COLUMNS  # noqa: E402
+from src.ui.live_teams import LiveTeamsPanel, TeamBlock  # noqa: E402
 
 TARGET_WINDOW_WIDTH = 1920
 TARGET_WINDOW_HEIGHT = 1080
+# 左右双队 7 列契约（顺序冻结；QA 侧独立固化，不从实现 import）
+LIVE_COLUMN_TITLES = ["昵称", "车型", "军团缩写", "封禁次数", "最近封禁日期", "原因", "时长"]
 
 
 # ---------------------------------------------------------------- 通用等待
@@ -194,7 +196,7 @@ def _inside_widget(widget, ancestor) -> bool:
 
 
 def test_page_live_result_table_structure_and_initial_empty_state(qapp):
-    """实时页结构：标题 / 状态行 / 返回入口 / 初始中性空态 / 与录像页同款结果表 + 明细面板。"""
+    """实时页结构：标题 / 状态行 / 返回入口 / 初始中性空态 + 左右双队 7 列（旧 24 列已移除）。"""
     page = LiveBattlePage()
     page.resize(1600, 900)
     page.show()
@@ -215,16 +217,27 @@ def test_page_live_result_table_structure_and_initial_empty_state(qapp):
         assert "overlay" in page.scope_label.text()
         # 返回入口
         assert page.back_button.text() == BACK_BUTTON_TEXT == "返回录像"
-        # 与录像页同款结果表：24 列标题逐字一致 + 筛选控件齐全
-        titles = [page.model.headerData(index, Qt.Orientation.Horizontal)
-                  for index in range(page.model.columnCount())]
-        assert titles == [column["title"] for column in COLUMNS], titles
+        # 左右双队 7 列契约（旧 24 列结果表已移除，页面不再有 model/table/table_panel/result_title）
+        panel = page.teams_panel
+        assert isinstance(panel, LiveTeamsPanel)
+        assert isinstance(panel.own_block, TeamBlock)
+        assert isinstance(panel.enemy_block, TeamBlock)
+        assert panel.own_block.side == "own" and panel.enemy_block.side == "enemy"
+        for block in (panel.own_block, panel.enemy_block):
+            assert block.model.columnCount() == 7
+            titles = [block.model.headerData(index, Qt.Orientation.Horizontal)
+                      for index in range(block.model.columnCount())]
+            assert titles == LIVE_COLUMN_TITLES, titles
+            assert block.table.objectName() == "TeamTable"
+        for legacy_attr in ("model", "table", "table_panel", "result_title"):
+            assert not hasattr(page, legacy_attr), legacy_attr
+        # 筛选控件与初始计数文案（兼容别名指向 teams_panel 内控件）
         assert page.id_only_check.text() == "仅看 ID 命中"
         assert page.hits_only_check.text() == "只看命中"
         assert page.level_combo.count() == 3
-        assert page.table.objectName() == "ResultTable"
         assert page.count_label.text() == "—"
         assert page.summary_label.text() == "—"
+        assert panel.stack.currentIndex() == 0  # 初始空态页
         # 明细面板存在（与录像页同一组件），初始未选择玩家
         assert page.detail_panel is not None
         assert page.detail_panel.name_label.text() == "未选择玩家"
@@ -253,14 +266,20 @@ def test_page_uses_global_theme_object_names_only(qapp):
         labels = [label for label in page.findChildren(QLabel)
                   if not _inside_widget(label, detail)]
         names = {label.objectName() for label in labels}
+        # 既有语义 objectName + 改版新增双队面板 objectName（全走全局 QSS）
         assert {"SectionTitle", "StatsHint", "EmptyState", "EmptyHint", "MetaHint",
                 "Badge"} <= names, names
+        assert {"TeamTitle", "TeamMeta"} <= names, names  # 队头标题 / 队头人数命中
+        # 双队容器 / 7 列表格 / 筛选行同样只走 objectName（主题 QSS 选择器）
+        assert page.teams_panel.own_block.table.objectName() == "TeamTable"
+        assert page.teams_panel.own_block.objectName() == "TeamCard"
+        assert page.teams_panel.filter_bar.objectName() == "LiveFilterBar"
         # 页面自有文本标签都必须有语义 objectName，且没有内联样式（颜色全部来自主题 QSS）
         for label in labels:
             assert label.objectName(), "标签未设置 objectName：%r" % label.text()
             assert label.styleSheet() == "", "标签写死了内联样式：%r %r" % (
                 label.objectName(), label.styleSheet())
-        # 页面自有容器：结果表卡片 / 状态区卡片均走 Card objectName
+        # 页面自有容器：状态区卡片仍走 Card objectName
         frames = [frame.objectName() for frame in page.findChildren(QFrame)
                   if not _inside_widget(frame, detail)]
         assert frames.count("Card") >= 1, frames
@@ -535,7 +554,12 @@ def test_live_page_rendered_pixels_readable_in_both_themes(qapp):
             bg, _fg, ratio = _region_contrast(image, _rect_in_window(widget, window))
             return bg, ratio, min_ratio
 
-        # 深色：状态行 / 口径小字 / 空态说明 / 结果表标题
+        # 改版后主区是左右双队面板（无数据时显式切到内容页以采样队头/汇总的实际渲染）
+        panel = page.teams_panel
+        panel.stack.setCurrentIndex(1)
+        settle(qapp, 4)
+
+        # 深色：状态行 / 口径小字 / 空态说明 / 双队面板（我方队头 + 汇总）
         bg, ratio, minimum = sample(page.status_label)
         assert _relative_luminance(bg) < 0.25, "深色下状态行背景不够深：%s" % (bg,)
         assert ratio >= minimum, "深色下状态行对比度不足：%.2f" % ratio
@@ -545,18 +569,24 @@ def test_live_page_rendered_pixels_readable_in_both_themes(qapp):
         bg, ratio, minimum = sample(page.empty_hint)
         assert _relative_luminance(bg) < 0.25, "深色下空态说明背景不够深：%s" % (bg,)
         assert ratio >= minimum, "深色下空态说明对比度不足：%.2f" % ratio
-        bg, ratio, minimum = sample(page.result_title, min_ratio=3.0)
-        assert _relative_luminance(bg) < 0.25, "深色下结果表标题背景不够深：%s" % (bg,)
-        assert ratio >= minimum, "深色下结果表标题对比度不足：%.2f" % ratio
+        bg, ratio, minimum = sample(panel.own_block.title_label)
+        assert _relative_luminance(bg) < 0.25, "深色下我方队头背景不够深：%s" % (bg,)
+        assert ratio >= minimum, "深色下我方队头对比度不足：%.2f" % ratio
+        bg, ratio, minimum = sample(panel.summary_label)
+        assert _relative_luminance(bg) < 0.25, "深色下汇总行背景不够深：%s" % (bg,)
+        assert ratio >= minimum, "深色下汇总行对比度不足：%.2f" % ratio
 
-        # 浅色：结果表标题为白底深字（主题确实生效，而非固定深色）；
-        # 状态行小字在离屏字体抗锯齿下采样约 4.27（白底灰字可读），故以标题行为浅色判据。
+        # 浅色：双队队头 / 汇总为浅底深字（主题确实生效，而非固定深色）；
+        # 状态行小字在离屏字体抗锯齿下采样约 4.27（白底灰字可读），故按 ≥4.0 判据。
         theme.apply_theme(qapp, theme.THEME_MODE_LIGHT)
         settle(qapp, 6)
         image = window.grab().toImage()
-        bg, _fg, ratio = _region_contrast(image, _rect_in_window(page.result_title, window))
-        assert _relative_luminance(bg) > 0.5, "浅色下结果表标题背景不够浅：%s" % (bg,)
-        assert ratio >= 10.0, "浅色下结果表标题对比度不足：%.2f" % ratio
+        bg, _fg, ratio = _region_contrast(image, _rect_in_window(panel.own_block.title_label, window))
+        assert _relative_luminance(bg) > 0.5, "浅色下我方队头背景不够浅：%s" % (bg,)
+        assert ratio >= 4.5, "浅色下我方队头对比度不足：%.2f" % ratio
+        bg, _fg, ratio = _region_contrast(image, _rect_in_window(panel.summary_label, window))
+        assert _relative_luminance(bg) > 0.5, "浅色下汇总行背景不够浅：%s" % (bg,)
+        assert ratio >= 4.5, "浅色下汇总行对比度不足：%.2f" % ratio
         bg, _fg, ratio = _region_contrast(image, _rect_in_window(page.status_label, window))
         assert _relative_luminance(bg) > 0.5, "浅色下状态行背景不够浅：%s" % (bg,)
         assert ratio >= 4.0, "浅色下状态行对比度不足：%.2f" % ratio

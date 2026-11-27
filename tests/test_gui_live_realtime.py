@@ -3,19 +3,20 @@
 
 覆盖（对齐 task-21 验收）
 ------------------------
-1. 页面结构与录像结果页一致：同一套 24 列表头 / 筛选控件 / 结果表 / 人数汇总 / 明细面板；
-2. ``battle_started`` → ``ServiceWorker`` 调 ``match_live_roster`` → 与录像页同款表格：
-   红绿分组（我方 = 桥接上报 own_team）、黄/红标色、匹配方式、封禁次数、明细封禁记录 /
-   来源 / 批次；
-3. 不抓实时伤害：战斗数据列与明细战绩字段全部显示「—」（车型列仍来自名册）；
-4. 排序 / 分组 / 筛选（只看命中、仅看 ID 命中、标色）与录像页逐项一致（同数据同结果）；
-5. 对局结束（``battle_ended``）保留本局结果并标注「对局已结束」；
-6. 切页互不影响：录像页状态（哨兵 _current_replay + 结果表）与实时页本局结果各自保留；
+1. 页面结构：左右两块 ``TeamBlock``、每侧 7 列（昵称/车型/军团缩写/封禁次数/
+   最近封禁日期/原因/时长）、空态与筛选控件沿用；旧 24 列同款结构已删除；
+2. ``battle_started`` → ``ServiceWorker`` 调 ``match_live_roster`` → 按 ``own_team``
+   拆左右：左=我方（绿）/ 右=敌方（红）、昵称列队伍底色、命中行其余列封禁黄/红、
+   本人昵称加粗、封禁次数/汇总文案；
+3. 不抓实时伤害：主表不再有战斗数据列（7 列契约固定），明细 live 模式隐藏战绩卡片；
+4. 筛选（只看命中 / 仅看 ID 命中 / 标色红黄）对**左右两侧同时生效**；
+5. 对局结束（``battle_ended``）保留本局结果并在徽标/状态/汇总/两侧队头标注；
+6. 切页互不影响：录像页状态（哨兵 _current_replay + 24 列结果表）与实时页本局结果各自保留；
 7. 生命周期：工具启动路径 ``start_live_listener`` 自动 start、``shutdown`` 停止 controller；
    端口占用 / 桥接模块未就绪 / 匹配服务未就绪均给中文状态且不崩；
 8. **真 controller 端到端**：真实 ``LiveBattleController`` 监听本机随机端口，测试内
-   socket 客户端按 JSON 协议 v1 发送 hello / battle_start / battle_end，UI 收到后渲染。
-9. 主题：浅 / 深切换后表格标色走 ``theme.color(...)``，深色无黑底黑字。
+   socket 客户端按 JSON 协议 v1 发送 hello / battle_start / battle_end，UI 收到后渲染；
+9. 主题：浅 / 深切换后昵称列队伍色与封禁标色走 ``theme.color(...)``，深色无黑底黑字。
 
 测试替身：fake controller（QObject 信号）与 monkeypatch 的
 ``AppService.match_live_roster``；不真连游戏、不写游戏目录。
@@ -30,35 +31,41 @@ from types import SimpleNamespace
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
+TESTS_DIR = Path(__file__).resolve().parent
+for _path in (str(PROJECT_ROOT), str(TESTS_DIR)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
 
 import pytest  # noqa: E402
 from PySide6.QtCore import QObject, Qt, Signal  # noqa: E402
+from PySide6.QtGui import QColor  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
+import live_team_fixtures as lf  # noqa: E402
 from src import models  # noqa: E402
 from src.app.service import AppService  # noqa: E402
 from src.config import load_config  # noqa: E402
 from src.ui import theme  # noqa: E402
-from src.ui.live_battle import (  # noqa: E402
-    EMPTY_TITLE,
-    EMPTY_TITLE_LISTEN_FAILED,
-    EMPTY_TITLE_NO_CONTROLLER,
-    LiveBattlePage,
-    STATUS_ENDED,
-    STATUS_LINE_TEXT,
-    STATUS_NO_CONTROLLER,
-    STATUS_NO_MATCHER,
-)
+from src.ui.live_battle import LiveBattlePage  # noqa: E402
+from src.ui.live_teams import COLUMN_INDEX  # noqa: E402
 from src.ui.main_window import MainWindow  # noqa: E402
-from src.ui.result_table import summary_text_for_matches  # noqa: E402
-from src.ui.table_model import COLUMNS, STATS_STATE_UNAVAILABLE  # noqa: E402
+from src.ui.result_table import ResultTablePanel  # noqa: E402
+from src.ui.table_model import COLUMNS  # noqa: E402
 
 TARGET_WINDOW_WIDTH = 1920
 TARGET_WINDOW_HEIGHT = 1080
 OWN_TEAM = 1
 BATTLE_ID = "1494779263765941"
+
+# 判据质量（审计 2026-11-27 N5/C3/C4）：用户可见中文文案的期望值必须是**测试侧字面量**，
+# ⛔ 不 import 实现里的 STATUS_*/EMPTY_* 常量（同一常量自证 ⇒ 改一个字也不会红）。
+LITERAL_STATUS_LINE = "状态：未连接 · 等待本机桥接数据"
+LITERAL_STATUS_ENDED = "状态：对局已结束 · 保留本局结果（与录像页互不影响）"
+LITERAL_STATUS_NO_CONTROLLER = "状态：桥接模块未就绪 · 暂不接收实时数据（等待插件桥接集成）"
+LITERAL_STATUS_NO_MATCHER = "状态：匹配服务未就绪 · 仅显示本局名单（封禁匹配待集成）"
+LITERAL_EMPTY_TITLE = "尚无实时对局数据"
+LITERAL_EMPTY_TITLE_LISTEN_FAILED = "桥接未连接"
+LITERAL_EMPTY_TITLE_NO_CONTROLLER = "桥接模块未就绪"
 
 # 与 src/live/契约-给T21.md 一致的协议 player 结构（name/dbid/team/tank/clan/bot/anonymous）。
 RAW_PLAYERS = [
@@ -271,112 +278,161 @@ def start_and_push(page, controller, payload=None) -> None:
     settle(QApplication.instance())
 
 
-# ---------------------------------------------------------------- 1) 结构一致
-def test_live_page_structure_matches_replay_page(qapp):
-    """实时页与录像结果页共用同一套表结构：24 列 / 筛选 / 汇总 / 明细。"""
+# ---------------------------------------------------------------- 30 人新布局夹具
+def load_30_page(qapp):
+    """构造 30 人夹具（own_team=2、敌我交替、5 命中）的实时页并推一局，返回 (page, controller, service)。"""
+    service = lf.make_stub_service(matches=lf.build_matches())
+    controller = lf.make_fake_controller()
+    page = lf.make_page(qapp, service=service, controller=controller,
+                        width=TARGET_WINDOW_WIDTH, height=TARGET_WINDOW_HEIGHT)
+    ok = lf.load_live_battle(qapp, page, controller, battle=lf.make_battle(),
+                             expected_rows=lf.PLAYER_COUNT)
+    if not ok:
+        close_page(page)
+        raise AssertionError("30 人名册未完成渲染")
+    return page, controller, service
+
+
+def cell_bg(block, row: int, column: int):
+    model = block.model
+    return model.data(model.index(row, column), Qt.ItemDataRole.BackgroundRole)
+
+
+def color_hex(value) -> str:
+    if value is None:
+        return ""
+    try:
+        return QColor(value).name().lower()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def row_by_nickname(page, block, nickname: str) -> int:
+    player = next((item for item in page.get_matches()
+                   if str(getattr(item, "nickname", "")) == nickname), None)
+    if player is None:
+        return -1
+    return int(block.model.row_for_player(player))
+
+
+# ---------------------------------------------------------------- 1) 双队 7 列结构
+def test_live_page_structure_is_dual_team_seven_columns(qapp):
+    """实时页结构：左右两块 TeamBlock、每侧 7 列（逐字），旧 24 列同款结构已删除。"""
     page = make_page(qapp)
     try:
-        titles = [page.model.headerData(index, Qt.Orientation.Horizontal)
-                  for index in range(page.model.columnCount())]
-        assert titles == [column["title"] for column in COLUMNS], titles
+        panel = page.teams_panel
+        assert hasattr(panel, "own_block") and hasattr(panel, "enemy_block")
+        assert panel.own_block.side == "own" and panel.enemy_block.side == "enemy"
+        for block in (panel.own_block, panel.enemy_block):
+            assert block.model.columnCount() == 7
+            titles = [block.model.headerData(index, Qt.Orientation.Horizontal)
+                      for index in range(block.model.columnCount())]
+            assert titles == lf.EXPECTED_COLUMN_TITLES, titles
+            assert block.table.objectName() == "TeamTable"
         assert page.id_only_check.text() == "仅看 ID 命中"
         assert page.hits_only_check.text() == "只看命中"
         assert page.level_combo.count() == 3
-        assert page.table.objectName() == "ResultTable"
-        assert page.detail_panel is not None
         assert page.count_label.text() == "—" and page.summary_label.text() == "—"
-        # 初始空态（尚无实时对局数据）
-        assert page.empty_title.text() == EMPTY_TITLE
+        assert page.empty_title.text() == LITERAL_EMPTY_TITLE
+        assert panel.stack.currentIndex() == 0
+        # 旧 24 列同款接口已随改版删除（避免误导后续代码/测试）
+        for legacy_attr in ("model", "table", "table_panel", "result_title"):
+            assert not hasattr(page, legacy_attr), legacy_attr
         assert page.get_matches() == []
         assert page.latest_battle() is None
     finally:
         close_page(page)
 
 
-# ---------------------------------------------------------------- 2) battle_started → 同款表格
-def test_battle_started_renders_groups_colors_and_summary(qapp):
-    """收到名册后：与录像页同款分组（我方=own_team）、黄红标色、匹配方式与人数汇总。"""
-    controller = FakeController()
-    page = make_page(qapp, controller=controller)
+# ---------------------------------------------------------------- 2) battle_started → 双队渲染
+def test_battle_started_renders_dual_sides_colors_and_summary(qapp):
+    """收到 30 人名册：左 15（我方 team=2）/ 右 15（敌方）、昵称列队伍色、
+    命中行第 2–7 列封禁色、本人加粗、人数汇总。"""
+    page, _controller, _service = load_30_page(qapp)
     try:
-        start_and_push(page, controller)
-        # 4 名玩家 + 2 个组头
-        assert page.model.total_player_count() == 4
-        assert page.model.rowCount() == 6
-        assert page.model.recorder_team() == OWN_TEAM
-        labels = [page.model.group_label(row) for row in range(page.model.rowCount())
-                  if page.model.is_group_row(row)]
-        assert labels == ["绿方 · 我方（2 人）", "红方 · 敌方（2 人）"], labels
-        # 表页与汇总
-        assert page.stack.currentIndex() == 1
-        assert page.count_label.text() == "显示 4 / 4 人"
-        expected_summary = summary_text_for_matches(make_matches(RAW_PLAYERS))
-        assert page.summary_label.text() == expected_summary, page.summary_label.text()
-        assert "命中 2 人" in page.summary_label.text()
-        # 黄 / 红标色走主题动态取色
-        row_of = {page.model.row_object(row).nickname: row for row in page.model.player_rows()}
-        red_bg = page.model.data(page.model.index(row_of["红名玩家01"], 0),
-                                 Qt.ItemDataRole.BackgroundRole)
-        yellow_bg = page.model.data(page.model.index(row_of["昵称命中02"], 0),
-                                    Qt.ItemDataRole.BackgroundRole)
-        assert red_bg is not None and red_bg.name().lower() == theme.color("red_bg")
-        assert yellow_bg is not None and yellow_bg.name().lower() == theme.color("yellow_bg")
-        # 匹配方式 / 封禁次数列
-        assert page.model.data(page.model.index(row_of["红名玩家01"], 3),
-                               Qt.ItemDataRole.DisplayRole) == "2 次"
-        assert page.model.data(page.model.index(row_of["红名玩家01"], 7),
-                               Qt.ItemDataRole.DisplayRole) == "ID 确认"
-        assert page.model.data(page.model.index(row_of["昵称命中02"], 7),
-                               Qt.ItemDataRole.DisplayRole) == "昵称匹配"
-        # 状态：本局数据已就绪 + 徽标本局进行中 + 对局信息来自桥接
+        panel = page.teams_panel
+        own, enemy = page.get_sides()
+        assert (len(own), len(enemy)) == (15, 15)
+        assert {item.team for item in own} == {lf.OWN_TEAM}
+        assert {item.team for item in enemy} == {lf.ENEMY_TEAM}
+        assert panel.own_block.model.rowCount() == 15
+        assert panel.enemy_block.model.rowCount() == 15
+        assert panel.stack.currentIndex() == 1
+        assert panel.count_label.text() == "显示 30 / 30 人"
+        summary = panel.summary_label.text()
+        for fragment in ("命中 5 人", "ID 确认 3", "昵称匹配 2",
+                         "我方 15 人 / 敌方 15 人", "默认按封禁次数降序"):
+            assert fragment in summary, fragment
+        own_block, enemy_block = panel.own_block, panel.enemy_block
+        red_row = row_by_nickname(page, own_block, "PVP_老六")
+        self_row = row_by_nickname(page, own_block, lf.SELF_NAME)
+        enemy_yellow_row = row_by_nickname(page, enemy_block, "ColdSteel")
+        clean_row = row_by_nickname(page, own_block, "Shadow_Knife")
+        enemy_clean_row = row_by_nickname(page, enemy_block, "复仇-沃尔特")
+        assert color_hex(cell_bg(own_block, clean_row, 0)) == color_hex(theme.color("team_own_bg"))
+        assert color_hex(cell_bg(enemy_block, enemy_clean_row, 0)) == \
+            color_hex(theme.color("team_enemy_bg"))
+        for column in range(1, 7):
+            assert color_hex(cell_bg(own_block, red_row, column)) == \
+                color_hex(theme.color("red_bg")), column
+            assert color_hex(cell_bg(own_block, self_row, column)) == \
+                color_hex(theme.color("yellow_bg")), column
+            assert color_hex(cell_bg(enemy_block, enemy_yellow_row, column)) == \
+                color_hex(theme.color("yellow_bg")), column
+            assert cell_bg(own_block, clean_row, column) is None, column
+        # 本人昵称加粗（全表仅 1 行）
+        bold = []
+        for side_block in (own_block, enemy_block):
+            for row in range(side_block.model.rowCount()):
+                font = side_block.model.data(side_block.model.index(row, 0),
+                                             Qt.ItemDataRole.FontRole)
+                if font is not None and font.bold():
+                    bold.append(side_block.model.player_at(row).nickname)
+        assert bold == [lf.SELF_NAME], bold
+        # 状态 / 徽标 / 对局信息
         assert "本局数据已就绪" in page.status_text()
         assert page.battle_badge_text() == "本局进行中"
-        assert page.get_battle()["map"] == "费舍尔湾"
-        assert page.get_battle()["battle_id"] == BATTLE_ID
+        assert page.get_battle()["map"] == lf.MAP_NAME
+        assert page.get_battle()["battle_id"] == lf.BATTLE_ID
     finally:
         close_page(page)
 
 
-def test_battle_columns_are_placeholders_not_live_damage(qapp):
-    """不抓实时伤害：战斗数据列显示「—」；车型列来自名册，明细战绩字段为「—」。"""
-    controller = FakeController()
-    page = make_page(qapp, controller=controller)
+def test_no_combat_columns_and_detail_live_mode(qapp):
+    """不抓实时伤害：7 列契约固定（无战斗列/匹配方式列）；车型列来自名册；
+    明细 live 模式隐藏「当局战绩 / 综合战绩 / 军团档案」三卡。"""
+    page, _controller, _service = load_30_page(qapp)
     try:
-        start_and_push(page, controller)
-        stats_columns = [index for index, column in enumerate(COLUMNS)
-                         if column["key"] in ("combat", "xp", "damage", "shots", "kills",
-                                              "mileage")]
-        assert page.model.stats_state() == STATS_STATE_UNAVAILABLE
-        for row in page.model.player_rows():
-            for column in stats_columns:
-                assert page.model.data(page.model.index(row, column),
-                                       Qt.ItemDataRole.DisplayRole) == "—"
-        # 车型列：来自实时名册的坦克名（非战斗数据）
-        vehicle_column = [item["key"] for item in COLUMNS].index("vehicle")
-        first_row = page.model.first_player_row()
-        vehicle_text = page.model.data(page.model.index(first_row, vehicle_column),
-                                       Qt.ItemDataRole.DisplayRole)
-        assert vehicle_text and vehicle_text != "—", vehicle_text
-        # 明细面板：封禁记录在，战斗数值「—」
-        page.table.setCurrentIndex(page.model.index(first_row, 0))
-        page.table.selectRow(first_row)
-        settle(qapp)
-        assert page.detail_panel.record_table.rowCount() == 2
-        assert set(page.detail_panel.battle_values["damage"].text()) == {"—"}
-        assert page.detail_panel.battle_values["tank"].text() != "—"
+        panel = page.teams_panel
+        titles = [panel.own_block.model.headerData(index, Qt.Orientation.Horizontal)
+                  for index in range(panel.own_block.model.columnCount())]
+        assert titles == lf.EXPECTED_COLUMN_TITLES, titles
+        joined = " ".join(titles)
+        for removed in ("本局效率", "伤害", "射击", "经验", "行驶里程", "匹配方式", "账号ID"):
+            assert removed not in joined, removed
+        vehicle_column = COLUMN_INDEX["vehicle"]
+        for row in range(panel.own_block.model.rowCount()):
+            text = panel.own_block.model.data(panel.own_block.model.index(row, vehicle_column),
+                                              Qt.ItemDataRole.DisplayRole)
+            assert text and text != "—", (row, text)
+        detail = page.detail_panel
+        assert detail._live_mode is True
+        assert detail.battle_card.isHidden() is True
+        assert detail.player_stats_card.isHidden() is True
+        assert detail.clan_card.isHidden() is True
     finally:
         close_page(page)
 
 
 def test_detail_panel_shows_records_source_and_batch(qapp):
-    """明细面板：封禁记录条数 / 来源批次 / 公告链接（与录像页同款字段）。"""
+    """明细面板：封禁记录条数 / 来源批次 / 公告链接 / 档位徽标（与录像页同款字段）。"""
     controller = FakeController()
     page = make_page(qapp, controller=controller)
     try:
         start_and_push(page, controller)
-        player = next(item for item in page.model.total_rows() if item.nickname == "红名玩家01")
-        page.table_panel.select_player(player)
-        settle(qapp)
+        player = next(item for item in page.get_matches() if item.nickname == "红名玩家01")
+        page.teams_panel.select_player(player)
+        settle(qapp, 6)
         detail = page.detail_panel
         assert detail.name_label.text() == "红名玩家01"
         assert "ID 确认" in detail.match_badge.text()
@@ -420,107 +476,95 @@ def _make_query_result(matches: list):
     return SimpleNamespace(summary=summary, is_partial=False)
 
 
-def test_live_table_identical_to_replay_page_for_same_matches(qapp):
-    """同一批 MatchedPlayer：实时页与录像页的分组 / 排序 / 单元格文案完全一致。"""
-    matches = make_matches(RAW_PLAYERS)
-    controller = FakeController()
-    page = make_page(qapp, controller=controller)
+def test_replay_page_24_column_contract_unchanged(qapp):
+    """原「实时页与录像页逐项一致」测试替换：改版后两页刻意不同款，
+    录像页 24 列 / result_title / ResultTablePanel 必须零回归。"""
     window, service = make_window(qapp)
     try:
-        start_and_push(page, controller)
-        # 录像页用同一批 matches 造出同款结果（我方 = 队首玩家队伍）
-        window.model.set_rows(matches, _make_replay_detail(RAW_PLAYERS), recorder_team=OWN_TEAM)
-        window.model.set_stats(STATS_STATE_UNAVAILABLE, {})
-        window._apply_filters()
-        window.stack.setCurrentIndex(1)
-        window._query_result = _make_query_result(matches)
-        window._refresh_summary()
-        settle(qapp)
-        # 行结构 / 组头 / 每个单元格文案逐项一致
-        assert page.model.rowCount() == window.model.rowCount()
-        for row in range(page.model.rowCount()):
-            if page.model.is_group_row(row):
-                assert page.model.group_label(row) == window.model.group_label(row)
-                continue
-            for column in range(len(COLUMNS)):
-                live_text = page.model.data(page.model.index(row, column),
-                                            Qt.ItemDataRole.DisplayRole)
-                replay_text = window.model.data(window.model.index(row, column),
-                                                Qt.ItemDataRole.DisplayRole)
-                assert live_text == replay_text, (row, column, live_text, replay_text)
-            live_bg = page.model.data(page.model.index(row, 0), Qt.ItemDataRole.BackgroundRole)
-            replay_bg = window.model.data(window.model.index(row, 0),
-                                          Qt.ItemDataRole.BackgroundRole)
-            assert (live_bg.name() if live_bg else None) == \
-                (replay_bg.name() if replay_bg else None)
-        # 人数汇总文案逐字一致
-        assert page.summary_label.text() == window.summary_label.text()
-        assert page.count_label.text() == window.count_label.text()
+        assert isinstance(window.table_panel, ResultTablePanel)
+        assert window.model.columnCount() == 24
+        titles = [window.model.headerData(index, Qt.Orientation.Horizontal)
+                  for index in range(window.model.columnCount())]
+        assert titles == [column["title"] for column in COLUMNS], titles
+        assert window.result_title is not None
+        assert window.result_title.text()
+        assert window.table.objectName() == "ResultTable"
+        # 实时页不再共享录像页的 24 列表格
+        assert window.page_stack.count() == 2
+        assert not hasattr(window.live_battle_page, "model")
+        assert window.live_battle_page.teams_panel is not None
     finally:
-        close_page(page)
         close_window(window, service)
 
 
-def test_filters_match_replay_page(qapp):
-    """筛选（仅看 ID 命中 / 只看命中 / 红黄标色）与录像页同数据同结果。"""
-    matches = make_matches(RAW_PLAYERS)
-    controller = FakeController()
-    page = make_page(qapp, controller=controller)
-    window, service = make_window(qapp)
+def test_filters_apply_to_both_sides(qapp):
+    """筛选对左右两侧同时生效（30 人夹具）：只看命中 左 3/右 2、仅看 ID 左 2/右 1、
+    标色红 左 1/右 1、标色黄 左 2/右 1；计数与恢复后行数正确。"""
+    page, _controller, _service = load_30_page(qapp)
     try:
-        start_and_push(page, controller)
-        window.model.set_rows(matches, _make_replay_detail(RAW_PLAYERS), recorder_team=OWN_TEAM)
-        window.model.set_stats(STATS_STATE_UNAVAILABLE, {})
-        window._query_result = _make_query_result(matches)
-        window._apply_filters()
-        settle(qapp)
-        cases = [
-            {"id_only": True, "hits_only": False, "level": 0},
-            {"id_only": False, "hits_only": True, "level": 0},
-            {"id_only": False, "hits_only": False, "level": 1},
-            {"id_only": False, "hits_only": False, "level": 2},
-        ]
-        for case in cases:
-            page.id_only_check.setChecked(case["id_only"])
-            page.hits_only_check.setChecked(case["hits_only"])
-            page.level_combo.setCurrentIndex(case["level"])
-            window.id_only_check.setChecked(case["id_only"])
-            window.hits_only_check.setChecked(case["hits_only"])
-            window.level_combo.setCurrentIndex(case["level"])
-            page._on_filters_changed()
-            window._on_filter_changed()
-            settle(qapp)
-            live_names = [item.nickname for item in page.model.visible_rows()]
-            replay_names = [item.nickname for item in window.model.visible_rows()]
-            assert live_names == replay_names, (case, live_names, replay_names)
-            assert page.count_label.text() == window.count_label.text(), case
-            assert page.model.rowCount() == window.model.rowCount(), case
+        panel = page.teams_panel
+
+        def counts() -> tuple:
+            return (panel.own_block.model.rowCount(), panel.enemy_block.model.rowCount())
+
+        panel.hits_only_check.setChecked(True)
+        settle(qapp, 6)
+        assert counts() == (3, 2)
+        assert panel.count_label.text() == "显示 5 / 30 人"
+        assert panel.own_block.title_label.isVisible() is True
+        assert panel.enemy_block.title_label.isVisible() is True
+        panel.hits_only_check.setChecked(False)
+
+        panel.id_only_check.setChecked(True)
+        settle(qapp, 6)
+        assert counts() == (2, 1)
+        assert panel.count_label.text() == "显示 3 / 30 人"
+        panel.id_only_check.setChecked(False)
+
+        panel.level_combo.setCurrentIndex(1)  # 红标
+        settle(qapp, 6)
+        assert counts() == (1, 1)
+        assert panel.count_label.text() == "显示 2 / 30 人"
+
+        panel.level_combo.setCurrentIndex(2)  # 黄标
+        settle(qapp, 6)
+        assert counts() == (2, 1)
+        assert panel.count_label.text() == "显示 3 / 30 人"
+
+        panel.level_combo.setCurrentIndex(0)  # 全部
+        settle(qapp, 6)
+        assert counts() == (15, 15)
+        assert panel.count_label.text() == "显示 30 / 30 人"
     finally:
         close_page(page)
-        close_window(window, service)
 
 
 # ---------------------------------------------------------------- 4) 结束保留
 def test_battle_ended_keeps_rows_and_marks_ended(qapp):
-    """battle_ended 后保留本局结果，徽标 / 状态 / 汇总标注「对局已结束」。"""
+    """battle_ended 后保留本局结果，徽标 / 状态 / 汇总 / 两侧队头标注「对局已结束」。"""
     controller = FakeController()
     page = make_page(qapp, controller=controller)
     try:
         start_and_push(page, controller)
-        rows_before = page.model.rowCount()
-        selected = page.model.first_player_row()
-        page.table_panel.select_player(page.model.row_object(selected))
-        settle(qapp)
+        panel = page.teams_panel
+        rows_before = panel.total_count()
+        red_player = next(item for item in page.get_matches()
+                          if item.nickname == "红名玩家01")
+        panel.select_player(red_player)
+        settle(qapp, 4)
         controller.push_battle_ended()
-        settle(qapp)
-        assert page.model.rowCount() == rows_before
-        assert page.model.total_player_count() == 4
+        settle(qapp, 6)
+        assert panel.total_count() == rows_before == 4
+        assert (panel.own_block.model.rowCount(),
+                panel.enemy_block.model.rowCount()) == (2, 2)
         assert page.battle_badge_text() == "对局已结束"
-        assert "对局已结束" in page.status_text()
-        assert "对局已结束" in page.summary_label.text()
-        # 选中行与明细保留
-        assert page.table.currentIndex().row() >= 0
-        assert page.detail_panel.name_label.text() != "未选择玩家"
+        assert page.status_text() == LITERAL_STATUS_ENDED
+        assert "对局已结束" in panel.summary_label.text()
+        assert "对局已结束" in panel.own_block.meta_label.text()
+        assert "对局已结束" in panel.enemy_block.meta_label.text()
+        # 选中与明细保留
+        assert panel.selected_player() is not None
+        assert page.detail_panel.name_label.text() == "红名玩家01"
     finally:
         close_page(page)
 
@@ -542,16 +586,19 @@ def test_switch_pages_keeps_live_and_replay_state_independent(qapp):
         window._current_replay = sentinel
         replay_rows = window.model.rowCount()
         settle(qapp)
-        # 实时页一局数据
+        # 实时页一局数据（4 人小名册：左 2 / 右 2）
         window.live_battle_button.click()
         settle(qapp)
         assert window.start_live_listener() is True
         controller.push_battle_started()
         assert wait_until(qapp, lambda: bool(window.live_battle_page.get_matches()))
-        settle(qapp)
-        live_rows = window.live_battle_page.model.rowCount()
-        assert live_rows == 6
-        # 切到「对局中」页时录像区隐藏（纵向空间让给同款结果表），切回时恢复
+        settle(qapp, 6)
+        live_panel = window.live_battle_page.teams_panel
+        live_total = live_panel.total_count()
+        live_own_rows = live_panel.own_block.model.rowCount()
+        assert live_total == 4
+        assert live_own_rows == 2
+        # 切到「对局中」页时录像区隐藏（纵向空间让给实时页），切回时恢复
         assert window._replay_bar.isVisible() is False
         # 来回切页
         for _ in range(3):
@@ -565,7 +612,8 @@ def test_switch_pages_keeps_live_and_replay_state_independent(qapp):
             settle(qapp)
             assert window.page_stack.currentIndex() == 1
             assert window._replay_bar.isVisible() is False
-            assert window.live_battle_page.model.rowCount() == live_rows
+            assert window.live_battle_page.teams_panel.total_count() == live_total
+            assert window.live_battle_page.teams_panel.own_block.model.rowCount() == live_own_rows
             assert window.live_battle_page.get_battle()["battle_id"] == BATTLE_ID
         assert window._current_replay is sentinel
     finally:
@@ -629,7 +677,7 @@ def test_default_window_does_not_bind_any_port(qapp):
     try:
         assert window.live_battle_page.is_listening() is False
         assert controller.start_calls == []
-        assert window.live_battle_page.status_text() == STATUS_LINE_TEXT
+        assert window.live_battle_page.status_text() == LITERAL_STATUS_LINE
     finally:
         close_window(window, service)
 
@@ -643,7 +691,7 @@ def test_port_conflict_shows_chinese_status(qapp):
         assert page.start_listener() is False
         assert "端口" in page.status_text() and "占用" in page.status_text(), page.status_text()
         assert page.battle_badge_text() == "桥接异常"
-        assert page.empty_title.text() == EMPTY_TITLE_LISTEN_FAILED
+        assert page.empty_title.text() == LITERAL_EMPTY_TITLE_LISTEN_FAILED
         assert "39301" in page.empty_hint.text()
         # 页面仍可用（不崩、无异常）
         assert page.get_matches() == []
@@ -660,15 +708,15 @@ def test_missing_controller_degrades_chinese_status(qapp):
     settle(qapp)
     try:
         assert page.start_listener() is False
-        assert page.status_text() == STATUS_NO_CONTROLLER
-        assert page.empty_title.text() == EMPTY_TITLE_NO_CONTROLLER
+        assert page.status_text() == LITERAL_STATUS_NO_CONTROLLER
+        assert page.empty_title.text() == LITERAL_EMPTY_TITLE_NO_CONTROLLER
         assert page.is_listening() is False
     finally:
         close_page(page)
 
 
 def test_missing_match_service_shows_roster_only(qapp):
-    """匹配服务未就绪：仍显示本局名单（未命中），状态给中文降级说明。"""
+    """匹配服务未就绪：左右双队仍显示本局名册（未命中），状态给中文降级说明。"""
     controller = FakeController()
     page = LiveBattlePage(service=SimpleNamespace(cfg=None), controller=controller)
     page.resize(1200, 800)
@@ -677,37 +725,47 @@ def test_missing_match_service_shows_roster_only(qapp):
     try:
         assert page.start_listener() is True
         controller.push_battle_started()
-        settle(qapp)
-        assert page.model.total_player_count() == 4
-        assert page.status_text() == STATUS_NO_MATCHER
-        assert "命中 0 人" in page.summary_label.text()
+        settle(qapp, 6)
+        panel = page.teams_panel
+        assert panel.total_count() == 4
+        assert (panel.own_block.model.rowCount(),
+                panel.enemy_block.model.rowCount()) == (2, 2)
+        assert page.status_text() == LITERAL_STATUS_NO_MATCHER
+        assert "命中 0 人" in panel.summary_label.text()
         # 降级仍显示本局名单（表格页），不弹空态
-        assert page.stack.currentIndex() == 1
+        assert panel.stack.currentIndex() == 1
     finally:
         close_page(page)
 
 
 # ---------------------------------------------------------------- 7) 主题
-def test_dark_theme_uses_dark_ban_colors(qapp):
-    """深色主题：黄/红标色取深色系（theme.color 动态值），切回浅色恢复原值。"""
+def test_dark_theme_uses_dark_team_and_ban_colors(qapp):
+    """深色主题：昵称列队伍底色 + 封禁列黄/红取 DARK_PALETTE 值，切回浅色恢复浅色值。"""
     theme.apply_theme(qapp, theme.THEME_MODE_DARK)
-    controller = FakeController()
-    page = make_page(qapp, controller=controller)
+    assert theme.is_dark()
+    page, _controller, _service = load_30_page(qapp)
     try:
-        start_and_push(page, controller)
-        row_of = {page.model.row_object(row).nickname: row for row in page.model.player_rows()}
-        dark_red = page.model.data(page.model.index(row_of["红名玩家01"], 0),
-                                   Qt.ItemDataRole.BackgroundRole)
-        assert dark_red is not None
-        assert dark_red.name().lower() == theme.color("red_bg").lower()
-        assert dark_red.name().lower() == theme.DARK_PALETTE.red_bg.lower()
-        # 切浅色：实时页刷新后取浅色值
+        panel = page.teams_panel
+        own, enemy = panel.own_block, panel.enemy_block
+        clean_own = row_by_nickname(page, own, "Shadow_Knife")
+        clean_enemy = row_by_nickname(page, enemy, "复仇-沃尔特")
+        red_row = row_by_nickname(page, own, "PVP_老六")
+        self_row = row_by_nickname(page, own, lf.SELF_NAME)
+        ban_column = COLUMN_INDEX["ban_count"]
+        assert color_hex(cell_bg(own, clean_own, 0)) == \
+            color_hex(theme.DARK_PALETTE.team_own_bg)
+        assert color_hex(cell_bg(enemy, clean_enemy, 0)) == \
+            color_hex(theme.DARK_PALETTE.team_enemy_bg)
+        assert color_hex(cell_bg(own, red_row, ban_column)) == \
+            color_hex(theme.DARK_PALETTE.red_bg)
+        assert color_hex(cell_bg(own, self_row, ban_column)) == \
+            color_hex(theme.DARK_PALETTE.yellow_bg)
+        # 切浅色：实时页 refresh 后取浅色值
         theme.apply_theme(qapp, theme.THEME_MODE_LIGHT)
+        page.refresh_theme()
         settle(qapp, 6)
-        light_red = page.model.data(page.model.index(row_of["红名玩家01"], 0),
-                                    Qt.ItemDataRole.BackgroundRole)
-        assert light_red is not None
-        assert light_red.name().lower() == theme.COLOR_RED_BG.lower()
+        assert color_hex(cell_bg(own, clean_own, 0)) == color_hex(theme.color("team_own_bg"))
+        assert color_hex(cell_bg(own, red_row, ban_column)) == color_hex(theme.color("red_bg"))
     finally:
         close_page(page)
 
@@ -751,21 +809,21 @@ def test_real_controller_end_to_end(qapp):
             "players": RAW_PLAYERS}))
         assert wait_until(qapp, lambda: len(page.get_matches()) == 4, timeout_s=20), \
             "实时名册未渲染"
-        settle(qapp)
-        assert page.model.total_player_count() == 4
-        assert page.model.recorder_team() == OWN_TEAM
-        labels = [page.model.group_label(row) for row in range(page.model.rowCount())
-                  if page.model.is_group_row(row)]
-        assert labels == ["绿方 · 我方（2 人）", "红方 · 敌方（2 人）"], labels
-        assert "命中 2 人" in page.summary_label.text()
+        settle(qapp, 6)
+        panel = page.teams_panel
+        own, enemy = page.get_sides()
+        assert (len(own), len(enemy)) == (2, 2)
+        assert panel.total_count() == 4
+        assert panel.count_label.text() == "显示 4 / 4 人"
+        assert "命中 2 人" in panel.summary_label.text()
         assert page.get_battle()["battle_id"] == BATTLE_ID
         # 结束事件：保留结果并标注已结束
         client.sendall(protocol.encode_message({
             "v": 1, "type": "battle_end", "battle_id": BATTLE_ID,
             "reason": "arena_gone", "ts": time.time()}))
         assert wait_until(qapp, lambda: page.battle_badge_text() == "对局已结束", timeout_s=20)
-        assert page.model.total_player_count() == 4
-        assert page.status_text() == STATUS_ENDED
+        assert panel.total_count() == 4
+        assert page.status_text() == LITERAL_STATUS_ENDED
         # 关闭工具：controller 停止（优雅停止，不残留监听线程）
         window.shutdown()
         assert controller.is_running() is False
@@ -789,7 +847,7 @@ def test_page_scope_note_is_neutral(qapp):
         assert "历史封禁" in scope
         assert "overlay" in scope
         assert "伤害" in scope
-        assert page.empty_hint.text() == EMPTY_TITLE or True  # 空态提示存在
+        assert "待插件" in page.empty_hint.text()  # 初始空态提示（字面量片段，替代恒真 or True 死断言）
         assert "同款" in page.empty_hint.text() or "封禁记录" in page.empty_hint.text()
     finally:
         close_page(page)
