@@ -13,7 +13,7 @@ from typing import Any, Optional
 
 try:
     from PySide6.QtCore import QPoint, Qt, Signal
-    from PySide6.QtGui import QGuiApplication
+    from PySide6.QtGui import QColor, QGuiApplication
     from PySide6.QtWidgets import (
         QAbstractItemView,
         QApplication,
@@ -37,6 +37,7 @@ try:
 except ImportError:  # 便于无 PySide6 环境下静态检查
     Qt = None  # type: ignore[assignment]
     Signal = None  # type: ignore[assignment]
+    QColor = None  # type: ignore[assignment]
     QDialog = QFrame = QWidget = object  # type: ignore[assignment]
 
 try:
@@ -72,6 +73,64 @@ SOURCE_TYPE_LABELS = {
 
 # F4：综合战绩口径（盒子 index 近 1500 场标准局，非官方数据）。
 PLAYER_STATS_SCOPE = "偶游盒子 · 最近 1500 场标准局 · 仅供参考、非官方数据"
+
+# ---------------------------------------------------------------- T7 军团档案
+# 固定口径 / 免责小字（与 src/fetcher/clan.py 的 CLAN_MATCH_NOTE、README 免责一致）。
+CLAN_SCOPE_NOTE = (
+    "口径：官方只提供当前成员快照（退团 / 入团时成员数会变）；「历史命中」= 成员个人历史上过封禁名单，"
+    "不代表在军团期间被封，也不代表军团整体违规。"
+)
+CLAN_MATCH_NOTE_UI = (
+    "名单库仅最新一期 100 条记录带账号 ID，其余按昵称匹配，可能同名误报；"
+    "命中成员明细已标注匹配方式，请勿据此判定军团整体违规。"
+)
+# partial 录像不解析账号 / 军团 ID：禁止按军团缩写猜测。
+CLAN_NO_ID_HINT = (
+    "该玩家没有可用军团 ID（partial 录像不解析账号 / 军团 ID；无军团玩家也没有 ID），"
+    "无法查询军团档案；不按军团缩写猜测。"
+)
+CLAN_SELECTED_HINT = "未查询：点「查询军团档案」按需联网（缓存优先，官方公开数据只读）"
+CLAN_NO_PLAYER_HINT = "未选择玩家：选中一名玩家后可查询其军团档案"
+CLAN_QUERY_BUTTON_TEXT = "查询军团档案"
+CLAN_REFRESH_BUTTON_TEXT = "刷新军团档案"
+CLAN_QUERY_LOADING_TEXT = "查询中…"
+CLAN_REFRESH_LOADING_TEXT = "刷新中…"
+# T6 结果状态里带「军团成员数据」的三种（其余状态只展示失败 / 空态原因）。
+CLAN_DATA_STATUSES = ("ok", "cached", "stale")
+CLAN_HIT_COLUMNS = ("昵称", "角色", "封禁次数", "永久", "最近日期", "匹配方式")
+CLAN_HIT_TABLE_WIDTHS = [76, 50, 44, 32, 88, 64]
+CLAN_MATCH_TYPE_LABELS = {
+    models.MATCH_TYPE_ID: "ID 精确",
+    models.MATCH_TYPE_NICKNAME: "昵称匹配",
+}
+# 军团档案状态 -> 主题语义色（深色主题下取到的是亮色文字，避免黑底黑字）。
+CLAN_STATUS_COLOR_ROLES = {
+    "danger": "danger_text",
+    "warning": "warning_text",
+    "loading": "muted",
+    "hint": "muted",
+    "ok": "muted",
+    "cached": "muted",
+    "muted": "muted",
+}
+
+
+def normalize_clan_id(value: Any) -> Optional[int]:
+    """把任意值归一为正整数军团 ID；缺失 / 非法（含 0 / 负数 / 布尔）返回 None。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        clan_id = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return clan_id if clan_id > 0 else None
+
+
+def player_clan_id(player: Any) -> Optional[int]:
+    """取玩家可查询的军团 ID（正整数）；缺失 / 非法返回 None（partial 录像没有 clan_id）。"""
+    if player is None:
+        return None
+    return normalize_clan_id(getattr(player, "clan_id", None))
 
 
 def _table_item(text: str, align: Any = None, color: Any = None) -> Any:
@@ -265,7 +324,7 @@ BATTLE_FIELDS_PER_ROW = 2
 
 
 class PlayerDetailPanel(QWidget):
-    """右侧明细面板：玩家信息 + 封禁记录 + 当局战绩 + 综合战绩点查。
+    """右侧明细面板：玩家信息 + 封禁记录 + 军团档案 + 当局战绩 + 综合战绩点查。
 
     - 当局战绩：按盒子 battledetail 字段顺序展示（坦克 / 本局效率 / 经验值 /
       射击 / 击穿 / 造成伤害 / 被击中 / 受到的潜在伤害 / 装甲抵消伤害 / 发现敌人 /
@@ -273,10 +332,15 @@ class PlayerDetailPanel(QWidget):
       保卫基地防御点数 / 行驶里程），坦克显示游戏车名；
     - 阵营按「绿方 = 录像者本人所在队」口径展示；
     - 综合战绩：选中玩家只展示已缓存结果（只读 peek，零网络）；标题行右上角单个
-      「刷新」按钮手动强制刷新（force_refresh=True），任意选中玩家均可点击。
+      「刷新」按钮手动强制刷新（force_refresh=True），任意选中玩家均可点击；
+    - 军团档案（T7）：展示军团名 / 缩写 / 成员数 / 历史命中人数 / 其中永久封禁人数 /
+      数据时间 + 命中成员明细；只在点「查询 / 刷新军团档案」时按需联网（主窗口
+      ``ServiceWorker`` 后台线程），partial 录像没有军团 ID 时禁用查询、不按缩写猜测。
     """
 
     player_stats_refresh_requested = Signal(object) if Signal is not None else None
+    # (player, force)：force=False 缓存优先查询 / force=True 强制联网刷新。
+    clan_profile_requested = Signal(object, bool) if Signal is not None else None
 
     def __init__(self, parent: Any = None) -> None:
         super().__init__(parent)
@@ -284,7 +348,14 @@ class PlayerDetailPanel(QWidget):
         self._records: list = []
         self._current_source_url = ""
         self._recorder_team: Any = None
+        # T7 军团档案卡片状态：玩家 / 已展示结果 / 是否查询中 / 状态语义（主题取色用）。
+        self._clan_player: Any = None
+        self._clan_profile: Any = None
+        self._clan_loading = False
+        self._clan_status_kind = "hint"
+        self._clan_theme_signal: Any = None
         self._build_ui()
+        self._connect_theme()
         self.clear()
 
     # ------------------------------------------------------------ 构建
@@ -297,6 +368,7 @@ class PlayerDetailPanel(QWidget):
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         outer.addWidget(scroll)
+        self.scroll_area = scroll
 
         content = QWidget()
         layout = QVBoxLayout(content)
@@ -391,6 +463,10 @@ class PlayerDetailPanel(QWidget):
         record_layout.addWidget(self.record_hint)
         layout.addWidget(record_card)
 
+        # T7：军团档案（当前成员快照 + 成员个人历史命中统计；只在点按钮时按需联网）
+        self.clan_card = self._build_clan_card()
+        layout.addWidget(self.clan_card)
+
         # 当局战绩（盒子同款明细，紧凑多列）
         battle_card = QFrame()
         battle_card.setObjectName("Card")
@@ -470,6 +546,101 @@ class PlayerDetailPanel(QWidget):
 
         self.refresh_player_stats_button.clicked.connect(self._on_player_stats_refresh_clicked)
 
+    def _build_clan_card(self) -> Any:
+        """构建「军团档案」卡片：标题行（查询 / 刷新按钮）+ 关键字段 + 命中成员 + 口径小字。"""
+        clan_card = QFrame()
+        clan_card.setObjectName("Card")
+        clan_layout = QVBoxLayout(clan_card)
+        clan_layout.setContentsMargins(14, 12, 14, 12)
+        clan_layout.setSpacing(8)
+
+        title_row = QHBoxLayout()
+        title_row.setSpacing(6)
+        self.clan_title = QLabel("军团档案")
+        self.clan_title.setObjectName("SectionTitle")
+        self.clan_title.setToolTip(
+            "按玩家所在军团 ID 查询官方公开的当前成员快照，并用本地名单库统计成员个人历史命中；"
+            "只在点击「查询 / 刷新」时联网（只读 GET，相邻请求间隔 ≥2 秒）"
+        )
+        self.clan_query_button = QPushButton(CLAN_QUERY_BUTTON_TEXT)
+        self.clan_query_button.setObjectName("Ghost")
+        self.clan_query_button.setToolTip(
+            "查询该玩家军团的官方公开成员快照（缓存优先，无缓存时联网；只读，不自动请求）"
+        )
+        self.clan_query_button.setEnabled(False)
+        title_row.addWidget(self.clan_title)
+        title_row.addStretch(1)
+        title_row.addWidget(self.clan_query_button)
+        clan_layout.addLayout(title_row)
+
+        # 关键字段（2 列 3 行）：军团名 / 缩写、成员数 / 数据时间、历史命中 / 其中永久。
+        self.clan_values = {}
+        clan_fields = [
+            ("name", "军团名"),
+            ("tag", "军团缩写"),
+            ("members", "成员数"),
+            ("fetched", "数据时间"),
+            ("hits", "历史命中人数"),
+            ("permanent", "其中永久封禁"),
+        ]
+        clan_grid = QGridLayout()
+        clan_grid.setHorizontalSpacing(14)
+        clan_grid.setVerticalSpacing(4)
+        for index, (key, label) in enumerate(clan_fields):
+            name_label = QLabel(label)
+            name_label.setObjectName("FieldName")
+            value_label = QLabel("—")
+            value_label.setObjectName("StatsValue")
+            value_label.setWordWrap(True)
+            self.clan_values[key] = value_label
+            row = index // 2
+            column = (index % 2) * 2
+            clan_grid.addWidget(name_label, row, column)
+            clan_grid.addWidget(value_label, row, column + 1)
+        clan_layout.addLayout(clan_grid)
+
+        # 状态行：未查询 / loading / 成功 / 缓存 / 过期降级 / 失败原因（颜色走 theme 动态取值）。
+        self.clan_status_label = QLabel(CLAN_SELECTED_HINT)
+        self.clan_status_label.setObjectName("StatsHint")
+        self.clan_status_label.setWordWrap(True)
+        clan_layout.addWidget(self.clan_status_label)
+
+        # 命中成员明细（可简表）：昵称 / 角色 / 封禁次数 / 永久 / 最近封禁日期 / 匹配方式。
+        self.clan_hit_table = _plain_table(list(CLAN_HIT_COLUMNS), widths=CLAN_HIT_TABLE_WIDTHS)
+        self.clan_hit_table.setMinimumHeight(92)
+        self.clan_hit_table.setMaximumHeight(150)
+        self.clan_hit_table.setVisible(False)
+        clan_layout.addWidget(self.clan_hit_table)
+        self.clan_hit_hint = QLabel("")
+        self.clan_hit_hint.setObjectName("EmptyHint")
+        self.clan_hit_hint.setWordWrap(True)
+        self.clan_hit_hint.setVisible(False)
+        clan_layout.addWidget(self.clan_hit_hint)
+
+        # 后端统一提示（profile.message，含口径声明）+ 匹配方式标注（昵称匹配可能同名误报）。
+        self.clan_message_label = QLabel("")
+        self.clan_message_label.setObjectName("StatsHint")
+        self.clan_message_label.setWordWrap(True)
+        clan_layout.addWidget(self.clan_message_label)
+        self.clan_match_note = QLabel("")
+        self.clan_match_note.setObjectName("WarnHint")
+        self.clan_match_note.setWordWrap(True)
+        self.clan_match_note.setVisible(False)
+        clan_layout.addWidget(self.clan_match_note)
+
+        # 固定口径 / 免责小字（始终展示，满足「官方只有当前快照 / 不代表军团违规 / 可能同名误报」）。
+        self.clan_scope_label = QLabel(CLAN_SCOPE_NOTE)
+        self.clan_scope_label.setObjectName("StatsHint")
+        self.clan_scope_label.setWordWrap(True)
+        clan_layout.addWidget(self.clan_scope_label)
+        self.clan_notice_label = QLabel(CLAN_MATCH_NOTE_UI)
+        self.clan_notice_label.setObjectName("StatsHint")
+        self.clan_notice_label.setWordWrap(True)
+        clan_layout.addWidget(self.clan_notice_label)
+
+        self.clan_query_button.clicked.connect(self._on_clan_query_clicked)
+        return clan_card
+
     # ------------------------------------------------------------ 交互
     def _on_player_stats_refresh_clicked(self) -> None:
         if self._player is not None and self.player_stats_refresh_requested is not None:
@@ -492,6 +663,9 @@ class PlayerDetailPanel(QWidget):
             label.setText("—")
         self._reset_player_stats()
         self.refresh_player_stats_button.setEnabled(False)
+        # T7：军团档案回到「未选择玩家」空态（切换玩家 / 清空不残留旧军团的查询结果）。
+        self._clan_player = None
+        self._clear_clan_profile(no_clan_id=False)
         theme.set_badge(self.match_badge, "—", "none")
         theme.set_badge(self.level_badge, "未命中", "none")
 
@@ -534,6 +708,8 @@ class PlayerDetailPanel(QWidget):
         # 第二轮反馈：任意选中玩家都可点「刷新」（不再限制必须命中封禁名单）；
         # 未命中玩家的请求若被数据层拒绝，界面按返回的中文提示优雅展示。
         self.refresh_player_stats_button.setEnabled(True)
+        # T7：军团档案随选中玩家重建（同一军团保留已加载结果，不同军团清空，partial 录像禁用）。
+        self._reset_clan_profile(player)
 
     def _fill_records(self, player: Any) -> None:
         records = list(player.records or [])
@@ -620,6 +796,285 @@ class PlayerDetailPanel(QWidget):
         if QApplication is not None:
             QApplication.clipboard().setText(url)
         self.source_hint.setText("已复制来源公告链接：%s" % url)
+
+    # ------------------------------------------------------------ T7 军团档案
+    def _connect_theme(self) -> None:
+        """主题切换（含「跟随系统」）后重刷军团状态颜色（自定义取色走 theme 动态取值）。"""
+        notifier = getattr(theme, "THEME_NOTIFIER", None)
+        changed = getattr(notifier, "changed", None)
+        self._clan_theme_signal = changed
+        if changed is None:
+            return
+        try:
+            changed.connect(self._on_theme_changed)
+        except (RuntimeError, TypeError):
+            self._clan_theme_signal = None
+
+    def _on_theme_changed(self, resolved: str = "") -> None:
+        """主题切换回调：军团状态行颜色按新主题语义色重刷（深色下取亮色文字）。"""
+        try:
+            self._apply_clan_theme_colors()
+        except RuntimeError:  # 面板已销毁
+            pass
+
+    def _apply_clan_theme_colors(self) -> None:
+        """按状态语义取 theme.color(...) 给军团状态行着色（浅 / 深主题都保证可读）。"""
+        label = getattr(self, "clan_status_label", None)
+        if label is None or QColor is None:
+            return
+        role = CLAN_STATUS_COLOR_ROLES.get(getattr(self, "_clan_status_kind", "muted"), "muted")
+        value = theme.color(role)
+        if not value:
+            label.setStyleSheet("")
+            return
+        try:
+            label.setStyleSheet("color: %s;" % QColor(value).name())
+        except (TypeError, ValueError):  # 非法色值不影响业务
+            label.setStyleSheet("")
+
+    def _set_clan_status(self, text: str, kind: str = "muted") -> None:
+        """更新军团状态行文案 + 主题语义色（danger / warning / loading / hint / muted）。"""
+        self._clan_status_kind = kind or "muted"
+        self.clan_status_label.setText(str(text or ""))
+        self._apply_clan_theme_colors()
+
+    def is_clan_loading(self) -> bool:
+        """军团档案查询是否在进行中（主窗口恢复缓存时避免覆盖 loading 文案）。"""
+        return bool(getattr(self, "_clan_loading", False))
+
+    def player_has_clan_id(self) -> bool:
+        """当前选中玩家是否有可查询的军团 ID（partial 录像 / 无军团玩家为 False）。"""
+        return player_clan_id(self._clan_player) is not None
+
+    def _on_clan_query_clicked(self, _checked: bool = False) -> None:
+        """点「查询 / 刷新军团档案」：只发请求信号；联网由主窗口后台线程执行（不阻塞 UI）。"""
+        if self._clan_player is None or player_clan_id(self._clan_player) is None:
+            return
+        if self.is_clan_loading() or self.clan_profile_requested is None:
+            return
+        # 已展示过结果 -> 刷新（force=True 强制联网）；首次查询走缓存优先（force=False）。
+        force = self._clan_profile is not None
+        self.clan_profile_requested.emit(self._clan_player, bool(force))
+
+    def set_clan_loading(self, refresh: bool = False) -> None:
+        """军团档案查询中：禁用按钮 + loading 文案（防重复点击）。"""
+        self._clan_loading = True
+        if self.player_has_clan_id():
+            self.clan_query_button.setEnabled(False)
+        self.clan_query_button.setText(
+            CLAN_REFRESH_LOADING_TEXT if refresh else CLAN_QUERY_LOADING_TEXT
+        )
+        self._set_clan_status(
+            "正在查询军团档案（只读联网，通常 1-10 秒；不阻塞其它操作）…", "loading"
+        )
+
+    def show_clan_profile(self, profile: Any) -> None:
+        """展示 ``ClanProfile``（ok / cached / stale 有数据；error / empty / invalid 只有原因）。"""
+        if profile is None:
+            self.show_clan_profile_error("军团档案查询返回空结果")
+            return
+        self._clan_loading = False
+        self._clan_profile = profile
+        status = str(getattr(profile, "status", "") or "")
+        has_data = status in CLAN_DATA_STATUSES
+        if has_data:
+            self._fill_clan_values(profile)
+            self._fill_clan_hit_members(profile)
+        else:
+            for label in self.clan_values.values():
+                label.setText("—")
+            self._update_clan_abbrev_value()
+            self.clan_hit_table.setRowCount(0)
+            self.clan_hit_table.setVisible(False)
+            self.clan_hit_hint.setText("")
+            self.clan_hit_hint.setVisible(False)
+        self.clan_message_label.setText(str(getattr(profile, "message", "") or ""))
+        self._fill_clan_match_note(profile, has_data)
+        self._set_clan_status(
+            self._clan_status_text(profile, has_data), self._clan_status_kind_for(profile)
+        )
+        if self.player_has_clan_id():
+            self.clan_query_button.setEnabled(True)
+            self.clan_query_button.setText(
+                CLAN_REFRESH_BUTTON_TEXT if has_data else CLAN_QUERY_BUTTON_TEXT
+            )
+        else:
+            self.clan_query_button.setEnabled(False)
+            self.clan_query_button.setText(CLAN_QUERY_BUTTON_TEXT)
+
+    def show_clan_profile_error(self, message: str) -> None:
+        """后台线程异常 / 空结果等意外失败的降级展示（不弹模态框，按钮恢复可用）。"""
+        self._clan_loading = False
+        self.clan_hit_hint.setText("")
+        self.clan_hit_hint.setVisible(False)
+        self.clan_match_note.setText("")
+        self.clan_match_note.setVisible(False)
+        text = str(message or "").strip() or "军团档案查询失败（接口异常）"
+        self._set_clan_status("查询失败：%s" % text, "danger")
+        if self.player_has_clan_id():
+            self.clan_query_button.setEnabled(True)
+            self.clan_query_button.setText(
+                CLAN_REFRESH_BUTTON_TEXT if self._clan_profile is not None
+                else CLAN_QUERY_BUTTON_TEXT
+            )
+        else:
+            self.clan_query_button.setEnabled(False)
+
+    def _reset_clan_profile(self, player: Any) -> None:
+        """选中玩家变化时刷新军团卡片；同一军团保留已加载结果（避免明细重刷丢结果）。"""
+        new_id = player_clan_id(player)
+        old_id = player_clan_id(self._clan_player)
+        self._clan_player = player
+        if new_id is None:
+            self._clear_clan_profile(no_clan_id=True)
+            return
+        if new_id == old_id:
+            # 同一军团（含同一玩家的明细重复刷新）：保留 loading / 已展示数据。
+            if self._clan_profile is None and not self._clan_loading:
+                self._update_clan_abbrev_value()
+            return
+        self._clear_clan_profile(no_clan_id=False)
+
+    def _clear_clan_profile(self, no_clan_id: bool = False) -> None:
+        """清空军团卡片（切换玩家 / 关闭 / partial 无 ID 时调用，不残留旧数据）。"""
+        self._clan_profile = None
+        self._clan_loading = False
+        for label in self.clan_values.values():
+            label.setText("—")
+        self.clan_hit_table.setRowCount(0)
+        self.clan_hit_table.setVisible(False)
+        self.clan_hit_hint.setText("")
+        self.clan_hit_hint.setVisible(False)
+        self.clan_message_label.setText("")
+        self.clan_match_note.setText("")
+        self.clan_match_note.setVisible(False)
+        if no_clan_id:
+            self.clan_query_button.setEnabled(False)
+            self.clan_query_button.setText(CLAN_QUERY_BUTTON_TEXT)
+            self._set_clan_status(CLAN_NO_ID_HINT, "warning")
+            return
+        self.clan_query_button.setText(CLAN_QUERY_BUTTON_TEXT)
+        if self._clan_player is None:
+            self.clan_query_button.setEnabled(False)
+            self._set_clan_status(CLAN_NO_PLAYER_HINT, "hint")
+            return
+        self._update_clan_abbrev_value()
+        self.clan_query_button.setEnabled(True)
+        self._set_clan_status(CLAN_SELECTED_HINT, "hint")
+
+    def _update_clan_abbrev_value(self) -> None:
+        """未查询前：军团缩写先用录像里的缩写占位（不据此猜测军团 ID）。"""
+        abbrev = str(getattr(self._clan_player, "clan_abbrev", "") or "")
+        self.clan_values["tag"].setText(abbrev or "—")
+
+    def _fill_clan_values(self, profile: Any) -> None:
+        """填充军团名 / 缩写 / 成员数 / 数据时间 / 历史命中 / 其中永久封禁。"""
+        name = str(getattr(profile, "name", "") or "")
+        tag = str(getattr(profile, "tag", "") or "")
+        if not tag:
+            tag = str(getattr(self._clan_player, "clan_abbrev", "") or "")
+        members = int(getattr(profile, "members_count", 0) or 0)
+        hits = int(getattr(profile, "hits", 0) or 0)
+        permanent = int(getattr(profile, "permanent_hits", 0) or 0)
+        hit_text = "%d 人" % hits
+        rate_text = str(getattr(profile, "hit_rate_text", "") or "")
+        if rate_text and rate_text != "—":
+            hit_text += " · 命中率 %s" % rate_text
+        self.clan_values["name"].setText(name or "—")
+        self.clan_values["tag"].setText(tag or "—")
+        self.clan_values["members"].setText("%d 人" % members if members else "—")
+        self.clan_values["hits"].setText(hit_text)
+        self.clan_values["permanent"].setText("%d 人" % permanent)
+        self.clan_values["fetched"].setText(
+            format_iso_text(getattr(profile, "fetched_at", "")) or "—"
+        )
+
+    def _fill_clan_hit_members(self, profile: Any) -> None:
+        """渲染命中成员明细（昵称 / 角色 / 封禁次数 / 永久 / 最近日期 / 匹配方式）。"""
+        hit_members = list(getattr(profile, "hit_members", []) or [])
+        table = self.clan_hit_table
+        table.setRowCount(len(hit_members))
+        for row, member in enumerate(hit_members):
+            match_type = str(getattr(member, "match_type", "") or "")
+            match_label = CLAN_MATCH_TYPE_LABELS.get(match_type, "—")
+            account_id = getattr(member, "account_id", None)
+            tooltip = "账号 ID：%s\n匹配方式：%s" % (
+                account_id if account_id else "—",
+                "昵称匹配（同名不同人存在误报可能）" if match_type == models.MATCH_TYPE_NICKNAME
+                else "账号 ID 精确匹配")
+            cells = [
+                str(getattr(member, "account_name", "") or "—"),
+                str(getattr(member, "role_label", "") or "—"),
+                str(int(getattr(member, "ban_count", 0) or 0)),
+                str(int(getattr(member, "permanent_count", 0) or 0)),
+                str(getattr(member, "latest_ban_day", "") or "—"),
+                match_label,
+            ]
+            for column, text in enumerate(cells):
+                item = _table_item(text)
+                item.setToolTip(tooltip)
+                table.setItem(row, column, item)
+        table.setVisible(bool(hit_members))
+        self.clan_hit_hint.setVisible(not hit_members)
+        self.clan_hit_hint.setText(
+            "" if hit_members else "本次未发现命中成员：当前成员个人历史上均未上过封禁名单"
+        )
+
+    def _fill_clan_match_note(self, profile: Any, has_data: bool) -> None:
+        """命中方式标注：昵称匹配可能同名误报（matched_by 计数）。"""
+        if not has_data:
+            self.clan_match_note.setText("")
+            self.clan_match_note.setVisible(False)
+            return
+        matched = dict(getattr(profile, "matched_by", {}) or {})
+        id_count = int(matched.get(models.MATCH_TYPE_ID, 0) or 0)
+        nick_count = int(matched.get(models.MATCH_TYPE_NICKNAME, 0) or 0)
+        if not (id_count or nick_count):
+            self.clan_match_note.setText("")
+            self.clan_match_note.setVisible(False)
+            return
+        parts = []
+        if id_count:
+            parts.append("账号 ID 精确匹配 %d 人" % id_count)
+        if nick_count:
+            parts.append("仅昵称匹配 %d 人（可能同名误报）" % nick_count)
+        self.clan_match_note.setText("命中成员匹配方式：" + " / ".join(parts))
+        self.clan_match_note.setVisible(True)
+
+    @staticmethod
+    def _clan_status_text(profile: Any, has_data: bool) -> str:
+        """军团档案状态行文案（成功 / 缓存 / 过期降级 / 失败 / 空态，含中文原因）。"""
+        status = str(getattr(profile, "status", "") or "")
+        error = str(getattr(profile, "error", "") or "")
+        fetched = format_iso_text(getattr(profile, "fetched_at", ""))
+        if status == "ok":
+            return "已从官方公开 API 获取最新成员快照（只读 GET）"
+        if status == "cached":
+            ttl = float(getattr(profile, "ttl_hours", 24.0) or 0.0) or 24.0
+            return ("命中本地缓存（%.0f 小时内有效，本次未联网）；"
+                    "如需最新请点「刷新军团档案」" % ttl)
+        if status == "stale":
+            return ("接口失败，已降级展示过期缓存（数据时间 %s）；原因：%s"
+                    % (fetched, error or "接口不可用"))
+        if status == "error":
+            return "查询失败（无可用缓存）：%s" % (error or "接口不可用")
+        if status == "invalid":
+            return "无法查询：%s" % (error or "军团 ID 非法")
+        if status == "empty":
+            return "暂无军团档案数据：%s" % (error or "接口无数据")
+        return "军团档案查询完成"
+
+    @staticmethod
+    def _clan_status_kind_for(profile: Any) -> str:
+        """状态 -> 主题语义色类别（stale 用 warning、error 用 danger、其余 muted）。"""
+        status = str(getattr(profile, "status", "") or "")
+        if status == "stale":
+            return "warning"
+        if status == "error":
+            return "danger"
+        if status == "invalid":
+            return "warning"
+        return "muted"
 
     def _stats_for(self, player: Any, stats_map: dict) -> Any:
         """按 dbid 优先、昵称兜底取某玩家的当局战绩对象。"""

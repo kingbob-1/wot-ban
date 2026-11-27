@@ -14,10 +14,11 @@
   表头点击只在组内改排序，组头 / 组顺序不动；
 - **本人（录像者）行高亮**：录像者身份与 ``resolve_recorder_team`` 同源
   （``ReplayDetail.recorder_dbid`` 优先、``recorder_name`` 兜底），本人行加浅蓝底
-  （``theme.COLOR_RECORDER_BG``，复用既有颜色）、昵称列加粗；封禁黄 / 红底色优先，
-  不覆盖封禁标色；
+  （``theme.color("recorder_bg")``，浅色模式 = 既有 ``theme.COLOR_RECORDER_BG``）、
+  昵称列加粗；封禁黄 / 红底色优先，不覆盖封禁标色；
 - 黄底（1 次封禁）/ 红底（≥2 次封禁）由 ``BackgroundRole`` 提供；组头行用
-  绿 / 红浅底 + 加粗；
+  绿 / 红浅底 + 加粗；**以上颜色全部走 ``theme.color(...)`` 动态取值**，深色主题
+  自动换成深色系可读版本（浅色模式保持 v1.0.2 原色值，既有测试不受影响）；
 - 当局战绩列由 ``set_stats()`` 填充，缺失字段显示「—」，加载中显示「…」；
 - 「仅看 ID 命中」「只看命中」「黄/红筛选」在模型内过滤（模型行 = 可见行）；
 - **不提供任何 ToolTipRole**（第二轮反馈：查询结果区域全部悬停提示已删除）。
@@ -435,18 +436,20 @@ class PlayerTableModel(QAbstractTableModel):
     def _group_data(self, entry: tuple, column: int, role: int,
                     display_role: int, background_role: int, foreground_role: int,
                     font_role: int, alignment_role: int) -> Any:
-        """组头行：第 0 列显示组名（视图跨列合并），整行浅底 + 加粗。"""
+        """组头行：第 0 列显示组名（视图跨列合并），整行浅底 + 加粗（颜色随主题）。"""
         kind = entry[1]
         if role == display_role:
             return entry[2] if column == 0 else ""
         if role == background_role:
             if QColor is None:
                 return None
-            return QColor("#e8f7ee") if kind == GROUP_GREEN else QColor("#fdecec")
+            return QColor(theme.color("group_green_bg") if kind == GROUP_GREEN
+                          else theme.color("group_red_bg"))
         if role == foreground_role:
             if QColor is None:
                 return None
-            return QColor("#166534") if kind == GROUP_GREEN else QColor("#991b1b")
+            return QColor(theme.color("group_green_text") if kind == GROUP_GREEN
+                          else theme.color("group_red_text"))
         if role == font_role:
             if QFont is None:
                 return None
@@ -680,6 +683,14 @@ class PlayerTableModel(QAbstractTableModel):
         bottom = self.index(len(self._entries) - 1, len(COLUMNS) - 1)
         self.dataChanged.emit(top, bottom)
 
+    def refresh_theme(self) -> None:
+        """主题切换后刷新颜色（黄/红/本人蓝/组头色均走 theme 动态取值）。
+
+        视图不会自动感知 ``theme.color(...)`` 的变化，因此切主题后由主窗口调用
+        本方法 emit 一次 ``dataChanged``，让所有行按新调色板重绘。
+        """
+        self._emit_data_changed()
+
     def _display_value(self, player: models.MatchedPlayer, key: str) -> str:
         if key == "nickname":
             return player.nickname or "—"
@@ -717,20 +728,20 @@ class PlayerTableModel(QAbstractTableModel):
             return None
         # 封禁黄 / 红标底色优先级最高（本人行高亮不得盖掉封禁标色）。
         if player.level == models.LEVEL_RED:
-            return QColor(theme.COLOR_RED_BG)
+            return QColor(theme.color("red_bg"))
         if player.level == models.LEVEL_YELLOW:
-            return QColor(theme.COLOR_YELLOW_BG)
-        # 本人（录像者）行：复用主题既有浅蓝，非封禁行才显示。
+            return QColor(theme.color("yellow_bg"))
+        # 本人（录像者）行：浅蓝（深色主题自动换成深色系蓝），非封禁行才显示。
         if self.is_recorder(player):
-            return QColor(theme.COLOR_RECORDER_BG)
+            return QColor(theme.color("recorder_bg"))
         return None
 
     def _foreground(self, player: models.MatchedPlayer, key: str) -> Any:
         if QColor is None or not player.is_hit:
             return None
         if key in ("ban_count", "match_type"):
-            return QColor(theme.COLOR_RED_TEXT) if player.level == models.LEVEL_RED \
-                else QColor(theme.COLOR_YELLOW_TEXT)
+            return QColor(theme.color("red_text")) if player.level == models.LEVEL_RED \
+                else QColor(theme.color("yellow_text"))
         return None
 
     def _font(self, player: models.MatchedPlayer, key: str) -> Any:

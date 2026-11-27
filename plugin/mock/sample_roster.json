@@ -1,0 +1,15 @@
+{
+  "battle_id": "mock-demo-0001",
+  "map": "example_map",
+  "own_team": 1,
+  "players": [
+    {"vehicle_id": 101, "name": "Alpha_Tester", "dbid": 10000001, "team": 1, "tank": "germany:G177_E65_Zwilling", "clan": "TEST", "bot": false, "anonymous": false, "alive": true},
+    {"vehicle_id": 102, "name": "Bravo_Tester", "dbid": 10000002, "team": 1, "tank": "ussr:R158_Object_705A", "clan": "", "bot": false, "anonymous": false, "alive": true},
+    {"vehicle_id": 103, "name": "Charlie_Tester", "dbid": 10000003, "team": 1, "tank": "usa:A100_T95E6", "clan": "TEST", "bot": false, "anonymous": false, "alive": true},
+    {"vehicle_id": 104, "name": ":匿名玩家一:", "dbid": 0, "team": 1, "tank": "china:Ch41_WZ_111_5A", "clan": "", "bot": false, "anonymous": true, "alive": true},
+    {"vehicle_id": 105, "name": ":bot_001:", "dbid": 0, "team": 1, "tank": "france:F73_AMX_13_105", "clan": "", "bot": true, "anonymous": false, "alive": false},
+    {"vehicle_id": 201, "name": "Delta_Tester", "dbid": 10000005, "team": 2, "tank": "ussr:R157_Object_279_R", "clan": "ENEM", "bot": false, "anonymous": false, "alive": true},
+    {"vehicle_id": 202, "name": "Echo_测试玩家", "dbid": 10000006, "team": 2, "tank": "germany:G56_E_100", "clan": "", "bot": false, "anonymous": false, "alive": true},
+    {"vehicle_id": 203, "name": ":匿名玩家二:", "dbid": 0, "team": 2, "tank": "uk:GB75_Centurion_Mk7", "clan": "", "bot": false, "anonymous": true, "alive": true}
+  ]
+}

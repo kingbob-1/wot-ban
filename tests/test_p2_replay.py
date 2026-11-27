@@ -24,7 +24,7 @@ from src.replay import parser, scanner  # noqa: E402
 from src.store import db  # noqa: E402
 
 MAGIC = bytes.fromhex("12323411")
-RECORDER_DBID = 7048141181
+RECORDER_DBID = 1000000004
 ARENA_ID = 10973119249944463
 
 
@@ -60,7 +60,7 @@ def make_meta(date_time="15.11.2026 00:42:32", players=None):
         "regionCode": "CN",
         "serverName": "频道1",
         "playerID": RECORDER_DBID,
-        "playerName": "kingbob_",
+        "playerName": "测试玩家",
         "vehicles": vehicles,
     }
 
@@ -124,7 +124,7 @@ def test_parse_full_replay(tmp_path):
     assert detail.player_count == 2
     assert detail.arena_unique_id == ARENA_ID
     assert detail.recorder_dbid == RECORDER_DBID
-    assert detail.recorder_name == "kingbob_"
+    assert detail.recorder_name == "测试玩家"
     assert detail.client_version == "坦克世界 v.2.4.1.1 #994"
     assert detail.battle_time.startswith("2026-11-15T00:42:32")
     assert detail.map_name == "02_malinovka"

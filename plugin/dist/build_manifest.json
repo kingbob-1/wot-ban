@@ -1,0 +1,31 @@
+{
+  "built_at": "2026-11-27 09:41:16",
+  "mod_version": "0.1.1",
+  "game_version": "2.4.2.0",
+  "py27": "Python 2.7.18",
+  "wotmod": {
+    "file": "wotban_bridge_0.1.1_2.4.2.0.wotmod",
+    "sha256": "a9b29dcb84b41b40a6deba3eca634ec4a8d7615476ea81af9cab2c6cb56f321f",
+    "size": 53432,
+    "entries": 10
+  },
+  "res_mods_zip": {
+    "file": "res_mods_0.1.1_2.4.2.0.zip",
+    "sha256": "3672a836506eeb0fd1f811bd0ab88eac8b9e81375ec0dd496e960c63fff36b18",
+    "size": 24966,
+    "entries": 9
+  },
+  "install": {
+    "wotmod": "复制 wotban_bridge_0.1.1_2.4.2.0.wotmod 到 <游戏目录>\\mods\\2.4.2.0\\",
+    "res_mods": "解压 res_mods_0.1.1_2.4.2.0.zip 到游戏根目录（会落到 res_mods/2.4.2.0/scripts/client/）"
+  },
+  "smoke": [
+    "[py27] entry init/fini OK",
+    "[wotban_bridge] INFO: log_file=G:\\PythonProject\\wot-ban\\plugin\\build\\smoke_log\\wotban_bridge.log file_logging=True",
+    "[wotban_bridge] INFO: smoke file log line",
+    "[py27] file logging OK path=G:\\PythonProject\\wot-ban\\plugin\\build\\smoke_log\\wotban_bridge.log",
+    "[py27] wotmod OK entries=10 entry=res/scripts/client/gui/mods/mod_wotban_bridge.pyc",
+    "PY27_SMOKE_OK"
+  ],
+  "elapsed_seconds": 0.38
+}

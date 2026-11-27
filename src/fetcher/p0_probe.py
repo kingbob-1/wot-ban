@@ -6,7 +6,8 @@
 - 解析指定录像目录（默认 ``Config.replay_dir`` 根目录，不递归）的全部 ``*.wotreplay``；
 - 统计完整 / partial / 解析失败、参战玩家唯一 dbid 数、partial 占比；
 - 与 ``research\\wot-ban\\archive\\wgid\\2026-11-06.json`` 的 100 条 wgid 求交集；
-- 已知精确交集（2026-11-18 复验基线）：7053765071 / 7057264568 / 7068999243。
+- 已知精确交集**数量基线**（2026-11-18 复验）：3 个（账号 ID 属真实玩家，不写入仓库，
+  代码/测试只保留数量基线；运行期交集明细从本机证据现算，不落库）。
 
 用法
 ----
@@ -34,7 +35,8 @@ except ImportError:  # 直接以脚本方式运行时的兜底
     from src.config import load_config
     from src.replay import parser as replay_parser
 
-KNOWN_INTERSECTIONS = (7053765071, 7057264568, 7068999243)
+# 已知精确交集的数量基线（真实账号 ID 不入库：只校验「交集数量」，具体 ID 运行期从本机证据现算）
+KNOWN_INTERSECTION_COUNT = 3
 
 
 def load_wgid_archive(path) -> tuple:
@@ -140,8 +142,8 @@ def build_evidence(replay_dir, wgid_json, recursive=False, paths=None) -> dict:
         "stats": probed["stats"],
         "wgid_rows": len(bans),
         "intersections": hits,
-        "known_intersections": list(KNOWN_INTERSECTIONS),
-        "known_hit_count": len({item["wgid"] for item in hits} & set(KNOWN_INTERSECTIONS)),
+        "known_intersection_count": KNOWN_INTERSECTION_COUNT,
+        "intersection_count": len({item["wgid"] for item in hits}),
         "replays": probed["records"],
         "elapsed_s": round(time.time() - started, 2),
     }
@@ -194,12 +196,12 @@ def main(argv: list) -> int:
         print("[2/2] 录像 %d（完整 %d / partial %d / 失败 %d），玩家 %d，唯一 dbid %d，partial 占比 %s"
               % (stats["files"], stats["complete"], stats["partial"], stats["failed"], stats["players"],
                  stats["unique_dbids"], stats.get("partial_ratio")))
-        print("      wgid 存档 %d 条，精确交集 %d 个（已知基线命中 %d/%d）"
-              % (evidence["wgid_rows"], len(evidence["intersections"]),
-                 evidence["known_hit_count"], len(KNOWN_INTERSECTIONS)))
-        for item in evidence["intersections"]:
-            print("      HIT wgid=%s 名单昵称=%s 录像昵称=%s 文件=%s"
-                  % (item["wgid"], item["ban_nickname"], "、".join(item["replay_nicknames"]),
+        print("      wgid 存档 %d 条，精确交集 %d 个（数量基线 %d，账号 ID 不打印）"
+              % (evidence["wgid_rows"], evidence["intersection_count"],
+                 evidence["known_intersection_count"]))
+        for index, item in enumerate(evidence["intersections"], 1):
+            print("      HIT #%d 名单昵称=%s 录像昵称=%s 文件=%s"
+                  % (index, item["ban_nickname"], "、".join(item["replay_nicknames"]),
                      "、".join(item["replay_files"])))
     if out_path is not None:
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -207,7 +209,7 @@ def main(argv: list) -> int:
         print("      证据已写入：%s" % out_path)
     elapsed = int(time.time() - start)
     print("[done] 耗时 %02d:%02d:%02d" % (elapsed // 3600, elapsed % 3600 // 60, elapsed % 60))
-    return 0 if evidence["known_hit_count"] > 0 else 1
+    return 0 if evidence["intersection_count"] > 0 else 1
 
 
 if __name__ == "__main__":

@@ -1,0 +1,12 @@
+{
+  "host": "127.0.0.1",
+  "port": 39301,
+  "db_path": "../data/wotban.db",
+  "refetch_interval": 30.0,
+  "max_players": 64,
+  "log_dir": "log",
+  "report_dir": "output",
+  "history_limit": 20,
+  "write_latest_report": true,
+  "write_history_jsonl": true
+}

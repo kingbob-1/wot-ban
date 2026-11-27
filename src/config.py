@@ -11,6 +11,8 @@
 - 读取顺序：内置默认值 -> ``config.json`` -> ``config.local.json``（后者优先）；
   ``config.local.json`` 记录本机路径，已被 .gitignore 排除、不入库。
 - 探测结果可用 ``Config.auto_detect=False``（配置文件项 ``auto_detect``）关闭。
+- 界面主题 ``ui_theme`` 三档：``light`` / ``dark`` / ``system``（默认跟随系统），
+  非法值回退默认；写入配置时保留目标文件里既有的未知字段。
 """
 from __future__ import annotations
 
@@ -26,6 +28,23 @@ PATH_FIELD_NAMES = ("project_root", "data_dir", "log_dir", "db_path", "archive_d
                     "game_dir", "replay_dir")
 # 允许为 None 的路径字段（未探测/未设置）
 OPTIONAL_PATH_FIELD_NAMES = ("game_dir", "replay_dir")
+
+# 界面主题三档（ui_theme）：浅色 / 深色 / 跟随系统；默认跟随系统。
+# 具体配色与 QSS 在 src/ui/theme.py；配置层只负责取值合法性与持久化。
+UI_THEME_LIGHT = "light"
+UI_THEME_DARK = "dark"
+UI_THEME_SYSTEM = "system"
+UI_THEME_MODES = (UI_THEME_LIGHT, UI_THEME_DARK, UI_THEME_SYSTEM)
+UI_THEME_DEFAULT = UI_THEME_SYSTEM
+
+
+def normalize_ui_theme(value: Any) -> str:
+    """把配置里的主题值规范为 light / dark / system；非法值回退默认（跟随系统）。"""
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in UI_THEME_MODES:
+            return normalized
+    return UI_THEME_DEFAULT
 
 
 def _default_project_root() -> Path:
@@ -96,6 +115,22 @@ class Config:
     retry_times: int = 3
     abort_status_codes: tuple = (403, 412, 429, 503)
 
+    # ------------------------------ 官方军团接口（只读 GET，按需查询，默认不自动请求）
+    # 数据源：WG 国服公开 API（2026-11-21/27 实测可用；demo key 是共享限流池）。
+    # 隐私：只发送 application_id 与 clan_id（公开数据），不上传任何本机/用户信息。
+    wg_clan_url_template: str = (
+        "https://api.wotgame.cn/wot/clans/info/?application_id={application_id}&clan_id={clan_id}"
+    )
+    wg_clan_application_id: str = "demo"
+    wg_clan_timeout_s: float = 10.0          # 单次连接超时（任务硬要求 10s）
+    wg_clan_request_interval_s: float = 2.0  # 相邻请求最小间隔（合规下限 2s；客户端必须 >=2s）
+    wg_clan_max_attempts: int = 1            # 1 = 失败不重试；2 = 最多重试 1 次
+    wg_clan_cache_ttl_hours: float = 24.0    # 军团缓存 TTL（过期后下次查询才重新请求）
+    wg_clan_user_agent: str = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    )
+
     # --------------------------------------------------- 更新与扫描阈值
     update_interval_hours: float = 6.0
     update_stale_hours: float = 24.0
@@ -109,12 +144,18 @@ class Config:
 
     # ------------------------------------------------------------ 界面
     app_name: str = "坦克世界封号案底查询工具"
-    app_version: str = "1.0.2"
+    app_version: str = "1.1.0"
     window_width: int = 1920
     window_height: int = 1080
+    # 主题三档：light / dark / system（默认跟随系统；非法值由 __post_init__ 回退）。
+    ui_theme: str = UI_THEME_DEFAULT
 
     def __post_init__(self) -> None:
-        """把路径字段统一解析为绝对路径（相对路径基于 project_root）；None 保持 None。"""
+        """把路径字段统一解析为绝对路径（相对路径基于 project_root）；None 保持 None。
+
+        同时把 ``ui_theme`` 规范为合法三档：配置文件里写了非法值（拼写错误 / 旧版本
+        遗留）时回退默认「跟随系统」，避免界面拿到未知模式。
+        """
         self.project_root = Path(self.project_root).expanduser().resolve()
         for name in PATH_FIELD_NAMES:
             value = getattr(self, name)
@@ -124,6 +165,7 @@ class Config:
             if not path.is_absolute():
                 path = self.project_root / path
             setattr(self, name, path)
+        self.ui_theme = normalize_ui_theme(self.ui_theme)
 
     def ensure_dirs(self) -> list:
         """创建数据 / 日志目录（运行产物目录，不入库），返回本次新建的目录。"""
@@ -149,6 +191,14 @@ class Config:
             "User-Agent": self.box_user_agent,
             "Accept-Language": "zh-CN,zh;q=0.9",
             "Referer": self.box_referer,
+        }
+
+    def clan_headers(self) -> dict:
+        """官方军团接口请求头（只读 GET；不携带任何用户身份信息 / 不上传本机数据）。"""
+        return {
+            "User-Agent": self.wg_clan_user_agent,
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": self.official_accept_language,
         }
 
     def to_dict(self) -> dict:
@@ -216,6 +266,9 @@ def load_config(config_path: Optional[Union[str, Path]] = None,
         overrides.update(_read_config_file(path))
     if overrides:
         _validate_keys(overrides)
+        # 未知配置项只告警、不中断（便于跨版本复用配置文件）：构造 Config 前剔除。
+        known = {item.name for item in fields(Config)}
+        overrides = {name: value for name, value in overrides.items() if name in known}
         for name in PATH_FIELD_NAMES:
             if overrides.get(name) is not None:
                 overrides[name] = Path(str(overrides[name]))
@@ -299,10 +352,22 @@ def save_config(config: Config, config_path: Optional[Union[str, Path]] = None) 
     """把配置写入 ``config.local.json``（或显式路径），返回写入的文件路径。
 
     公开版本机路径保存在该文件里；它已被 .gitignore 排除，不入库。
+
+    写入时**保留目标文件里已有、但当前 Config 不认识的字段**（例如手工添加的
+    本机路径 / 新版本字段），避免「只改一个主题开关」把既有配置整体写丢。
     """
     target = Path(config_path) if config_path else Path(config.project_root) / CONFIG_LOCAL_FILE_NAME
     target.parent.mkdir(parents=True, exist_ok=True)
-    content = json.dumps(config.to_dict(), ensure_ascii=False, indent=2) + "\n"
+    payload = config.to_dict()
+    extra: dict = {}
+    if target.is_file():
+        try:
+            existing = _read_config_file(target)
+        except (OSError, ValueError):
+            existing = {}
+        known = {item.name for item in fields(Config)}
+        extra = {key: value for key, value in existing.items() if key not in known}
+    content = json.dumps({**extra, **payload}, ensure_ascii=False, indent=2) + "\n"
     target.write_text(content, encoding="utf-8", newline="\n")
     return target
 
@@ -324,6 +389,10 @@ def main(argv: list) -> int:
     print("replay_dir   : %s (exists=%s)"
           % (cfg.replay_dir or "未检测到", bool(cfg.replay_dir) and Path(cfg.replay_dir).exists()))
     print("auto_detect  : %s" % cfg.auto_detect)
+    print("ui_theme     : %s" % cfg.ui_theme)
+    print("clan_api     : %s（ttl=%.0fh / timeout=%.0fs / interval=%.0fs / attempts=%d）"
+          % (cfg.wg_clan_url_template.split("?", 1)[0], cfg.wg_clan_cache_ttl_hours,
+             cfg.wg_clan_timeout_s, cfg.wg_clan_request_interval_s, cfg.wg_clan_max_attempts))
     print("app          : %s v%s" % (cfg.app_name, cfg.app_version))
     print("[done] base_path=%r 耗时 %.2f 秒" % (base_path, time.time() - start))
     return 0

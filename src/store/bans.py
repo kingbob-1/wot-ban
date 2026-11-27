@@ -36,7 +36,25 @@ try:
         parse_xlsx_file,
         reason_from_title,
     )
-    from ..models import MATCH_TYPE_ID, MATCH_TYPE_NICKNAME, MATCH_TYPE_NONE, BanRecord
+    from ..models import (
+        BAN_SEARCH_DEFAULT_LIMIT,
+        BAN_SEARCH_KEYWORD_ID,
+        BAN_SEARCH_KEYWORD_NICKNAME,
+        BAN_SEARCH_MAX_KEYWORD_LEN,
+        BAN_SEARCH_MAX_LIMIT,
+        BAN_SEARCH_MODE_CONTAINS,
+        BAN_SEARCH_MODE_EXACT,
+        BAN_SEARCH_MODE_ID,
+        BAN_SEARCH_MODE_NONE,
+        BAN_SEARCH_MODE_PREFIX,
+        DURATION_PERMANENT,
+        MATCH_TYPE_ID,
+        MATCH_TYPE_NICKNAME,
+        MATCH_TYPE_NONE,
+        BanPlayerHit,
+        BanRecord,
+        BanSearchResult,
+    )
     from . import db
 except ImportError:  # 直接以脚本方式运行（python src/store/bans.py）时的兜底
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -51,7 +69,25 @@ except ImportError:  # 直接以脚本方式运行（python src/store/bans.py）
         parse_xlsx_file,
         reason_from_title,
     )
-    from src.models import MATCH_TYPE_ID, MATCH_TYPE_NICKNAME, MATCH_TYPE_NONE, BanRecord
+    from src.models import (
+        BAN_SEARCH_DEFAULT_LIMIT,
+        BAN_SEARCH_KEYWORD_ID,
+        BAN_SEARCH_KEYWORD_NICKNAME,
+        BAN_SEARCH_MAX_KEYWORD_LEN,
+        BAN_SEARCH_MAX_LIMIT,
+        BAN_SEARCH_MODE_CONTAINS,
+        BAN_SEARCH_MODE_EXACT,
+        BAN_SEARCH_MODE_ID,
+        BAN_SEARCH_MODE_NONE,
+        BAN_SEARCH_MODE_PREFIX,
+        DURATION_PERMANENT,
+        MATCH_TYPE_ID,
+        MATCH_TYPE_NICKNAME,
+        MATCH_TYPE_NONE,
+        BanPlayerHit,
+        BanRecord,
+        BanSearchResult,
+    )
     from src.store import db
 
 WHITESPACE_RE = re.compile(r"\s+")
@@ -198,6 +234,106 @@ def normalize_nickname(value: Any) -> str:
     text = unicodedata.normalize("NFKC", str(value))
     text = WHITESPACE_RE.sub(" ", text).strip()
     return text.casefold()
+
+
+# ---------------------------------------------------------------- 封禁时长归一化
+# 真实库（data/wotban.db，322,806 条，2026-11-27 只读统计）出现的时长档位及条数：
+#   永久 195,921 / 7天 50,546 / 空 40,416 / 封禁7天 11,453 / 永久封禁 10,337 /
+#   第1次封禁 9,509 / 第2次封禁 2,041 / 姘镐箙 1,257 / 30天 736 / 7日 447 /
+#   姘镐箙灏佺<U+E6E6> 106 / 永封 37。
+# 其中「姘镐箙」「姘镐箙灏佺<U+E6E6>」是 UTF-8 字节被按 GBK/GB18030 误读产生的乱码
+# （原值分别是「永久」「永久封禁」），统一先用 GB18030 反解修复再归一。
+_PERMANENT_DURATION_TEXTS = frozenset({
+    "永久", "永久封禁", "永封", "永久封号", "永久封停", "终身", "终身封禁",
+    # 乱码变体（GBK/GB18030 误读）：修复函数失效时仍判为永久。
+    "姘镐箙", "姘镐箙灏佺" + "\ue6e6",
+})
+_DURATION_SYNONYMS = {
+    "7天": "7天", "7日": "7天", "七日": "7天", "七天": "7天", "封7天": "7天",
+    "封禁7天": "7天", "7天封禁": "7天", "7天封号": "7天",
+    "30天": "30天", "30日": "30天", "三十天": "30天", "封30天": "30天", "封禁30天": "30天",
+}
+_UNSAFE_TEXT_CATEGORIES = frozenset({"Co", "Cs", "Cn"})
+DURATION_ORDER_PERMANENT = 0
+DURATION_ORDER_DAYS = 1
+DURATION_ORDER_UNKNOWN = 2
+
+
+def _is_clean_text(text: str) -> bool:
+    """文本不含私用区 / 代理 / 未分配字符（乱码修复结果的合法性判据）。"""
+    return all(unicodedata.category(ch) not in _UNSAFE_TEXT_CATEGORIES for ch in text)
+
+
+def _repair_mojibake_text(text: str) -> str:
+    """修复「UTF-8 字节被按 GBK/GB18030 误读」的乱码；不是乱码时原样返回。
+
+    判据：用 GB18030/GBK 重新编码后能按 UTF-8 解出干净文本（无私用区字符）才算乱码，
+    避免把正常中文（如「永久」本身）误改。
+    """
+    if not text:
+        return text
+    for encoding in ("gb18030", "gbk"):
+        try:
+            repaired = text.encode(encoding).decode("utf-8")
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            continue
+        if repaired != text and _is_clean_text(repaired):
+            return repaired
+    return text
+
+
+def _is_permanent_text(text: str) -> bool:
+    """清洗后的文本是否属于「永久」写法集合（含去空格匹配，如「永 久」）。"""
+    if not text:
+        return False
+    if text in _PERMANENT_DURATION_TEXTS:
+        return True
+    return text.replace(" ", "") in _PERMANENT_DURATION_TEXTS
+
+
+def normalize_duration(value: Any) -> str:
+    """封禁时长归一化（名单检索 / 后续界面筛选共用）。
+
+    规则：NFKC + 去首尾空白 + 空白压缩 -> 「永久」写法识别 -> 乱码修复 -> 同义词映射。
+    - 一切「永久」写法（``永久 / 永久封禁 / 永封`` 及 GBK 乱码变体）统一返回
+      ``models.DURATION_PERMANENT``（"永久"）；
+    - 7 天 / 30 天写法统一为「7天」「30天」（如「封禁7天」「7日」「30日」）；
+    - ``None`` / 空串返回 ""（未知时长）；
+    - 未收录写法按清洗后的原文返回（如「第1次封禁」）。
+
+    真实库统计（2026-11-27 只读）：永久类各写法合计 207,658 条（永久 195,921 +
+    永久封禁 10,337 + 姘镐箙 1,257 + 姘镐箙灏佺<U+E6E6> 106 + 永封 37）。
+    """
+    if value is None:
+        return ""
+    text = unicodedata.normalize("NFKC", str(value))
+    text = WHITESPACE_RE.sub(" ", text).strip()
+    if not text:
+        return ""
+    if _is_permanent_text(text):
+        return DURATION_PERMANENT
+    repaired = _repair_mojibake_text(text)
+    if repaired != text and _is_permanent_text(repaired):
+        return DURATION_PERMANENT
+    if repaired != text:
+        compact = repaired.replace(" ", "")
+        return _DURATION_SYNONYMS.get(compact, repaired)
+    compact = text.replace(" ", "")
+    return _DURATION_SYNONYMS.get(compact, repaired)
+
+
+def duration_sort_key(duration: Any) -> tuple:
+    """时长展示排序键：永久在前，其次按天数升序，未知 / 其它按原文排在最后（仅展示用）。"""
+    text = normalize_duration(duration)
+    if not text:
+        return (DURATION_ORDER_UNKNOWN, 0, "")
+    if text == DURATION_PERMANENT:
+        return (DURATION_ORDER_PERMANENT, 0, text)
+    match = re.search(r"\d+", text)
+    if match is not None:
+        return (DURATION_ORDER_DAYS, int(match.group(0)), text)
+    return (DURATION_ORDER_UNKNOWN, 0, text)
+
 
 
 # ---------------------------------------------------------------- 归档清单
@@ -678,6 +814,490 @@ def query_bans(conn: sqlite3.Connection, nickname: Optional[str] = None, wgid: O
     params.extend([max(1, int(limit)), max(0, int(offset))])
     rows = conn.execute(sql, params).fetchall()
     return [_row_to_record(row) for row in rows]
+
+
+# ---------------------------------------------------------------- 名单检索（昵称 / 账号 ID）
+# 契约（供 UI 直接消费，详见 search_bans docstring）：
+# - 关键词：昵称按「完全 / 前缀 / 包含」三级匹配（规范化昵称，LIKE 转义 % _ \）；
+#   纯数字且长度 5-20 位按 wgid 精确查，未命中时回退昵称检索；
+# - 结果：命中记录**按昵称分组**（同一昵称多条记录归一行，仅作展示便利，不做玩家去重判定），
+#   每组返回该昵称的全部封禁记录（按批次日降序）；分页只截断分组数，不截断记录；
+# - 排序：匹配方式（id/exact/prefix/contains）> 最近批次日期降序 > 记录数降序 > 昵称升序；
+# - 上限：limit 默认 50、最大 200；offset >= 0；候选记录上限 20,000 条（超宽关键词只取最近记录）。
+# - 时长：只做展示层归一化（乱码「姘镐箙」-> 「永久」），不做永久统计 / 永久筛选。
+BAN_SEARCH_WGID_MIN_DIGITS = 5
+BAN_SEARCH_WGID_MAX_DIGITS = 20
+BAN_SEARCH_CANDIDATE_CAP = 20000
+_BAN_SEARCH_COLUMNS = (
+    "id, batch_day, source_type, source_url, nickname, reason, duration, ban_times, "
+    "wgid, raw_sheet, raw_nickname, fetched_at, credibility"
+)
+_BAN_SEARCH_CANDIDATE_COLUMNS = "id, batch_day, nickname, wgid, duration"
+_BAN_SEARCH_MODE_RANK = {
+    BAN_SEARCH_MODE_ID: 0,
+    BAN_SEARCH_MODE_EXACT: 1,
+    BAN_SEARCH_MODE_PREFIX: 2,
+    BAN_SEARCH_MODE_CONTAINS: 3,
+    BAN_SEARCH_MODE_NONE: 4,
+}
+_BAN_SEARCH_HISTORY_NICKNAME_CAP = 50
+_GLOB_CLASS_SPECIALS = "]-^[\\*?"
+
+
+@dataclass
+class _SearchGroup:
+    """名单检索的中间分组（候选记录 -> 一个昵称分组；内部类型，不对外暴露）。"""
+
+    key: str = ""
+    wgid: Optional[int] = None
+    norm: str = ""
+    nickname: str = ""
+    keyword_norm: str = ""
+    id_search: bool = False
+    match_mode: str = BAN_SEARCH_MODE_NONE
+    record_count: int = 0
+    first_batch_day: Optional[str] = None
+    latest_batch_day: Optional[str] = None
+    nicknames: set = field(default_factory=set)
+    durations: set = field(default_factory=set)
+    modes: set = field(default_factory=set)
+
+
+def _like_escape(text: str) -> str:
+    r"""LIKE 特殊字符转义：反斜杠先转，再转 ``%`` / ``_``（配合 ``ESCAPE '\'``）。"""
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _to_fullwidth(text: str) -> str:
+    """半角可打印 ASCII 转全角（全角昵称在真实库有 1,781 条，需双向兼容检索）。"""
+    chars = []
+    for char in text:
+        code = ord(char)
+        if 0x21 <= code <= 0x7E:
+            chars.append(chr(code + 0xFEE0))
+        else:
+            chars.append(char)
+    return "".join(chars)
+
+
+def _search_keyword_variants(text: str) -> list:
+    """LIKE 预筛用的关键词写法变体：原文 / NFKC / 全角 / 全角大写。
+
+    真实库存在全角昵称（如 ``ＲＥ_xxx``）；用户可能输入半角或全角、
+    大小写也可能不一致，因此预筛阶段对这几种写法都做一次 LIKE，再由 Python
+    按 ``normalize_nickname`` 精确分类（避免漏命中）。混排昵称由 GLOB 兜底覆盖。
+    """
+    normalized = unicodedata.normalize("NFKC", text)
+    candidates = [text, normalized, _to_fullwidth(text), _to_fullwidth(normalized),
+                  _to_fullwidth(normalized.upper())]
+    variants = []
+    for item in candidates:
+        if item and item not in variants:
+            variants.append(item)
+    return variants
+
+
+def _glob_escape_literal(char: str) -> str:
+    """GLOB 单字符字面量转义（``[`` / ``]`` / ``*`` / ``?`` 用方括号包一层）。"""
+    if char in "[]*?":
+        return "[" + char + "]"
+    return char
+
+
+def _glob_char_class(char: str) -> str:
+    """GLOB 单字符片段：覆盖半角 / 全角与 ASCII 大小写（NFKC 等价的宽度写法都要命中）。"""
+    forms = {char}
+    code = ord(char)
+    if char.isascii() and 0x21 <= code <= 0x7E:
+        if char.isalpha():
+            forms |= {char.lower(), char.upper()}
+            full = chr(code + 0xFEE0)
+            forms |= {full, full.lower(), full.upper()}
+        else:
+            forms.add(chr(code + 0xFEE0))
+    safe = [item for item in forms if item not in _GLOB_CLASS_SPECIALS]
+    if len(safe) <= 1:
+        return _glob_escape_literal(char)
+    return "[" + "".join(safe) + "]"
+
+
+def _to_glob_pattern(text: str) -> str:
+    """关键词 -> GLOB 包含匹配模式（逐字符展开半/全角与大小写等价写法）。"""
+    return "*" + "".join(_glob_char_class(char) for char in text) + "*"
+
+
+def _query_candidates_by_glob(conn: sqlite3.Connection, keyword_text: str) -> tuple:
+    """LIKE 零命中时的 GLOB 兜底：覆盖「全角字母 + 半角下划线 / 数字」等混排昵称。
+
+    真实库有 1,781 条含全角字符的昵称且常与半角字符混排，单靠有限 LIKE 变体
+    可能漏命中；GLOB 用逐字符字符类把等价写法都覆盖，仅在 LIKE 无结果时执行
+    （常规命中路径不付出这份扫描代价）。
+    """
+    pattern = _to_glob_pattern(keyword_text)
+    sql = ("SELECT %s FROM bans WHERE nickname GLOB ? ORDER BY id DESC LIMIT ?"
+           % _BAN_SEARCH_CANDIDATE_COLUMNS)
+    rows = conn.execute(sql, (pattern, BAN_SEARCH_CANDIDATE_CAP + 1)).fetchall()
+    capped = len(rows) > BAN_SEARCH_CANDIDATE_CAP
+    if capped:
+        rows = rows[:BAN_SEARCH_CANDIDATE_CAP]
+    return rows, capped
+
+
+def _candidate_values(row: Any) -> tuple:
+    """候选行 -> ``(id, batch_day, nickname, wgid, duration)``（兼容 Row / tuple）。"""
+    if isinstance(row, sqlite3.Row):
+        return (int(row["id"]), row["batch_day"], row["nickname"], row["wgid"], row["duration"])
+    return (int(row[0]), row[1], row[2], row[3], row[4])
+
+
+def _is_numeric_keyword(text: str) -> bool:
+    """纯数字且长度合理的关键词按账号 ID 查（其余按昵称查）。"""
+    return text.isdigit() and BAN_SEARCH_WGID_MIN_DIGITS <= len(text) <= BAN_SEARCH_WGID_MAX_DIGITS
+
+
+def _classify_nickname_mode(normalized_nickname: str, keyword_norm: str) -> str:
+    """规范昵称与关键词的三级匹配：完全 / 前缀 / 包含（不匹配返回 none）。"""
+    if not normalized_nickname or not keyword_norm:
+        return BAN_SEARCH_MODE_NONE
+    if normalized_nickname == keyword_norm:
+        return BAN_SEARCH_MODE_EXACT
+    if normalized_nickname.startswith(keyword_norm):
+        return BAN_SEARCH_MODE_PREFIX
+    if keyword_norm in normalized_nickname:
+        return BAN_SEARCH_MODE_CONTAINS
+    return BAN_SEARCH_MODE_NONE
+
+
+def _cached_normalized_nickname(nickname: Any, cache: dict) -> str:
+    """带缓存的昵称规范化（聚合循环里同一昵称只算一次）。"""
+    key = nickname if isinstance(nickname, str) else str(nickname)
+    normalized = cache.get(key)
+    if normalized is None:
+        normalized = normalize_nickname(nickname)
+        cache[key] = normalized
+    return normalized
+
+
+def _cached_normalized_duration(duration: Any, cache: dict) -> str:
+    """带缓存的时长归一化（真实库仅 13 种原始时长写法，缓存命中率极高）。"""
+    key = duration if isinstance(duration, str) else str(duration)
+    normalized = cache.get(key)
+    if normalized is None:
+        normalized = normalize_duration(duration)
+        cache[key] = normalized
+    return normalized
+
+
+def _query_candidates_by_wgid(conn: sqlite3.Connection, wgid: int) -> list:
+    """按 wgid 精确取候选记录（走 ix_bans_wgid 索引，毫秒级）。"""
+    sql = "SELECT %s FROM bans WHERE wgid = ?" % _BAN_SEARCH_CANDIDATE_COLUMNS
+    return conn.execute(sql, (int(wgid),)).fetchall()
+
+
+def _query_candidates_by_nickname(conn: sqlite3.Connection, keyword_text: str) -> tuple:
+    """按昵称取候选记录（返回 ``(rows, capped)``；rows 按 id 降序）。
+
+    - 主路径：LIKE 包含匹配（关键词转义 ``%`` / ``_`` / ``\\``），覆盖常规命中；
+    - 兜底：LIKE 零命中时再走 ``_query_candidates_by_glob``（全半角混排昵称）。
+    候选上限 ``BAN_SEARCH_CANDIDATE_CAP``：真实库上单个 ``_`` 能命中 11.4 万行，
+    全量聚合会拖慢查询；超过上限时只按最近记录（id 降序）聚合，并在结果里标记。
+    """
+    variants = _search_keyword_variants(keyword_text)
+    patterns = ["%" + _like_escape(item) + "%" for item in variants]
+    where = " OR ".join("nickname LIKE ? ESCAPE '\\'" for _ in patterns)
+    sql = ("SELECT %s FROM bans WHERE %s ORDER BY id DESC LIMIT ?"
+           % (_BAN_SEARCH_CANDIDATE_COLUMNS, where))
+    params = patterns + [BAN_SEARCH_CANDIDATE_CAP + 1]
+    rows = conn.execute(sql, params).fetchall()
+    if not rows:
+        return _query_candidates_by_glob(conn, keyword_text)
+    capped = len(rows) > BAN_SEARCH_CANDIDATE_CAP
+    if capped:
+        rows = rows[:BAN_SEARCH_CANDIDATE_CAP]
+    return rows, capped
+
+
+def _merge_exact_candidate_rows(conn: sqlite3.Connection, rows: list, keyword_text: str) -> list:
+    """把「昵称完全等于某个写法变体」的记录并进候选（保证 exact 命中不被候选上限裁掉）。
+
+    走 ix_bans_nickname 索引等值查询，每个变体一次，代价可忽略。
+    """
+    if not rows:
+        return rows
+    known = {_candidate_values(row)[0] for row in rows}
+    extra = []
+    sql = "SELECT %s FROM bans WHERE nickname = ? LIMIT 500" % _BAN_SEARCH_CANDIDATE_COLUMNS
+    for variant in _search_keyword_variants(keyword_text):
+        for row in conn.execute(sql, (variant,)).fetchall():
+            record_id = _candidate_values(row)[0]
+            if record_id not in known:
+                known.add(record_id)
+                extra.append(row)
+    return extra + rows if extra else rows
+
+
+def _apply_candidate_to_group(group: _SearchGroup, row: Any, keyword_norm: str,
+                              duration_cache: dict, nickname_cache: dict) -> None:
+    """把一条候选记录并入昵称分组（记录数 / 日期区间 / 时长集合 / 匹配方式 / 首个 wgid）。"""
+    record_id, batch_day, nickname, wgid, duration = _candidate_values(row)
+    day = str(batch_day or "")
+    normalized_duration = _cached_normalized_duration(duration, duration_cache)
+    group.record_count += 1
+    group.nicknames.add(nickname)
+    if group.wgid is None and wgid is not None:
+        group.wgid = int(wgid)
+    if group.id_search:
+        group.modes.add(BAN_SEARCH_MODE_ID)
+    else:
+        normalized_nickname = _cached_normalized_nickname(nickname, nickname_cache)
+        group.modes.add(_classify_nickname_mode(normalized_nickname, keyword_norm))
+    if day:
+        if group.first_batch_day is None or day < group.first_batch_day:
+            group.first_batch_day = day
+        if group.latest_batch_day is None or day > group.latest_batch_day:
+            group.latest_batch_day = day
+            group.nickname = str(nickname or "")
+    elif not group.nickname:
+        group.nickname = str(nickname or "")
+    group.durations.add(normalized_duration)
+
+
+def _new_search_group(row: Any, keyword_norm: str, id_search: bool) -> _SearchGroup:
+    """由一条候选记录创建昵称分组（分组键 = 规范化昵称，仅作展示便利）。"""
+    record_id, batch_day, nickname, wgid, duration = _candidate_values(row)
+    normalized_nickname = normalize_nickname(nickname)
+    return _SearchGroup(
+        key=normalized_nickname,
+        wgid=int(wgid) if wgid is not None else None,
+        norm=normalized_nickname,
+        nickname=str(nickname or ""),
+        keyword_norm=keyword_norm,
+        id_search=bool(id_search),
+        first_batch_day=None,
+        latest_batch_day=None,
+    )
+
+
+def _aggregate_search_groups(rows: list, keyword_norm: str, id_search: bool) -> dict:
+    """候选记录 -> 按规范化昵称分组（同一昵称多条记录归一行，仅展示便利，不做玩家去重判定）。"""
+    groups = {}
+    duration_cache = {}
+    nickname_cache = {}
+    for row in rows:
+        record_id, batch_day, nickname, wgid, duration = _candidate_values(row)
+        normalized_nickname = _cached_normalized_nickname(nickname, nickname_cache)
+        if not id_search and (not keyword_norm or keyword_norm not in normalized_nickname):
+            continue
+        group = groups.get(normalized_nickname)
+        if group is None:
+            group = _new_search_group(row, keyword_norm, id_search)
+            groups[normalized_nickname] = group
+        _apply_candidate_to_group(group, row, keyword_norm, duration_cache, nickname_cache)
+    for group in groups.values():
+        group.match_mode = min(
+            group.modes or {BAN_SEARCH_MODE_NONE},
+            key=lambda mode: _BAN_SEARCH_MODE_RANK.get(mode, _BAN_SEARCH_MODE_RANK[BAN_SEARCH_MODE_NONE]),
+        )
+    return groups
+
+
+def _sort_search_groups(groups: list) -> list:
+    """契约排序：匹配方式 > 最近批次日期降序 > 记录数降序 > 昵称升序（不做永久优先排序）。"""
+    ordered = list(groups)
+    ordered.sort(key=lambda item: item.nickname or item.norm)
+    ordered.sort(key=lambda item: item.record_count, reverse=True)
+    ordered.sort(key=lambda item: item.latest_batch_day or "", reverse=True)
+    ordered.sort(key=lambda item: _BAN_SEARCH_MODE_RANK.get(item.match_mode,
+                                                            _BAN_SEARCH_MODE_RANK[BAN_SEARCH_MODE_NONE]))
+    return ordered
+
+
+def _best_matched_nickname(group: _SearchGroup) -> str:
+    """该组命中关键词「最精确」的那条昵称（exact > prefix > contains；ID 检索取最近昵称）。"""
+    if group.id_search:
+        return group.nickname
+    best = ""
+    best_rank = _BAN_SEARCH_MODE_RANK[BAN_SEARCH_MODE_NONE]
+    for nickname in sorted(group.nicknames or ()):
+        mode = _classify_nickname_mode(normalize_nickname(nickname), group.keyword_norm)
+        rank = _BAN_SEARCH_MODE_RANK.get(mode, best_rank)
+        if rank < best_rank:
+            best_rank = rank
+            best = nickname
+    return best or group.nickname
+
+
+def _load_player_history(conn: sqlite3.Connection, group: _SearchGroup) -> list:
+    """取该昵称分组的全部封禁记录（同昵称全部批次；按 batch_day 降序、同日期 id 降序）。"""
+    nicknames = [item for item in group.nicknames if item][:_BAN_SEARCH_HISTORY_NICKNAME_CAP]
+    if not nicknames:
+        return []
+    placeholders = ",".join("?" for _ in nicknames)
+    sql = "SELECT %s FROM bans WHERE nickname IN (%s)" % (_BAN_SEARCH_COLUMNS, placeholders)
+    rows = conn.execute(sql, nicknames).fetchall()
+    records = {}
+    for row in rows:
+        record = _row_to_record(row)
+        records.setdefault(record.id, record)
+    result = list(records.values())
+    result.sort(key=lambda item: (item.batch_day or "", item.id or 0), reverse=True)
+    return result
+
+
+def _build_player_hit(conn: sqlite3.Connection, group: _SearchGroup) -> BanPlayerHit:
+    """昵称分组 -> 对外 ``BanPlayerHit``（展示字段以实际返回的记录为准）。"""
+    records = _load_player_history(conn, group)
+    hit = BanPlayerHit(
+        nickname=group.nickname,
+        matched_nickname=_best_matched_nickname(group),
+        wgid=group.wgid,
+        record_count=len(records) if records else group.record_count,
+        first_batch_day=group.first_batch_day,
+        latest_batch_day=group.latest_batch_day,
+        durations=sorted(group.durations, key=duration_sort_key),
+        aliases=[],
+        match_mode=group.match_mode,
+        records=records,
+    )
+    if not records:
+        return hit
+    durations = []
+    days = []
+    aliases = []
+    for record in records:
+        day = str(record.batch_day or "")
+        if day:
+            days.append(day)
+        normalized_duration = normalize_duration(record.duration)
+        if normalized_duration not in durations:
+            durations.append(normalized_duration)
+        name = record.nickname
+        if name and name != records[0].nickname and name not in aliases:
+            aliases.append(name)
+        if hit.wgid is None and record.wgid is not None:
+            hit.wgid = int(record.wgid)
+    durations.sort(key=duration_sort_key)
+    hit.nickname = records[0].nickname or group.nickname
+    hit.record_count = len(records)
+    hit.first_batch_day = min(days) if days else group.first_batch_day
+    hit.latest_batch_day = max(days) if days else group.latest_batch_day
+    hit.durations = durations
+    hit.aliases = aliases[:20]
+    return hit
+
+
+def _search_message(result: BanSearchResult, id_search: bool, fallback_to_nickname: bool) -> str:
+    """检索结果中文提示（空结果 / 命中计数 / 截断说明，界面直接展示）。"""
+    if result.total_players == 0:
+        if id_search:
+            return "未找到账号 ID %s 的封禁记录（已按昵称检索）" % result.keyword
+        return "未找到昵称包含「%s」的封禁记录" % result.keyword
+    parts = []
+    if result.candidate_capped:
+        parts.append("关键词命中记录过多（上限 %d 条），仅按最近记录展示"
+                     % BAN_SEARCH_CANDIDATE_CAP)
+    if fallback_to_nickname:
+        parts.append("未找到账号 ID %s，已按昵称检索并命中 %d 条匹配记录（%d 个昵称分组）"
+                     % (result.keyword, result.total_records, result.total_players))
+    elif id_search:
+        parts.append("账号 ID %s 命中 %d 条封禁记录（按昵称分组展示）"
+                     % (result.keyword, result.total_records))
+    else:
+        parts.append("命中 %d 条匹配记录（%d 个昵称分组）"
+                     % (result.total_records, result.total_players))
+    if result.truncated:
+        parts.append("当前显示第 %d-%d 项"
+                     % (result.offset + 1, result.offset + len(result.players)))
+    return "；".join(parts)
+
+
+def search_bans(conn: sqlite3.Connection, keyword: Any,
+                limit: int = BAN_SEARCH_DEFAULT_LIMIT,
+                offset: int = 0) -> BanSearchResult:
+    """按昵称 / 账号 ID 检索名单，返回按昵称分组的分页结果（UI 名单检索页数据源）。
+
+    匹配口径
+    --------
+    - 关键词先做 NFKC + 去首尾空白 + 空白压缩；纯数字且长度 5-20 位按 ``wgid`` 精确查，
+      wgid 未命中时**回退昵称检索**（提示里会说明）；
+    - 昵称检索三级匹配（规范化昵称）：exact（完全相等）> prefix（前缀）> contains（包含）；
+      SQL 预筛用 LIKE，``%`` / ``_`` / ``\\`` 已按 ``ESCAPE '\\'`` 转义；
+    - 命中记录按**规范化昵称分组**（同一昵称多条记录归一行，属展示便利，不做玩家去重判定），
+      每组返回该昵称全部封禁记录（按 ``batch_day`` 降序、同日期 ``id`` 降序）；
+    - 时长仅做展示层归一化（如乱码「姘镐箙」->「永久」、「封禁7天」->「7天」），
+      不做永久统计 / 永久筛选。
+
+    排序（契约）
+    ------------
+    ``match_mode``（id < exact < prefix < contains）→ 最近批次日期降序 → 记录数降序 →
+    昵称升序（不做永久优先排序）。
+
+    分页 / 上限
+    -----------
+    ``limit`` 默认 50、上限 200（超出自动收敛），``offset >= 0``；分页只截断**分组数**，
+    分组内记录一律全量返回。``BAN_SEARCH_CANDIDATE_CAP``（20,000）限制参与分组的候选记录，
+    超宽关键词（如单个 ``_`` 命中 11.4 万行）只按最近记录分组，``candidate_capped=True``。
+
+    异常
+    ----
+    空关键词 / 关键词超过 64 字 / limit 非法 / offset 非法 -> ``ValueError``（中文提示）；
+    SQL 错误原样抛出 ``sqlite3.Error``（由 service 层转中文 ``ServiceError``）。
+    """
+    started = time.perf_counter()
+    if conn is None:
+        raise ValueError("数据库连接不可用，无法检索名单")
+    if keyword is None:
+        raise ValueError("请输入要查询的昵称或账号 ID（关键词不能为空）")
+    text = unicodedata.normalize("NFKC", str(keyword))
+    text = WHITESPACE_RE.sub(" ", text).strip()
+    if not text:
+        raise ValueError("请输入要查询的昵称或账号 ID（关键词不能为空）")
+    if len(text) > BAN_SEARCH_MAX_KEYWORD_LEN:
+        raise ValueError("查询关键词过长（最多 %d 个字符），请缩短后重试"
+                         % BAN_SEARCH_MAX_KEYWORD_LEN)
+    try:
+        limit_value = int(limit)
+    except (TypeError, ValueError):
+        raise ValueError("limit 必须是整数") from None
+    limit_value = max(1, min(BAN_SEARCH_MAX_LIMIT, limit_value))
+    try:
+        offset_value = max(0, int(offset))
+    except (TypeError, ValueError):
+        raise ValueError("offset 必须是非负整数") from None
+
+    keyword_norm = normalize_nickname(text)
+    id_search = _is_numeric_keyword(text)
+    result = BanSearchResult(
+        keyword=str(keyword),
+        normalized_keyword=keyword_norm,
+        keyword_kind=BAN_SEARCH_KEYWORD_ID if id_search else BAN_SEARCH_KEYWORD_NICKNAME,
+        match_mode=BAN_SEARCH_MODE_NONE,
+        limit=limit_value,
+        offset=offset_value,
+    )
+    id_hit = False
+    rows = []
+    if id_search:
+        rows = _query_candidates_by_wgid(conn, int(text))
+        id_hit = bool(rows)
+    if not rows:
+        rows, capped = _query_candidates_by_nickname(conn, text)
+        result.candidate_capped = capped
+        rows = _merge_exact_candidate_rows(conn, rows, text)
+    groups = _aggregate_search_groups(rows, keyword_norm, id_search=id_hit)
+    ordered = _sort_search_groups(groups.values())
+    result.total_players = len(ordered)
+    result.total_records = sum(group.record_count for group in ordered)
+    page_groups = ordered[offset_value:offset_value + limit_value]
+    result.players = [_build_player_hit(conn, group) for group in page_groups]
+    result.truncated = bool(result.candidate_capped
+                            or (offset_value + len(result.players)) < result.total_players)
+    if ordered:
+        result.match_mode = ordered[0].match_mode
+    result.message = _search_message(result, id_search=id_search,
+                                     fallback_to_nickname=bool(id_search and not id_hit))
+    result.elapsed_ms = (time.perf_counter() - started) * 1000.0
+    return result
 
 
 def batch_summary(conn: sqlite3.Connection) -> list:

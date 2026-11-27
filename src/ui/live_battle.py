@@ -1,0 +1,797 @@
+# -*- coding: utf-8 -*-
+"""「对局中」页面：接收本机桥接的实时名册，显示与录像结果页同款的封禁记录（T21）。
+
+背景（用户 2026-11-27 新口径）
+------------------------------
+工具开着打一局，切到「对局中」页面就能看到本局玩家与封禁记录；**显示与已有录像
+结果页一模一样**（同一套结果表列 / 绿方·我方·红方·敌方分组 / 黄红标色 / 组内排序 /
+筛选（只看命中、仅看 ID 命中、标色）/ 人数汇总 / 明细面板的封禁记录、来源、批次）。
+不抓实时伤害：战斗数据列显示「—」；对局结束后保留显示并标注已结束；切回录像页不丢
+录像结果、切回对局页不丢本局结果（两者独立）；全程无需命令行。
+
+数据链路
+--------
+游戏内 mod 通过 127.0.0.1 上报本局名册 → ``LiveBattleController``（``src/live/``，
+T20）发出 ``battle_started`` / ``battle_ended`` / ``status_changed`` 信号 →
+本页在 ``ServiceWorker`` 后台线程调用 ``AppService.match_live_roster(players)``
+（T20）→ ``list[models.MatchedPlayer]`` → 复用 ``ResultTablePanel``（与录像页同一套
+模型 / 列 / 分组 / 筛选 / 汇总）与 ``PlayerDetailPanel`` 渲染。
+
+降级与测试
+----------
+T20 模块尚未就绪时本页不崩：无 controller 时中文提示「桥接模块未就绪」，无匹配
+服务时只显示本局名单（封禁匹配待集成）。测试通过注入 fake controller + fake
+``match_live_roster`` 驱动全链路，不真连游戏、不占真实端口。
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from typing import Any, Optional
+
+try:
+    from PySide6.QtCore import Qt, QTimer, Signal
+    from PySide6.QtWidgets import (
+        QFrame,
+        QHBoxLayout,
+        QLabel,
+        QPushButton,
+        QSplitter,
+        QVBoxLayout,
+        QWidget,
+    )
+except ImportError:  # 便于无 PySide6 环境下静态检查
+    Qt = QTimer = Signal = None  # type: ignore[assignment]
+    QFrame = QHBoxLayout = QLabel = QPushButton = object  # type: ignore[assignment]
+    QSplitter = QVBoxLayout = QWidget = object  # type: ignore[assignment]
+
+try:
+    from .. import models
+    from ..app.workers import ServiceWorker
+    from . import theme
+    from .result_table import (
+        RESULT_TITLE_BASE,
+        ResultTablePanel,
+        summary_text_for_matches,
+    )
+    from .table_model import STATS_STATE_UNAVAILABLE
+    from .widgets import PlayerDetailPanel
+except ImportError:  # 直接以脚本方式运行时的兜底
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from src import models  # type: ignore[no-redef]
+    from src.app.workers import ServiceWorker  # type: ignore[no-redef]
+    from src.ui import theme  # type: ignore[no-redef]
+    from src.ui.result_table import (  # type: ignore[no-redef]
+        RESULT_TITLE_BASE,
+        ResultTablePanel,
+        summary_text_for_matches,
+    )
+    from src.ui.table_model import STATS_STATE_UNAVAILABLE  # type: ignore[no-redef]
+    from src.ui.widgets import PlayerDetailPanel  # type: ignore[no-redef]
+
+# ---------------------------------------------------------------- 常量 / 文案
+PAGE_TITLE = "对局中"
+BACK_BUTTON_TEXT = "返回录像"
+LIVE_DEFAULT_PORT = 39301
+SPLITTER_RIGHT_MIN_WIDTH = 430
+SPLITTER_SIZES = (1420, 500)
+
+STATUS_UNCONNECTED = "未连接"
+STATUS_WAITING = "等待本机桥接数据"
+STATUS_LINE_TEXT = "状态：%s · %s" % (STATUS_UNCONNECTED, STATUS_WAITING)
+STATUS_LISTENING_FMT = "状态：监听中 · 127.0.0.1:%d（等待本局开始）"
+STATUS_LISTEN_FAILED_FMT = "状态：监听启动失败 · 端口 %d 可能被占用，请关闭占用程序后重试"
+STATUS_STOPPED = "状态：已停止监听"
+STATUS_ERROR_FMT = "状态：桥接异常 · %s"
+STATUS_MATCHING_FMT = "状态：本局已开始（%s）· 正在匹配封禁记录…"
+STATUS_READY_FMT = ("状态：本局数据已就绪 · %d 人 · 命中 %d 人"
+                    "（只读官方公开历史封禁记录，不抓实时伤害）")
+STATUS_ENDED = "状态：对局已结束 · 保留本局结果（与录像页互不影响）"
+STATUS_MATCH_FAILED_FMT = "状态：封禁匹配失败 · %s（仅显示本局名单）"
+STATUS_NO_MATCHER = "状态：匹配服务未就绪 · 仅显示本局名单（封禁匹配待集成）"
+STATUS_NO_CONTROLLER = "状态：桥接模块未就绪 · 暂不接收实时数据（等待插件桥接集成）"
+STATUS_NO_PLAYERS = "状态：本局暂无玩家数据（已保留显示，等待下一局）"
+STATUS_BATTLE_STARTED = "实时对局：收到本局名册（%d 人），正在匹配封禁记录…"
+
+BADGE_UNCONNECTED = "未连接"
+BADGE_LISTENING = "监听中"
+BADGE_IN_BATTLE = "本局进行中"
+BADGE_ENDED = "对局已结束"
+BADGE_ERROR = "桥接异常"
+BADGE_STOPPED = "已停止"
+BADGE_NO_CONTROLLER = "桥接未就绪"
+
+EMPTY_TITLE = "尚无实时对局数据"
+EMPTY_HINT = "待插件 / 本机桥接接入：打开游戏打一局后，本页将显示与录像结果页同款的封禁记录。"
+EMPTY_HINT_LISTENING = "桥接监听中：进入对局后这里会自动显示本局玩家与封禁记录。"
+EMPTY_TITLE_NO_CONTROLLER = "桥接模块未就绪"
+EMPTY_HINT_NO_CONTROLLER = "插件桥接模块尚未集成：集成后打开工具即自动监听本机端口，无需命令行。"
+EMPTY_TITLE_LISTEN_FAILED = "桥接未连接"
+EMPTY_HINT_LISTEN_FAILED = ("监听启动失败：%s。请确认 %d 端口未被其它程序占用后重启工具；"
+                            "本页暂不接收实时数据。")
+EMPTY_TITLE_NO_MATCHER = "匹配服务未就绪"
+EMPTY_HINT_NO_MATCHER = "封禁匹配服务尚未集成：当前仅显示本局名单，封禁记录待匹配服务接入后展示。"
+SCOPE_NOTE = ("只读本机桥接名册 · 展示官方公开历史封禁记录 · "
+              "不抓实时伤害/战绩 · 不读游戏内存 · 不做 overlay")
+DETAIL_SCOPE_NOTE = "实时对局不抓取战斗数据（战斗数据列显示「—」）；只展示官方公开历史封禁记录。"
+
+# 筛选控件变化时重建选中行的兜底（与录像页一致的交互）。
+LEVEL_FILTER_COUNT = 3
+
+
+# ---------------------------------------------------------------- 数据转换辅助
+def to_int(value: Any) -> Optional[int]:
+    """宽松转整数（bool / None / 非法值返回 None）。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def as_battle_dict(payload: Any) -> dict:
+    """把 controller 发来的 battle 负载规范为 dict（T20 契约是 dict，这里容错）。"""
+    if isinstance(payload, dict):
+        return dict(payload)
+    data: dict = {}
+    for key in ("battle_id", "map", "own_team", "players", "ended", "reason"):
+        value = getattr(payload, key, None)
+        if value is not None:
+            data[key] = value
+    return data
+
+
+def battle_map_text(battle: dict) -> str:
+    """对局地图文案（缺失时给中性占位，不编造）。"""
+    value = battle.get("map") if battle else None
+    if isinstance(value, dict):
+        value = value.get("name") or value.get("display_name")
+    text = str(value or "").strip()
+    return text or "未知地图"
+
+
+def player_display_name(item: Any) -> str:
+    """名册原始条目的展示昵称（匿名 / 机器人给中性占位，不编造昵称）。"""
+    data = item if isinstance(item, dict) else {}
+    name = data.get("name") or data.get("nickname") or data.get("account_name")
+    if name:
+        return str(name)
+    if data.get("anonymous"):
+        return "（匿名玩家）"
+    if data.get("bot"):
+        return "（机器人）"
+    return "（未知玩家）"
+
+
+def unmatched_player(item: Any) -> Any:
+    """名册原始条目 -> 未匹配的 ``MatchedPlayer``（匹配服务未就绪时的降级展示）。"""
+    data = item if isinstance(item, dict) else {}
+    return models.MatchedPlayer(
+        nickname=player_display_name(item),
+        dbid=to_int(data.get("dbid")),
+        clan_abbrev=str(data.get("clan") or data.get("clan_abbrev") or "") or None,
+        clan_id=to_int(data.get("clan_id")),
+        team=to_int(data.get("team")),
+        tank=str(data.get("tank") or data.get("vehicle_id") or "") or None,
+        match_type=models.MATCH_TYPE_NONE,
+        ban_count=0,
+        latest_ban_day=None,
+        level=models.LEVEL_NONE,
+        records=[],
+    )
+
+
+def battle_own_team(battle: dict) -> Optional[int]:
+    """对局我方（录像者本人）队伍：取 controller 上报的 own_team。"""
+    if not battle:
+        return None
+    return to_int(battle.get("own_team"))
+
+
+class LiveBattlePage(QWidget):
+    """「对局中」页面：实时名册 + 与录像页同款的封禁记录表 / 明细面板。
+
+    对外入口（主窗口 / 测试用）：
+    - ``start_listener(port=None)`` / ``stop_listener()`` / ``is_listening()`` /
+      ``is_connected()``：内嵌本机监听生命周期；
+    - ``shutdown()``：窗口关闭时优雅停止（先停匹配线程，再停 controller）；
+    - ``refresh_theme()``：主题切换后刷新结果表颜色；
+    - ``get_matches()`` / ``get_battle()`` / ``status_text()``：状态读取；
+    - 信号 ``back_requested``（页内「返回录像」）、``status_message(str)``（状态栏同步）。
+    """
+
+    back_requested = Signal() if Signal is not None else None
+    status_message = Signal(str) if Signal is not None else None
+
+    def __init__(self, service: Any = None, controller: Any = None,
+                 controller_factory: Any = None, parent: Any = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("LiveBattlePage")
+        self.service = service
+        self._controller = controller
+        self._controller_factory = controller_factory
+        self._controller_connected = False
+        self._controller_status_raw = ""
+        self._match_worker: Any = None
+        self._pending_battle: Any = None
+        self._battle_seq = 0
+        self._battle: dict = {}
+        self._matches: list = []
+        self._own_team: Optional[int] = None
+        self._battle_ended = False
+        self._listening = False
+        self._listen_requested = False
+        self._listener_error = ""
+        self._port = LIVE_DEFAULT_PORT
+        self._build_ui()
+        self._connect_signals()
+
+    # ------------------------------------------------------------ 构建界面
+    def _build_ui(self) -> None:
+        """构建页面：状态行（标题 / 徽标 / 状态 / 返回）+ 结果表与明细面板（与录像页同构）。"""
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(12, 8, 12, 4)
+        outer.setSpacing(4)
+
+        status_card = QFrame()
+        status_card.setObjectName("Card")
+        status_layout = QHBoxLayout(status_card)
+        status_layout.setContentsMargins(12, 4, 12, 4)
+        status_layout.setSpacing(10)
+        self.title_label = QLabel(PAGE_TITLE)
+        self.title_label.setObjectName("SectionTitle")
+        self.battle_badge = theme.make_badge(BADGE_UNCONNECTED, "none")
+        self.status_label = QLabel(STATUS_LINE_TEXT)
+        self.status_label.setObjectName("StatsHint")
+        self.scope_label = QLabel(SCOPE_NOTE)
+        self.scope_label.setObjectName("MetaHint")
+        self.back_button = QPushButton(BACK_BUTTON_TEXT)
+        self.back_button.setObjectName("Ghost")
+        self.back_button.setToolTip("返回录像页（当前录像、查询结果与实时对局数据互不影响）")
+        for widget in (self.title_label, self.battle_badge, self.status_label):
+            status_layout.addWidget(widget)
+        status_layout.addStretch(1)
+        status_layout.addWidget(self.scope_label)
+        status_layout.addWidget(self.back_button)
+        outer.addWidget(status_card)
+
+        # 结果表 + 明细面板：与录像页同一套组件（左侧结果表约 74%、右侧明细最小 430）。
+        self._splitter = QSplitter(Qt.Orientation.Horizontal)
+        self._splitter.setChildrenCollapsible(False)
+        self.table_panel = ResultTablePanel(
+            title_base=RESULT_TITLE_BASE, empty_title=EMPTY_TITLE, empty_hint=EMPTY_HINT)
+        self.detail_panel = PlayerDetailPanel()
+        self.detail_panel.setMinimumWidth(SPLITTER_RIGHT_MIN_WIDTH)
+        self._splitter.addWidget(self.table_panel)
+        self._splitter.addWidget(self.detail_panel)
+        self._splitter.setStretchFactor(0, 1)
+        self._splitter.setStretchFactor(1, 0)
+        self._splitter.setSizes(list(SPLITTER_SIZES))
+        outer.addWidget(self._splitter, 1)
+
+        # 与录像页同名的属性别名：既有代码 / 测试可直接访问；
+        # view（表 / 模型 / 筛选控件 / 空态 / 汇总）全部来自公共 ResultTablePanel。
+        self.model = self.table_panel.model
+        self.table = self.table_panel.table
+        self.stack = self.table_panel.stack
+        self.result_title = self.table_panel.result_title
+        self.empty_title = self.table_panel.empty_title
+        self.empty_hint = self.table_panel.empty_hint
+        self.id_only_check = self.table_panel.id_only_check
+        self.hits_only_check = self.table_panel.hits_only_check
+        self.level_combo = self.table_panel.level_combo
+        self.count_label = self.table_panel.count_label
+        self.summary_label = self.table_panel.summary_label
+
+    def _connect_signals(self) -> None:
+        self.back_button.clicked.connect(self._on_back_clicked)
+        self.table_panel.id_only_check.stateChanged.connect(self._on_filters_changed)
+        self.table_panel.hits_only_check.stateChanged.connect(self._on_filters_changed)
+        self.table_panel.level_combo.currentIndexChanged.connect(self._on_filters_changed)
+        self.table.selectionModel().currentRowChanged.connect(self._on_current_row_changed)
+        # 明细面板中与实时页无关的按需联网入口：给出中文说明，不发请求。
+        stats_signal = getattr(self.detail_panel, "player_stats_refresh_requested", None)
+        if stats_signal is not None:
+            stats_signal.connect(self._on_player_stats_requested)
+        clan_signal = getattr(self.detail_panel, "clan_profile_requested", None)
+        if clan_signal is not None:
+            clan_signal.connect(self._on_clan_profile_requested)
+
+    def showEvent(self, event: Any) -> None:  # noqa: N802 - Qt 命名
+        super().showEvent(event)
+        if QTimer is not None:
+            QTimer.singleShot(0, self._apply_splitter_sizes)
+        # 若一局已经开始但页面尚未收到信号（例如页面构建晚于监听启动），用
+        # controller.latest_battle() 补齐最近一局；不重复接收已在展示的对局。
+        self._restore_latest_battle()
+
+    def _restore_latest_battle(self) -> None:
+        """页面显示时补齐 controller 已缓存的最近一局（幂等；无 controller 时跳过）。"""
+        if self._battle or self._matches:
+            return
+        controller = self._controller
+        if controller is None:
+            return
+        probe = getattr(controller, "latest_battle", None)
+        if not callable(probe):
+            return
+        try:
+            battle = probe()
+        except Exception:  # noqa: BLE001 - 恢复失败不影响正常监听
+            return
+        if not isinstance(battle, dict) or not battle.get("players"):
+            return
+        self._on_battle_started(battle)
+        if battle.get("ended"):
+            self._on_battle_ended(battle)
+
+    def _apply_splitter_sizes(self) -> None:
+        """按页面实际宽度分配结果表 / 明细面板比例（与录像页同一口径）。"""
+        total = self._splitter.width()
+        if total <= 0:
+            return
+        right = max(SPLITTER_RIGHT_MIN_WIDTH, int(total * 0.26))
+        left = max(600, total - right - self._splitter.handleWidth())
+        self._splitter.setSizes([left, right])
+
+    # ------------------------------------------------------------ 监听生命周期
+    def _default_port(self) -> int:
+        """本机桥接端口：优先 config.live_bridge_port（T20 配置），否则默认 39301。"""
+        cfg = getattr(self.service, "cfg", None)
+        value = to_int(getattr(cfg, "live_bridge_port", None)) if cfg is not None else None
+        return value if value and 1 <= value <= 65535 else LIVE_DEFAULT_PORT
+
+    def _ensure_controller(self) -> Any:
+        """取 / 建 LiveBattleController；模块缺失或构造失败返回 None（降级不崩）。"""
+        if self._controller is not None:
+            self._connect_controller(self._controller)
+            return self._controller
+        controller = None
+        if self._controller_factory is not None:
+            try:
+                controller = self._controller_factory()
+            except Exception:  # noqa: BLE001 - 注入工厂失败按不可用降级
+                controller = None
+        else:
+            module = self._controller_module()
+            cls = getattr(module, "LiveBattleController", None) if module is not None else None
+            if cls is not None:
+                try:
+                    controller = cls(parent=self)
+                except TypeError:
+                    try:
+                        controller = cls()
+                    except Exception:  # noqa: BLE001 - 构造失败按不可用降级
+                        controller = None
+                except Exception:  # noqa: BLE001
+                    controller = None
+        self._controller = controller
+        if controller is not None:
+            self._connect_controller(controller)
+        return controller
+
+    @staticmethod
+    def _controller_module() -> Any:
+        """惰性导入 ``src.live.controller``（T20 已交付）；未就绪返回 None。"""
+        try:
+            from ..live import controller as module  # type: ignore[attr-defined]
+
+            return module
+        except Exception:  # noqa: BLE001 - 模块未交付 / 依赖缺失均降级
+            try:
+                from src.live import controller as module  # type: ignore[no-redef]
+
+                return module
+            except Exception:  # noqa: BLE001
+                return None
+
+    def _connect_controller(self, controller: Any) -> None:
+        """接线 controller 三个信号（幂等：同一实例只接一次）。"""
+        if controller is None or self._controller_connected:
+            return
+        for signal_name, slot in (
+                ("battle_started", self._on_battle_started),
+                ("battle_ended", self._on_battle_ended),
+                ("status_changed", self._on_controller_status)):
+            signal = getattr(controller, signal_name, None)
+            connect = getattr(signal, "connect", None)
+            if connect is None:
+                continue
+            try:
+                connect(slot)
+            except (RuntimeError, TypeError):
+                continue
+        self._controller_connected = True
+
+    def start_listener(self, port: Optional[int] = None) -> bool:
+        """启动内嵌本机监听（工具启动时自动调用）；返回是否启动成功。"""
+        self._listen_requested = True
+        self._listener_error = ""
+        controller = self._ensure_controller()
+        if controller is None:
+            self._listening = False
+            self._set_badge(BADGE_NO_CONTROLLER, "none")
+            self._set_status(STATUS_NO_CONTROLLER)
+            if not self._matches:
+                self.table_panel.show_empty(EMPTY_TITLE_NO_CONTROLLER, EMPTY_HINT_NO_CONTROLLER)
+            self._emit_status_message("实时对局桥接未就绪：等待插件集成")
+            return False
+        self._port = int(port or self._default_port())
+        try:
+            result = controller.start(self._port)
+        except Exception as exc:  # noqa: BLE001 - 端口占用 / 依赖缺失一律中文降级
+            result = False
+            self._listener_error = str(exc) or exc.__class__.__name__
+        if result is None:
+            result = self._controller_running(controller)
+        self._listening = bool(result)
+        if self._listening:
+            self._set_badge(BADGE_LISTENING, "real")
+            self._set_status(STATUS_LISTENING_FMT % self._port)
+            if not self._matches:
+                self.table_panel.show_empty(EMPTY_TITLE, EMPTY_HINT_LISTENING)
+            self._emit_status_message("实时对局桥接已启动：监听 127.0.0.1:%d" % self._port)
+            return True
+        reason = self._listener_error or "端口可能被占用"
+        self._set_badge(BADGE_ERROR, "red")
+        self._set_status(STATUS_LISTEN_FAILED_FMT % self._port)
+        if not self._matches:
+            self.table_panel.show_empty(
+                EMPTY_TITLE_LISTEN_FAILED,
+                EMPTY_HINT_LISTEN_FAILED % (reason, self._port),
+            )
+        self._emit_status_message("实时对局桥接启动失败：%s" % reason)
+        return False
+
+    def stop_listener(self) -> None:
+        """停止内嵌本机监听（窗口关闭时由 MainWindow.shutdown 调用）。"""
+        self._listen_requested = False
+        controller = self._controller
+        if controller is not None:
+            try:
+                controller.stop()
+            except Exception:  # noqa: BLE001 - 停止失败不得抛异常（退出路径）
+                pass
+        self._listening = False
+        self._set_badge(BADGE_STOPPED, "none")
+        self._set_status(STATUS_STOPPED)
+
+    @staticmethod
+    def _controller_running(controller: Any) -> bool:
+        """controller.is_running() 安全取值（异常 / 无方法返回 False）。"""
+        probe = getattr(controller, "is_running", None)
+        if probe is None:
+            return False
+        try:
+            return bool(probe())
+        except Exception:  # noqa: BLE001
+            return False
+
+    def is_listening(self) -> bool:
+        """当前是否在监听本机桥接端口（含 controller 已在跑但页面尚未收到状态的情况）。"""
+        if self._listening:
+            return True
+        return self._controller_running(self._controller)
+
+    def is_connected(self) -> bool:
+        """是否已连上本机桥接（监听中即视为已连接；页面骨架期恒为 False）。"""
+        return bool(self._listening)
+
+    def latest_battle(self) -> Optional[dict]:
+        """最近一局 battle dict（无则 None）。"""
+        return dict(self._battle) if self._battle else None
+
+    def get_battle(self) -> dict:
+        """最近一局 battle dict（无则空 dict，测试用）。"""
+        return dict(self._battle) if self._battle else {}
+
+    def get_matches(self) -> list:
+        """当前展示的 ``MatchedPlayer`` 列表（测试用）。"""
+        return list(self._matches)
+
+    def status_text(self) -> str:
+        """当前状态行文案（测试 / 截图脚本用）。"""
+        return self.status_label.text()
+
+    def battle_badge_text(self) -> str:
+        """状态徽标文案（未连接 / 监听中 / 本局进行中 / 对局已结束 / 桥接异常）。"""
+        return self.battle_badge.text()
+
+    # ------------------------------------------------------------ controller 回调
+    def _on_controller_status(self, text: Any = "") -> None:
+        """controller 状态：listening:<port> / stopped / error:<中文>。"""
+        raw = str(text or "")
+        self._controller_status_raw = raw
+        if raw.startswith("listening"):
+            port_text = raw.partition(":")[2].strip()
+            self._port = to_int(port_text) or self._port
+            self._listening = True
+            self._set_badge(BADGE_LISTENING, "real")
+            self._set_status(STATUS_LISTENING_FMT % self._port)
+            if not self._matches:
+                self.table_panel.show_empty(EMPTY_TITLE, EMPTY_HINT_LISTENING)
+            return
+        if raw == "stopped":
+            self._listening = False
+            self._set_badge(BADGE_STOPPED, "none")
+            self._set_status(STATUS_STOPPED)
+            return
+        if raw.startswith("error"):
+            detail = raw.partition(":")[2].strip() or "本机桥接不可用"
+            self._listening = False
+            self._set_badge(BADGE_ERROR, "red")
+            self._set_status(STATUS_ERROR_FMT % detail)
+            if not self._matches:
+                self.table_panel.show_empty(
+                    EMPTY_TITLE_LISTEN_FAILED,
+                    EMPTY_HINT_LISTEN_FAILED % (detail, self._port))
+            self._emit_status_message("实时对局桥接异常：%s" % detail)
+            return
+        if raw:
+            self._set_status(STATUS_ERROR_FMT % raw)
+
+    def _on_battle_started(self, payload: Any = None) -> None:
+        """收到本局开始：立即置状态，再在后台线程匹配封禁记录。"""
+        battle = as_battle_dict(payload)
+        self._battle_seq += 1
+        self._battle = battle
+        self._battle_ended = False
+        self._own_team = battle_own_team(battle)
+        map_text = battle_map_text(battle)
+        players = list(battle.get("players") or [])
+        self._set_badge(BADGE_IN_BATTLE, "complete")
+        self._set_status(STATUS_MATCHING_FMT % map_text)
+        self._emit_status_message(STATUS_BATTLE_STARTED % len(players))
+        if not players:
+            self._matches = []
+            self.table_panel.model.set_rows([], None, recorder_team=self._own_team)
+            self.table_panel.apply_filters()
+            self.table_panel.show_empty("本局暂无玩家数据", "本局名册为空：等待下一次对局或检查插件上报。")
+            self._set_status(STATUS_NO_PLAYERS)
+            return
+        self._schedule_match(players, self._battle_seq)
+
+    def _on_battle_ended(self, payload: Any = None) -> None:
+        """对局结束：保留当前显示并标注「对局已结束」（不丢本局结果）。"""
+        battle = as_battle_dict(payload)
+        if battle:
+            self._battle = {**self._battle, **battle}
+            if battle.get("own_team") is not None:
+                self._own_team = battle_own_team(battle)
+        self._battle_ended = True
+        self._set_badge(BADGE_ENDED, "partial")
+        self._set_status(STATUS_ENDED)
+        self._refresh_summary()
+        self._emit_status_message("实时对局已结束：本局结果保留在「对局中」页面")
+
+    # ------------------------------------------------------------ 后台匹配
+    def _match_callable(self) -> Any:
+        """取 ``service.match_live_roster``（T20 提供）；未就绪返回 None。"""
+        if self.service is None:
+            return None
+        matcher = getattr(self.service, "match_live_roster", None)
+        return matcher if callable(matcher) else None
+
+    def _schedule_match(self, players: list, seq: int) -> None:
+        """启动后台匹配（复用 ServiceWorker，不阻塞 UI）；旧任务在飞时取消并排队最新一局。"""
+        matcher = self._match_callable()
+        if matcher is None:
+            rows = [unmatched_player(item) for item in players]
+            self._apply_rows(seq, rows, degraded=True)
+            return
+        if self._worker_running():
+            self._pending_battle = (list(players), seq)
+            return
+        fn = lambda progress, should_cancel: list(matcher(list(players)) or [])  # noqa: E731
+        worker = ServiceWorker(fn, title="实时名册匹配", parent=self)
+        self._match_worker = worker
+        worker.succeeded.connect(lambda rows: self._on_match_succeeded(seq, rows))
+        worker.failed.connect(lambda message: self._on_match_failed(seq, message))
+        worker.finished.connect(self._on_match_worker_finished)
+        worker.start()
+
+    def _worker_running(self) -> bool:
+        worker = self._match_worker
+        if worker is None:
+            return False
+        try:
+            return bool(worker.isRunning())
+        except RuntimeError:  # C++ 对象已销毁
+            return False
+
+    def _on_match_worker_finished(self) -> None:
+        self._match_worker = None
+        pending = self._pending_battle
+        self._pending_battle = None
+        if pending is not None and self._listen_requested:
+            players, seq = pending
+            self._schedule_match(players, seq)
+
+    def _on_match_succeeded(self, seq: int, rows: Any) -> None:
+        if seq != self._battle_seq:
+            return  # 过期结果（已开下一局 / 已切局）
+        try:
+            matches = list(rows or [])
+        except TypeError:
+            matches = []
+        self._apply_rows(seq, matches, degraded=False)
+
+    def _on_match_failed(self, seq: int, message: Any) -> None:
+        if seq != self._battle_seq:
+            return
+        players = list(self._battle.get("players") or [])
+        rows = [unmatched_player(item) for item in players]
+        self._apply_rows(seq, rows, degraded=True)
+        self._set_status(STATUS_MATCH_FAILED_FMT % (str(message or "").strip() or "未知原因"))
+
+    def _apply_rows(self, seq: int, matches: list, degraded: bool = False) -> None:
+        """把匹配结果填进与录像页同款的结果表（战斗数据列固定「—」）。"""
+        if seq != self._battle_seq:
+            return
+        self._matches = list(matches or [])
+        panel = self.table_panel
+        panel.model.set_stats(
+            STATS_STATE_UNAVAILABLE, {},
+            "实时对局不抓取战斗数据（战斗数据列显示「—」）")
+        panel.model.set_rows(self._matches, None, recorder_team=self._own_team)
+        panel.apply_filters()
+        panel.show_table()
+        panel.apply_group_spans()
+        self._refresh_summary()
+        self._reselect(None)
+        if degraded:
+            self._set_status(STATUS_NO_MATCHER if self._match_callable() is None
+                             else STATUS_MATCH_FAILED_FMT % "匹配结果不可用")
+            if not self._matches:
+                panel.show_empty(EMPTY_TITLE_NO_MATCHER, EMPTY_HINT_NO_MATCHER)
+            return
+        hits = sum(1 for item in self._matches if getattr(item, "is_hit", False))
+        self._refresh_summary()
+        self._set_status(STATUS_READY_FMT % (len(self._matches), hits))
+        self._emit_status_message(
+            "实时对局数据已就绪：%d 人 · 命中 %d 人" % (len(self._matches), hits))
+
+    # ------------------------------------------------------------ 筛选 / 选中 / 汇总
+    def _on_filters_changed(self, *_args: Any) -> None:
+        """筛选项变化：重建可见行、刷新汇总、尽量保持原选中玩家。"""
+        selected = self.table_panel.selected_player()
+        self.table_panel.apply_filters()
+        self._refresh_summary()
+        self._reselect(selected)
+
+    def _refresh_summary(self) -> None:
+        """人数汇总：与录像页逐字同格式（实时名册为完整名册，无 partial 后缀）。"""
+        if not self._matches:
+            self.summary_label.setText("—")
+            return
+        visible = self.model.player_row_count()
+        text = summary_text_for_matches(self._matches, visible_count=visible)
+        if self._battle_ended:
+            text += " · 对局已结束（结果保留）"
+        self.summary_label.setText(text)
+
+    def _reselect(self, player: Any) -> None:
+        """筛选 / 刷新后恢复原选中玩家（找不到则选第一行）。"""
+        row = self.model.row_for_player(player) if player is not None else -1
+        if row < 0:
+            row = self.model.first_player_row()
+        if row >= 0:
+            self.table.setCurrentIndex(self.model.index(row, 0))
+            self.table.selectRow(row)
+        else:
+            self.detail_panel.clear()
+
+    def _on_current_row_changed(self, current: Any, previous: Any = None) -> None:
+        if not getattr(current, "isValid", lambda: False)():
+            self.detail_panel.clear()
+            return
+        if self.model.is_group_row(current.row()):
+            return
+        self._show_player_detail(self.model.row_object(current.row()))
+
+    def _show_player_detail(self, player: Any) -> None:
+        """明细面板：封禁记录 / 来源 / 批次；战斗数据列固定「—」口径。"""
+        if player is None:
+            self.detail_panel.clear()
+            return
+        recorder_team = self._own_team
+        if recorder_team is None:
+            recorder_team = self.model.recorder_team()
+        self.detail_panel.set_player(
+            player, {}, STATS_STATE_UNAVAILABLE, DETAIL_SCOPE_NOTE,
+            recorder_team=recorder_team)
+
+    def _on_player_stats_requested(self, _player: Any = None) -> None:
+        """实时页不抓战斗/综合战绩：点「刷新」只给中文说明，不发请求。"""
+        setter = getattr(self.detail_panel, "player_stats_meta", None)
+        if setter is not None:
+            setter.setText("实时对局页不查询综合战绩（只展示封禁记录与来源）")
+
+    def _on_clan_profile_requested(self, _player: Any = None, _force: bool = False) -> None:
+        """实时页不提供军团档案点查（名册无军团 ID 时不联网）：中文降级说明。"""
+        shower = getattr(self.detail_panel, "show_clan_profile_error", None)
+        if callable(shower):
+            shower("实时对局页不提供军团档案查询（只展示封禁记录与来源）")
+
+    # ------------------------------------------------------------ 状态 / 主题 / 生命周期
+    def _set_status(self, text: str) -> None:
+        self.status_label.setText(str(text or ""))
+        self.status_label.setToolTip(str(text or ""))
+
+    def _set_badge(self, text: str, kind: str) -> None:
+        theme.set_badge(self.battle_badge, str(text), kind)
+
+    def _emit_status_message(self, message: str) -> None:
+        if self.status_message is not None:
+            try:
+                self.status_message.emit(str(message))
+            except RuntimeError:  # 窗口销毁后发信号
+                pass
+
+    def _on_back_clicked(self, _checked: bool = False) -> None:
+        if self.back_requested is not None:
+            self.back_requested.emit()
+
+    def refresh_theme(self) -> None:
+        """主题切换后刷新结果表颜色（黄/红/本人蓝/组头色走 theme 动态取值）。"""
+        try:
+            self.table_panel.refresh_theme()
+        except RuntimeError:  # 页面已销毁
+            pass
+
+    def shutdown(self) -> None:
+        """窗口关闭：先停匹配线程（QThread 未结束就析构会崩），再停本机监听。"""
+        self._listen_requested = False
+        self._pending_battle = None
+        worker = self._match_worker
+        self._match_worker = None
+        if worker is not None:
+            try:
+                worker.cancel()
+            except Exception:  # noqa: BLE001 - 退出路径不得抛异常
+                pass
+            try:
+                if worker.isRunning():
+                    worker.wait(1500)
+            except Exception:  # noqa: BLE001
+                pass
+        controller = self._controller
+        self._controller = None
+        self._controller_connected = False
+        if controller is not None:
+            try:
+                controller.stop()
+            except Exception:  # noqa: BLE001
+                pass
+        self._listening = False
+
+
+def main(argv: list) -> int:
+    """自检：不创建 QApplication，验证文案 / 名册转换 / 队伍口径（独立运行入口）。"""
+    import time
+
+    start = time.time()
+    base_path = "."
+    print("[1/4] 实时对局页自检（base_path=%r）：标题=%s 状态行=%s"
+          % (base_path, PAGE_TITLE, STATUS_LINE_TEXT))
+    print("      端口=%d 空态=%s / %s" % (LIVE_DEFAULT_PORT, EMPTY_TITLE, EMPTY_HINT))
+    sample = {"name": "示例玩家", "dbid": "1000000004", "team": "1",
+              "tank": "japan:J20_Type_2605", "clan": "HARDY"}
+    player = unmatched_player(sample)
+    print("[2/4] 名册条目转换：昵称=%s dbid=%s 队伍=%s 军团=%s 坦克=%s"
+          % (player.nickname, player.dbid, player.team, player.clan_abbrev, player.tank))
+    battle = {"battle_id": "selftest", "map": "99_poland", "own_team": 1,
+              "players": [sample]}
+    print("[3/4] battle 规范化：地图=%s 我方队伍=%s 人数=%d"
+          % (battle_map_text(battle), battle_own_team(battle), len(battle["players"])))
+    matches = [unmatched_player(sample)]
+    print("[4/4] 汇总文案=%s；耗时 %.2f 秒"
+          % (summary_text_for_matches(matches), time.time() - start))
+    return 0
+
+
+if __name__ == "__main__":
+    if sys.stdout is not None and hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.exit(main(sys.argv[1:]))

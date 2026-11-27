@@ -1,0 +1,31 @@
+[2026-11-27 08:08:50.076] [INFO] [Main] [SCRIPT] [PY_DEBUG] Mod package 'f:/world_of_tanks_cn/mods/2.4.2.0/wotban_bridge_0.1.0_2.4.2.0.wotmod' loaded
+[2026-11-27 08:09:14.248] [INFO] [Main] [SCRIPT] [wotban_bridge] INFO: mod started version=0.1.0 bridge=127.0.0.1:39301 protocol=1
+[2026-11-27 08:09:17.576] [INFO] [Main] [SCRIPT] [wotban_bridge] INFO: bridge connected 127.0.0.1:39301
+[2026-11-27 08:24:18.033] [INFO] [Main] [SCRIPT] [wotban_bridge] INFO: battle start battle_id=1494779263765940 map=费舍尔湾 vehicles=30 own_team=2
+[2026-11-27 08:24:18.033] [INFO] [Main] [SCRIPT] [wotban_bridge] INFO: SPECIMEN BEGIN
+[2026-11-27 08:24:18.033] [INFO] [Main] [SCRIPT] [wotban_bridge] INFO: player_type=<class 'Avatar.PlayerAvatar'>
+[2026-11-27 08:24:18.033] [INFO] [Main] [SCRIPT] [wotban_bridge] INFO: arena_type=<class 'ClientArena.ClientArena'>
+[2026-11-27 08:24:18.033] [INFO] [Main] [SCRIPT] [wotban_bridge] INFO: vehicles_count=30
+[2026-11-27 08:24:18.033] [INFO] [Main] [SCRIPT] [wotban_bridge] INFO: vehicle[1621459] type=<type 'dict'>
+[2026-11-27 08:24:18.033] [INFO] [Main] [SCRIPT] [wotban_bridge] INFO: vehicle[1621459] keys=[u'frags', u'outfitCD', 'vehicleType', u'prestigeGradeMarkID', u'personalMissionIDs', u'fakeName', u'accountDBID', u'igrType', u'ranked', u'tkills', u'customRoleSlotTypeId', u'deathInfo', u'isAlive', u'vehPostProgression', u'teamPanelMode', u'fogOfWar', u'botDisplayStatus', u'isTeamKiller', u'personalMissionInfo', u'badges', u'forbidInBattleInvitations', u'position', u'name', u'prestigeLevel', u'i...
+[2026-11-27 08:24:18.033] [INFO] [Main] [SCRIPT] [wotban_bridge] INFO:   field name = '玩家甲'
+[2026-11-27 08:24:18.033] [INFO] [Main] [SCRIPT] [wotban_bridge] INFO:   field accountDBID = 1000000001L
+[2026-11-27 08:24:18.033] [INFO] [Main] [SCRIPT] [wotban_bridge] INFO:   field team = 1
+[2026-11-27 08:24:18.033] [INFO] [Main] [SCRIPT] [wotban_bridge] INFO:   field clanAbbrev = '军团甲'
+[2026-11-27 08:24:18.033] [INFO] [Main] [SCRIPT] [wotban_bridge] INFO:   field vehicleType = <items.vehicles.VehicleDescriptor object at 0x00000001ABD891A8>
+[2026-11-27 08:24:18.033] [INFO] [Main] [SCRIPT] [wotban_bridge] INFO:   field isAlive = 1
+[2026-11-27 08:24:18.033] [INFO] [Main] [SCRIPT] [wotban_bridge] INFO:   field fakeName = '玩家甲'
+[2026-11-27 08:24:18.033] [INFO] [Main] [SCRIPT] [wotban_bridge] INFO:   field bot = u'<absent>'
+[2026-11-27 08:24:18.033] [INFO] [Main] [SCRIPT] [wotban_bridge] INFO:   field player = u'<absent>'
+[2026-11-27 08:24:18.033] [INFO] [Main] [SCRIPT] [wotban_bridge] INFO: vehicle[1621460] type=<type 'dict'>
+[2026-11-27 08:24:18.033] [INFO] [Main] [SCRIPT] [wotban_bridge] INFO:   field name = '玩家乙'
+[2026-11-27 08:24:18.033] [INFO] [Main] [SCRIPT] [wotban_bridge] INFO:   field accountDBID = 1000000002L
+[2026-11-27 08:24:18.033] [INFO] [Main] [SCRIPT] [wotban_bridge] INFO:   field team = 1
+[2026-11-27 08:24:18.033] [INFO] [Main] [SCRIPT] [wotban_bridge] INFO:   field clanAbbrev = '军团乙'
+[2026-11-27 08:24:18.033] [INFO] [Main] [SCRIPT] [wotban_bridge] INFO:   field vehicleType = <items.vehicles.VehicleDescriptor object at 0x00000001CA8D7E08>
+[2026-11-27 08:24:18.033] [INFO] [Main] [SCRIPT] [wotban_bridge] INFO:   field isAlive = 1
+[2026-11-27 08:24:18.033] [INFO] [Main] [SCRIPT] [wotban_bridge] INFO:   field fakeName = '玩家乙'
+[2026-11-27 08:24:18.033] [INFO] [Main] [SCRIPT] [wotban_bridge] INFO:   field bot = u'<absent>'
+[2026-11-27 08:24:18.033] [INFO] [Main] [SCRIPT] [wotban_bridge] INFO:   field player = u'<absent>'
+[2026-11-27 08:24:18.033] [INFO] [Main] [SCRIPT] [wotban_bridge] INFO: SPECIMEN END
+[2026-11-27 08:30:51.542] [INFO] [Main] [SCRIPT] [wotban_bridge] INFO: battle end battle_id=1494779263765940 vehicles=30 duration=393.5s

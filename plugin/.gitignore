@@ -1,0 +1,23 @@
+# 构建缓存与工具（可重建，不入库）
+build/
+dist/
+tools/py27/
+tools/_download/
+
+# 运行产物/证据（本地留档，不入库）
+log/
+output/*.json
+output/*.jsonl
+output/*.log
+output/*.md
+
+# Python 缓存
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# 例外（T28 发布可复现）：0.1.1 安装包 + 构建清单随源码仓库分发；其余 dist 产物仍忽略。
+!dist/
+dist/*
+!dist/wotban_bridge_0.1.1_2.4.2.0.wotmod
+!dist/build_manifest.json

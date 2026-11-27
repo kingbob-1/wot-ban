@@ -63,6 +63,17 @@ try:
     )
     from ..app.workers import ServiceWorker
     from . import theme
+    from .ban_search import BanSearchDialog
+    from .live_battle import LiveBattlePage
+    from .result_table import (
+        OUTCOME_KIND_MAP,
+        OUTCOME_TITLE_KINDS,
+        RESULT_HEADER_HEIGHT,
+        RESULT_ROW_HEIGHT,
+        RESULT_TITLE_BASE,
+        ResultRowDelegate,
+        ResultTablePanel,
+    )
     from .table_model import (
         COLUMNS,
         COLUMN_INDEX,
@@ -76,6 +87,8 @@ try:
         FirstRunUpdateDialog,
         PlayerDetailPanel,
         ScrollableComboBox,
+        normalize_clan_id,
+        player_clan_id,
     )
 except ImportError:  # 直接以脚本方式运行时的兜底
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -87,6 +100,17 @@ except ImportError:  # 直接以脚本方式运行时的兜底
     )
     from src.app.workers import ServiceWorker
     from src.ui import theme
+    from src.ui.ban_search import BanSearchDialog
+    from src.ui.live_battle import LiveBattlePage
+    from src.ui.result_table import (
+        OUTCOME_KIND_MAP,
+        OUTCOME_TITLE_KINDS,
+        RESULT_HEADER_HEIGHT,
+        RESULT_ROW_HEIGHT,
+        RESULT_TITLE_BASE,
+        ResultRowDelegate,
+        ResultTablePanel,
+    )
     from src.ui.table_model import (
         COLUMNS,
         COLUMN_INDEX,
@@ -100,6 +124,8 @@ except ImportError:  # 直接以脚本方式运行时的兜底
         FirstRunUpdateDialog,
         PlayerDetailPanel,
         ScrollableComboBox,
+        normalize_clan_id,
+        player_clan_id,
     )
 
 # 1.0 定稿：录像区只保留「最新完整录像 / 全部录像 / 手动选择…」三个入口；
@@ -109,17 +135,11 @@ SCAN_MODE_LABELS = {"latest": "最新完整录像", "all": "全部录像", "file
 # 首次使用流程完成标记（持久化在 data/wotban.db 的 meta 表；名单更新成功且 bans>0 后写入）。
 FIRST_RUN_FLOW_META_KEY = "first_run_flow_done"
 
-# 「查询结果」标题行：本局胜负平文案（胜绿 / 平橙 / 负红，见 theme.APP_QSS）。
-RESULT_TITLE_BASE = "查询结果"
-OUTCOME_KIND_MAP = {"胜利": "victory", "胜": "victory", "平局": "draw", "平": "draw",
-                    "失败": "defeat", "负": "defeat"}
-OUTCOME_TITLE_KINDS = ("victory", "draw", "defeat", "loading")
-
-# 结果表行高 / 字号（小字号 + 紧凑行高）：30 人 + 2 组头 = 32 行，在 1920×1080
-# 默认窗口下一屏显示且不出现垂直滚动条；60 人（62 行）保留垂直滚动条，视口约 30 名玩家。
-RESULT_FONT_POINT_SIZE = 7.5
-RESULT_ROW_HEIGHT = 24
-RESULT_HEADER_HEIGHT = 26
+# 「查询结果」区域（标题 / 筛选 / 结果表 / 汇总）的公共构建已抽到
+# ``src/ui/result_table.py``（T21：录像结果页与实时「对局中」页共用，
+# 保证两处列 / 分组 / 标色 / 排序 / 筛选 / 汇总 / 明细口径一致）。
+# ``RESULT_TITLE_BASE`` / ``OUTCOME_*`` / ``RESULT_*`` 常量与 ``ResultRowDelegate``
+# 由该模块导入并在本模块保持同名可用（兼容既有测试 / 脚本）。
 
 # 窗口默认 / 最小尺寸（16:9）。默认 1920×1080；屏幕可用区域不足时等比收缩。
 DEFAULT_WINDOW_WIDTH = 1920
@@ -139,32 +159,9 @@ WORKER_ATTR_NAMES = (
     "_player_stats_worker",
     "_library_worker",
     "_env_worker",
+    # T7：军团档案查询（明细面板按需联网）后台线程。
+    "_clan_worker",
 )
-
-
-class ResultRowDelegate(QStyledItemDelegate):
-    """结果表行委托：选中行叠加半透明主色，保留模型背景色（封禁黄/红、本人浅蓝）。
-
-    Qt 默认选中高亮会整块盖掉 ``BackgroundRole``；这里把 ``State_Selected`` 从基类
-    绘制选项中移除（底纹仍按模型背景色绘制），再叠加一层半透明蓝作为选中提示，
-    从而「选中不盖掉封禁红黄底色 / 本人行浅蓝底色」（第二轮反馈）。
-    """
-
-    SELECTION_ALPHA = 46  # 半透明叠加（0-255），既可见选中又不遮底色
-
-    def paint(self, painter: Any, option: Any, index: Any) -> None:
-        if QStyleOptionViewItem is None:
-            return
-        opt = QStyleOptionViewItem(option)
-        # 按普通行绘制：底纹来自 model.BackgroundRole（封禁黄/红 / 本人浅蓝）。
-        opt.state = opt.state & ~QStyle.StateFlag.State_Selected
-        super().paint(painter, opt, index)
-        if QColor is not None and (option.state & QStyle.StateFlag.State_Selected):
-            tint = QColor(theme.COLOR_ACCENT)
-            tint.setAlpha(self.SELECTION_ALPHA)
-            painter.save()
-            painter.fillRect(option.rect, tint)
-            painter.restore()
 
 
 def application_icon_path(cfg: Any = None) -> Optional[Path]:
@@ -203,8 +200,12 @@ def apply_application_icon(app: Any, cfg: Any = None) -> None:
             pass
 
 
-def create_application(argv: Optional[list] = None) -> Any:
-    """创建 / 复用 QApplication，并应用主题、图标与高 DPI 策略。"""
+def create_application(argv: Optional[list] = None, cfg: Any = None) -> Any:
+    """创建 / 复用 QApplication，并应用主题（浅色 / 深色 / 跟随系统）、图标与高 DPI 策略。
+
+    ``cfg`` 省略时自行 ``load_config()``（兼容旧调用）；主题取 ``cfg.ui_theme``，
+    默认「跟随系统」，真正读取 ``QGuiApplication.styleHints().colorScheme()``。
+    """
     if QGuiApplication is not None and hasattr(QGuiApplication, "setHighDpiScaleFactorRoundingPolicy"):
         try:
             QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
@@ -213,18 +214,25 @@ def create_application(argv: Optional[list] = None) -> Any:
         except Exception:  # noqa: BLE001 - 高 DPI 策略设置失败不影响启动
             pass
     app = QApplication.instance() or QApplication(argv if argv is not None else sys.argv)
-    cfg = None
-    try:
-        from ..config import load_config
-    except ImportError:  # 直接以脚本方式运行时的兜底
-        from src.config import load_config
-    try:
-        cfg = load_config()
-        app.setApplicationName(cfg.app_name)
-        app.setApplicationVersion(cfg.app_version)
-    except Exception:  # noqa: BLE001 - 配置不可用时退回默认名称，不阻断启动
+    if cfg is None:
+        try:
+            from ..config import load_config
+        except ImportError:  # 直接以脚本方式运行时的兜底
+            from src.config import load_config
+        try:
+            cfg = load_config()
+        except Exception:  # noqa: BLE001 - 配置不可用时退回默认名称，不阻断启动
+            cfg = None
+    if cfg is not None:
+        try:
+            app.setApplicationName(cfg.app_name)
+            app.setApplicationVersion(cfg.app_version)
+        except Exception:  # noqa: BLE001
+            pass
+    else:
         app.setApplicationName("坦克世界封号案底查询工具")
-    theme.configure_application(app)
+    # 主题：浅色 / 深色 / 跟随系统（非法值在 config 层已回退默认「跟随系统」）。
+    theme.apply_theme(app, getattr(cfg, "ui_theme", theme.THEME_MODE_DEFAULT))
     apply_application_icon(app, cfg)
     return app
 
@@ -248,10 +256,15 @@ def default_window_size(cfg: Any = None) -> tuple:
 class MainWindow(QMainWindow):
     """主窗口。"""
 
-    def __init__(self, service: AppService, parent: Any = None) -> None:
+    def __init__(self, service: AppService, parent: Any = None,
+                 live_controller: Any = None, start_live_listener: bool = False) -> None:
         super().__init__(parent)
         self.service = service
-        self.model = PlayerTableModel(self)
+        # T21：实时「对局中」页的本机桥接 controller（生产由 run_app 以
+        # ``start_live_listener=True`` 构造并在 auto_start 里自动启动；测试可注入
+        # fake controller，默认构造不启动监听、不占端口）。
+        self._live_controller = live_controller
+        self._start_live_listener = bool(start_live_listener)
         self._workers: dict = {}
         self._scan_worker: Optional[ServiceWorker] = None
         self._query_worker: Optional[ServiceWorker] = None
@@ -263,6 +276,7 @@ class MainWindow(QMainWindow):
         self._query_result: Any = None
         self._data_status: Any = None
         self._status_dialog: Any = None
+        self._ban_search_dialog: Any = None
         self._library_worker: Optional[ServiceWorker] = None
         self._env_worker: Optional[ServiceWorker] = None
         self._environment: Any = None
@@ -283,6 +297,10 @@ class MainWindow(QMainWindow):
         # 综合战绩：本会话内缓存（选中玩家只展示缓存，不发请求）+ 胜负平标题状态。
         self._player_stats_cache: dict = {}
         self._player_stats_pending: Any = None
+        # T7 军团档案：后台 worker + 本会话按 clan_id 缓存（切换回同一军团不重复联网）。
+        self._clan_worker: Optional[ServiceWorker] = None
+        self._clan_profile_cache: dict = {}
+        self._clan_profile_pending: Any = None
         self._outcome_label = ""
         self._outcome_kind = ""
         self._build_ui()
@@ -300,19 +318,32 @@ class MainWindow(QMainWindow):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
         root.addWidget(self._build_header())
-        root.addWidget(self._build_replay_bar())
-        root.addWidget(self._build_body(), 1)
+        # 录像区（扫描入口 / 当前对局下拉）只属于录像页；切到「对局中」页时隐藏，
+        # 把纵向空间让给与录像结果页同款的结果表（切页不销毁其状态）。
+        self._replay_bar = self._build_replay_bar()
+        root.addWidget(self._replay_bar)
+        # T16：外层页面栈（页 0 录像页 / 页 1「对局中」页）。切换只改当前页索引，
+        # 不销毁也不修改录像页内的结果表 / 当前录像 / 选中行。
+        self.page_stack = QStackedWidget()
+        self.page_stack.setObjectName("PageStack")
+        self.replay_page = self._build_body()
+        self.live_battle_page = LiveBattlePage(self.service, controller=self._live_controller)
+        self.page_stack.addWidget(self.replay_page)
+        self.page_stack.addWidget(self.live_battle_page)
+        root.addWidget(self.page_stack, 1)
         root.addWidget(self._build_footer())
         self.setStatusBar(self.statusBar())
         self.statusBar().showMessage("就绪：正在准备界面…")
 
     def _build_header(self) -> Any:
-        """顶栏（单行）：标题 + 版本 + 三个操作按钮。
+        """顶栏（单行）：标题 + 版本 + 主题三档 + 三个操作按钮。
 
         v0.3 精简：原先的「数据更新 / 名单规模 / wgid 覆盖 / 缺失批次 / 上次检查」
         元信息行、「本地真实数据」徽标与「本机环境」路径信息行全部移除。
         1.0 定稿：再移除「数据状态」按钮，顶栏只留「重新检测 / 手动选择游戏目录 /
         更新名单」；数据状态页保留 ``open_data_status()`` 内部入口。
+        T1：新增主题三档（浅色 / 深色 / 跟随系统，默认跟随系统），运行期即时生效。
+        T5：新增「查昵称」入口；T16：新增「对局中」页面入口（页面骨架，见 ``live_battle``）。
         """
         header = QFrame()
         header.setObjectName("Header")
@@ -327,6 +358,40 @@ class MainWindow(QMainWindow):
         layout.addWidget(title)
         layout.addWidget(version)
         layout.addStretch(1)
+        # 主题三档：浅色 / 深色 / 跟随系统；切换立即生效并写回 config.local.json。
+        self.theme_label = QLabel("主题")
+        self.theme_label.setObjectName("FieldName")
+        layout.addWidget(self.theme_label)
+        self.theme_combo = QComboBox()
+        self.theme_combo.setObjectName("ThemeCombo")
+        self.theme_combo.setFixedWidth(104)
+        self.theme_combo.setToolTip(
+            "界面主题：浅色 / 深色 / 跟随系统（默认跟随系统；系统切换深浅色时自动跟随，无需重启）"
+        )
+        for mode in theme.THEME_MODES:
+            self.theme_combo.addItem(theme.THEME_MODE_LABELS.get(mode, mode), mode)
+        current_mode = theme.normalize_theme_mode(
+            getattr(self.service.cfg, "ui_theme", theme.THEME_MODE_DEFAULT)
+        )
+        current_index = self.theme_combo.findData(current_mode)
+        if current_index < 0:
+            current_index = self.theme_combo.findData(theme.THEME_MODE_DEFAULT)
+        self.theme_combo.setCurrentIndex(max(0, current_index))
+        self.theme_combo.currentIndexChanged.connect(self._on_theme_mode_changed)
+        layout.addWidget(self.theme_combo)
+        # T16：「对局中」入口（不依赖录像；切到独立页面骨架，不影响当前录像与查询结果）。
+        self.live_battle_button = QPushButton("对局中")
+        self.live_battle_button.setObjectName("Ghost")
+        self.live_battle_button.setToolTip(
+            "切换到「对局中」页面（当前为页面骨架，待插件 / 本机桥接接入实时数据；"
+            "再点一次返回录像页，不丢当前录像）"
+        )
+        # T5：「查昵称」入口（不依赖录像，打开非模态查询窗口，不影响当前对局）。
+        self.ban_search_button = QPushButton("查昵称")
+        self.ban_search_button.setObjectName("Ghost")
+        self.ban_search_button.setToolTip(
+            "不依赖录像，直接按昵称 / 账号 ID 查官方历史封禁名单（非模态窗口，不丢当前录像）"
+        )
         self.redetect_button = QPushButton("重新检测")
         self.redetect_button.setObjectName("Ghost")
         self.redetect_button.setToolTip("重新探测游戏安装目录与我的账号（注册表卸载项 + 最新录像 meta）")
@@ -335,7 +400,8 @@ class MainWindow(QMainWindow):
         self.update_button = QPushButton("更新名单")
         self.update_button.setObjectName("Primary")
         self.update_button.setToolTip("检查官方名单接口并增量更新（启动时自动检查一次，运行期每 6 小时）")
-        for button in (self.redetect_button, self.manual_game_button, self.update_button):
+        for button in (self.live_battle_button, self.ban_search_button,
+                       self.redetect_button, self.manual_game_button, self.update_button):
             layout.addWidget(button)
         return header
 
@@ -401,106 +467,25 @@ class MainWindow(QMainWindow):
         return container
 
     def _build_table_area(self) -> Any:
-        card = QFrame()
-        card.setObjectName("Card")
-        layout = QVBoxLayout(card)
-        layout.setContentsMargins(10, 8, 10, 6)
-        layout.setSpacing(6)
+        """结果表区域：公共 ``ResultTablePanel``（T21 起录像页与实时「对局中」页共用）。
 
-        filter_row = QHBoxLayout()
-        filter_row.setSpacing(10)
-        # 「查询结果」标题行：异步战绩到达后追加「· 平局 14v6」并染色（需求 4）。
-        # 第二轮用户反馈：查询结果区域（标题 / 筛选控件 / 表格）一律不设悬停提示。
-        self.result_title = QLabel(RESULT_TITLE_BASE)
-        self.result_title.setObjectName("SectionTitle")
-        filter_row.addWidget(self.result_title)
-        self.id_only_check = QCheckBox("仅看 ID 命中")
-        self.hits_only_check = QCheckBox("只看命中")
-        filter_row.addWidget(self.id_only_check)
-        filter_row.addWidget(self.hits_only_check)
-        filter_row.addWidget(QLabel("标色"))
-        self.level_combo = QComboBox()
-        self.level_combo.addItems(["全部", "红标（≥2 次）", "黄标（1 次）"])
-        self.level_combo.setFixedWidth(130)
-        filter_row.addWidget(self.level_combo)
-        filter_row.addStretch(1)
-        self.count_label = QLabel("—")
-        self.count_label.setObjectName("MetaHint")
-        filter_row.addWidget(self.count_label)
-        layout.addLayout(filter_row)
-
-        self.stack = QStackedWidget()
-        empty_widget = QWidget()
-        empty_layout = QVBoxLayout(empty_widget)
-        empty_layout.setContentsMargins(0, 40, 0, 40)
-        empty_layout.setSpacing(10)
-        empty_layout.addStretch(1)
-        self.empty_title = QLabel("暂无对局数据")
-        self.empty_title.setObjectName("EmptyState")
-        self.empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.empty_hint = QLabel(
-            "请先点击「最新完整录像」扫描录像；也可以「手动选择…」单个 .wotreplay 文件。"
-        )
-        self.empty_hint.setObjectName("EmptyHint")
-        self.empty_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.empty_hint.setWordWrap(True)
-        empty_layout.addWidget(self.empty_title)
-        empty_layout.addWidget(self.empty_hint)
-        empty_layout.addStretch(1)
-        self.stack.addWidget(empty_widget)
-
-        self.table = QTableView()
-        self.table.setObjectName("ResultTable")
-        # 选中行半透明叠加：不盖掉封禁黄/红底色与本人行浅蓝底色。
-        self.table.setItemDelegate(ResultRowDelegate(self.table))
-        self.table.setModel(self.model)
-        self.table.setSortingEnabled(True)
-        self.table.setAlternatingRowColors(True)
-        self.table.setShowGrid(False)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.setWordWrap(False)
-        self.table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
-        self.table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
-        self.table.verticalHeader().setVisible(False)
-        self.table.verticalHeader().setDefaultSectionSize(RESULT_ROW_HEIGHT)
-        self.table.verticalHeader().setMinimumSectionSize(18)
-        header = self.table.horizontalHeader()
-        header.setHighlightSections(False)
-        header.setStretchLastSection(False)
-        header.setSortIndicatorShown(True)
-        header.setFixedHeight(RESULT_HEADER_HEIGHT)
-        header.setMinimumSectionSize(28)
-        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        # 结果表 7.5pt 小字号（24 列 + 30 人一屏）；代码设置兜底 QSS 字体（跨平台字体度量差异）。
-        if QFont is not None:
-            table_font = QFont(theme.FONT_FAMILY)
-            table_font.setPointSizeF(RESULT_FONT_POINT_SIZE)
-            self.table.setFont(table_font)
-            header.setFont(table_font)
-        for index, column in enumerate(COLUMNS):
-            self.table.setColumnWidth(index, column["width"])
-        # 表头标题逐字完整显示兜底：列宽不小于「标题文字宽度 + 内边距」（字体度量差异时自动加宽）。
-        if QFontMetrics is not None:
-            metrics_font = QFont(theme.FONT_FAMILY) if QFont is not None else header.font()
-            if QFont is not None:
-                metrics_font.setPointSizeF(RESULT_FONT_POINT_SIZE)
-            metrics = QFontMetrics(metrics_font)
-            for index, column in enumerate(COLUMNS):
-                need = metrics.horizontalAdvance(column["title"]) + 6
-                if need > self.table.columnWidth(index):
-                    self.table.setColumnWidth(index, need)
-        header.setSectionResizeMode(COLUMN_INDEX["reason"], QHeaderView.ResizeMode.Stretch)
-        header.setSortIndicator(COLUMN_INDEX["ban_count"], Qt.SortOrder.DescendingOrder)
-        self.stack.addWidget(self.table)
-        layout.addWidget(self.stack, 1)
-
-        self.summary_label = QLabel("—")
-        self.summary_label.setObjectName("MetaHint")
-        self.summary_label.setWordWrap(True)
-        layout.addWidget(self.summary_label)
-        return card
+        面板内部构建与原实现逐项一致（标题 / 筛选 / 空态 / 结果表 / 汇总），这里把
+        面板内的控件暴露为同名窗口属性，保证既有业务方法与测试继续直接访问
+        ``window.model`` / ``window.table`` / ``window.stack`` / ``window.empty_*`` 等。
+        """
+        self.table_panel = ResultTablePanel()
+        self.model = self.table_panel.model
+        self.table = self.table_panel.table
+        self.stack = self.table_panel.stack
+        self.result_title = self.table_panel.result_title
+        self.empty_title = self.table_panel.empty_title
+        self.empty_hint = self.table_panel.empty_hint
+        self.id_only_check = self.table_panel.id_only_check
+        self.hits_only_check = self.table_panel.hits_only_check
+        self.level_combo = self.table_panel.level_combo
+        self.count_label = self.table_panel.count_label
+        self.summary_label = self.table_panel.summary_label
+        return self.table_panel
 
     def _build_detail_area(self) -> Any:
         self.detail_panel = PlayerDetailPanel()
@@ -517,6 +502,53 @@ class MainWindow(QMainWindow):
         disclaimer.setWordWrap(True)
         layout.addWidget(disclaimer)
         return footer
+
+    # ------------------------------------------------------------ T1 主题切换
+    def _on_theme_mode_changed(self, index: int = -1) -> None:
+        """顶栏主题三档切换：立即生效（无需重启）+ 写回 config.local.json（重启后保持）。"""
+        mode = self.theme_combo.itemData(index) if index is not None and index >= 0 else None
+        mode = theme.normalize_theme_mode(mode)
+        resolved = theme.apply_theme(QApplication.instance(), mode)
+        try:
+            self.service.cfg.ui_theme = mode
+        except Exception:  # noqa: BLE001 - 配置对象不可写时仍让本次切换生效
+            pass
+        saved = self._persist_ui_theme()
+        self.statusBar().showMessage(
+            "界面主题：%s（当前%s）%s"
+            % (theme.THEME_MODE_LABELS.get(mode, mode),
+               theme.THEME_MODE_LABELS.get(resolved, resolved),
+               "，已保存，重启后保持" if saved else "，本次生效（配置保存失败）"),
+            10000,
+        )
+
+    def _persist_ui_theme(self) -> bool:
+        """把当前主题写回 config.local.json（保留 archive_dir 等既有字段）。"""
+        try:
+            try:
+                from ..config import save_config
+            except ImportError:
+                from src.config import save_config
+            save_config(self.service.cfg)
+            return True
+        except Exception:  # noqa: BLE001 - 保存失败不影响本次主题生效
+            return False
+
+    def _on_theme_applied(self, resolved: str = "") -> None:
+        """主题生效后刷新自定义取色区域（结果表行底色 / 选中叠加均走 theme 动态取值）。"""
+        try:
+            self.model.refresh_theme()
+        except Exception:  # noqa: BLE001 - 窗口退出阶段不得抛异常
+            pass
+        try:
+            self.table.viewport().update()
+        except Exception:  # noqa: BLE001
+            pass
+        # T21：实时「对局中」页的结果表同样走 theme 动态取色。
+        try:
+            self.live_battle_page.refresh_theme()
+        except Exception:  # noqa: BLE001
+            pass
 
     def _apply_window_geometry(self) -> None:
         width, height = default_window_size(self.service.cfg)
@@ -550,6 +582,19 @@ class MainWindow(QMainWindow):
 
     def _connect_signals(self) -> None:
         self.update_button.clicked.connect(self._on_update_clicked)
+        self.ban_search_button.clicked.connect(self._on_ban_search_clicked)
+        # T16：顶栏「对局中」按钮 + 页内「返回录像」按钮（外层页面栈互切）。
+        self.live_battle_button.clicked.connect(self._on_live_battle_clicked)
+        back_requested = getattr(self.live_battle_page, "back_requested", None)
+        if back_requested is not None:
+            back_requested.connect(self.show_replay_page)
+        # T21：实时对局状态同步到主窗口状态栏（不打断录像页操作）。
+        live_status = getattr(self.live_battle_page, "status_message", None)
+        if live_status is not None:
+            try:
+                live_status.connect(self._on_live_status_message)
+            except (RuntimeError, TypeError):
+                pass
         self.scan_latest_button.clicked.connect(partial(self.start_scan, "latest"))
         self.scan_all_button.clicked.connect(partial(self.start_scan, "all"))
         self.manual_button.clicked.connect(self._on_manual_clicked)
@@ -568,6 +613,18 @@ class MainWindow(QMainWindow):
             self.detail_panel.player_stats_refresh_requested.connect(
                 partial(self._on_player_stats_requested, force=True)
             )
+        # T7：明细面板「军团档案」查询 / 刷新（后台 ServiceWorker，不阻塞主流程）。
+        clan_requested = getattr(self.detail_panel, "clan_profile_requested", None)
+        if clan_requested is not None:
+            clan_requested.connect(self._on_clan_profile_requested)
+        # T1：主题切换（含「跟随系统」时系统深浅色变化）后刷新自定义取色区域。
+        notifier = getattr(theme, "THEME_NOTIFIER", None)
+        theme_changed = getattr(notifier, "changed", None)
+        if theme_changed is not None:
+            try:
+                theme_changed.connect(self._on_theme_applied)
+            except (RuntimeError, TypeError):  # 通知器不可用时不影响主流程
+                pass
 
     # ------------------------------------------------------------ 后台 worker
     def _start_worker(self, title: str, fn: Any, on_success: Any, on_error: Any = None,
@@ -684,6 +741,100 @@ class MainWindow(QMainWindow):
             dialog.set_environment(self._environment or self.service.current_environment())
         except ServiceError as exc:
             dialog.set_action_message("刷新数据状态失败：%s" % exc)
+
+    # ------------------------------------------------------------ T5 查昵称窗口
+    def _on_ban_search_clicked(self, _checked: bool = False) -> None:
+        """顶栏「查昵称」按钮：打开非模态查询窗口。"""
+        self.open_ban_search()
+
+    def open_ban_search(self, modal: bool = False) -> Any:
+        """打开「昵称 / 账号 ID 查名单」窗口（默认非模态，单实例复用）。
+
+        - 打开 / 关闭查询窗口都不改变主界面当前录像、查询结果与明细选择；
+        - 查询窗口内部用 ``ServiceWorker`` 异步检索（见 ``src/ui/ban_search.py``）；
+        - 复用同一实例：已打开时置顶激活，不重复创建。
+        """
+        dialog = getattr(self, "_ban_search_dialog", None)
+        if dialog is None:
+            dialog = BanSearchDialog(self.service, parent=self)
+            self._ban_search_dialog = dialog
+        try:
+            if modal:
+                dialog.exec()
+            else:
+                dialog.show()
+                dialog.raise_()
+                dialog.activateWindow()
+        except RuntimeError:  # 窗口已销毁（异常退出路径）：重建一个
+            dialog = BanSearchDialog(self.service, parent=self)
+            self._ban_search_dialog = dialog
+            if modal:
+                dialog.exec()
+            else:
+                dialog.show()
+        return dialog
+
+    # ------------------------------------------------------------ T21 实时对局监听
+    def _on_live_status_message(self, message: str) -> None:
+        """实时对局状态同步到主窗口状态栏（不打断录像页操作）。"""
+        self._show_status_message(str(message or ""), 8000)
+
+    def start_live_listener(self, port: Any = None) -> bool:
+        """启动内嵌本机桥接监听：工具启动路径调用；测试注入 fake controller。
+
+        失败（端口占用 / 桥接模块未就绪）一律中文状态降级，不阻断工具启动。
+        """
+        try:
+            return bool(self.live_battle_page.start_listener(port))
+        except Exception as exc:  # noqa: BLE001 - 桥接启动失败不得阻断工具启动
+            self.statusBar().showMessage("实时对局桥接启动失败：%s" % exc, 15000)
+            return False
+
+    def stop_live_listener(self) -> None:
+        """停止内嵌本机桥接监听（关闭工具时由 ``shutdown`` 调用）。"""
+        try:
+            self.live_battle_page.stop_listener()
+        except Exception:  # noqa: BLE001 - 退出路径不得抛异常
+            pass
+
+    # ------------------------------------------------------------ T16 对局中页面
+    def _on_live_battle_clicked(self, _checked: bool = False) -> None:
+        """顶栏「对局中」按钮：切到「对局中」页面；已在该页时再点一次返回录像页。"""
+        if self.is_live_battle_page_active():
+            self.show_replay_page()
+        else:
+            self.show_live_battle_page()
+
+    def show_live_battle_page(self) -> None:
+        """切到「对局中」页面（只切外层页面栈，不触碰录像结果 / 模型 / 选中行）。"""
+        stack = getattr(self, "page_stack", None)
+        if stack is None:
+            return
+        replay_bar = getattr(self, "_replay_bar", None)
+        if replay_bar is not None:
+            replay_bar.setVisible(False)
+        stack.setCurrentIndex(1)
+        self._show_status_message(
+            "已切换到「对局中」页面（实时数据来自本机桥接，不影响当前录像）", 6000)
+
+    def show_replay_page(self) -> None:
+        """切回录像页：当前录像、结果表模型、选中行原样保留。"""
+        stack = getattr(self, "page_stack", None)
+        if stack is None:
+            return
+        replay_bar = getattr(self, "_replay_bar", None)
+        if replay_bar is not None:
+            replay_bar.setVisible(True)
+        stack.setCurrentIndex(0)
+        # 页面隐藏期间窗口可能改变过尺寸：回到录像页后按实际宽度重算左右分栏。
+        if QTimer is not None:
+            QTimer.singleShot(0, self._apply_splitter_sizes)
+        self._show_status_message("已返回录像页", 5000)
+
+    def is_live_battle_page_active(self) -> bool:
+        """当前是否停在「对局中」页面（测试 / 截图脚本用）。"""
+        stack = getattr(self, "page_stack", None)
+        return stack is not None and stack.currentIndex() == 1
 
     # ------------------------------------------------------------ 数据管理（M6）
     def _on_open_data_dir(self) -> None:
@@ -1413,35 +1564,18 @@ class MainWindow(QMainWindow):
         """更新「查询结果」标题行：胜利绿 / 平局橙 / 失败红；加载中灰色占位。"""
         self._outcome_label = label or ""
         self._outcome_kind = kind or ""
-        if label:
-            text = "%s · %s" % (RESULT_TITLE_BASE, label)
-            if score:
-                text += " %s" % score
-        elif kind == "loading":
-            text = "%s · 战绩加载中…" % RESULT_TITLE_BASE
-        else:
-            text = RESULT_TITLE_BASE
-        self.result_title.setText(text)
-        self.result_title.setProperty("outcome", kind if kind in OUTCOME_TITLE_KINDS else "")
-        style = self.result_title.style()
-        style.unpolish(self.result_title)
-        style.polish(self.result_title)
-        self.result_title.update()
+        self.table_panel.set_outcome_title(label, score, kind)
 
     def current_outcome_text(self) -> str:
         """「查询结果」标题行当前文案（测试 / 截图脚本用）。"""
-        return self.result_title.text()
+        return self.table_panel.outcome_text()
 
     # ------------------------------------------------------------ 分组 / 地图名辅助
     def _apply_group_spans(self) -> None:
         """组头行跨列合并（跨全部列），不参与排序 / 明细联动。"""
-        if not hasattr(self, "table") or not hasattr(self, "model"):
+        if not hasattr(self, "table_panel"):
             return
-        self.table.clearSpans()
-        column_count = len(COLUMNS)
-        for row in range(self.model.rowCount()):
-            if self.model.is_group_row(row):
-                self.table.setSpan(row, 0, 1, column_count)
+        self.table_panel.apply_group_spans()
 
     # ------------------------------------------------------------ 地图 / 车名辅助
     @staticmethod
@@ -1630,6 +1764,7 @@ class MainWindow(QMainWindow):
             recorder_team=self.model.recorder_team(),
         )
         self._show_cached_player_stats(player)
+        self._show_cached_clan_profile(player)
 
     def _refresh_selected_detail(self) -> None:
         current = self.table.currentIndex()
@@ -1735,6 +1870,78 @@ class MainWindow(QMainWindow):
         self.detail_panel.show_player_stats(None)
         self.statusBar().showMessage(message, 10000)
 
+    # ------------------------------------------------------------ T7 军团档案
+    def _show_cached_clan_profile(self, player: Any) -> None:
+        """选中玩家：本会话已查过同一军团则直接展示缓存（零网络，不自动请求）。"""
+        clan_id = player_clan_id(player)
+        if clan_id is None:
+            return
+        if self.detail_panel.is_clan_loading():
+            return  # 查询中不覆盖 loading 文案
+        profile = self._clan_profile_cache.get(clan_id)
+        if profile is not None:
+            self.detail_panel.show_clan_profile(profile)
+
+    def _on_clan_profile_requested(self, player: Any, force: bool = False) -> None:
+        """明细面板请求查询 / 刷新军团档案：后台线程联网（只读），不阻塞主流程。"""
+        if player is None:
+            return
+        clan_id = player_clan_id(player)
+        if clan_id is None:
+            return
+        if self._worker_running(self._clan_worker):
+            return  # 防重复点击（按钮同时被面板禁用）
+        self._clan_profile_pending = clan_id
+        self.detail_panel.set_clan_loading(refresh=bool(force))
+        fn = lambda progress, should_cancel: self.service.get_clan_profile(  # noqa: E731
+            clan_id, force=bool(force)
+        )
+        self._clan_worker = self._start_worker(
+            "刷新军团档案" if force else "查询军团档案", fn,
+            on_success=self._on_clan_profile_finished,
+            on_error=self._on_clan_profile_failed,
+        )
+
+    def _on_clan_profile_finished(self, profile: Any) -> None:
+        """军团档案查询完成：结果属于当前选中玩家才回填面板，否则只写会话缓存。"""
+        pending = self._clan_profile_pending
+        self._clan_profile_pending = None
+        if profile is None:
+            self._on_clan_profile_failed("军团档案查询返回空结果")
+            return
+        profile_id = normalize_clan_id(getattr(profile, "clan_id", 0))
+        cache_key = profile_id if profile_id is not None else pending
+        if cache_key is not None:
+            self._clan_profile_cache[cache_key] = profile
+        current_id = player_clan_id(self.selected_player())
+        if cache_key is None or current_id != cache_key:
+            self.statusBar().showMessage(self._clan_status_message(profile), 8000)
+            return
+        self.detail_panel.show_clan_profile(profile)
+        self.statusBar().showMessage(self._clan_status_message(profile), 10000)
+
+    def _on_clan_profile_failed(self, message: str) -> None:
+        """军团档案后台线程异常：中文降级提示（不弹模态框），按钮恢复可用。"""
+        pending = self._clan_profile_pending
+        self._clan_profile_pending = None
+        text = str(message or "").strip() or "军团档案查询失败"
+        current_id = player_clan_id(self.selected_player())
+        if pending is None or current_id == pending:
+            self.detail_panel.show_clan_profile_error(text)
+        self.statusBar().showMessage(text, 10000)
+
+    @staticmethod
+    def _clan_status_message(profile: Any) -> str:
+        """状态栏单行消息：成功/缓存/降级给计数摘要，失败给中文原因。"""
+        status = str(getattr(profile, "status", "") or "")
+        if status in ("ok", "cached", "stale"):
+            prefix = "军团档案（已降级：过期缓存）" if status == "stale" else "军团档案"
+            return ("%s：当前成员 %d 人，名单命中 %d 人（其中永久 %d 人）"
+                    % (prefix, int(getattr(profile, "members_count", 0) or 0),
+                       int(getattr(profile, "hits", 0) or 0),
+                       int(getattr(profile, "permanent_hits", 0) or 0)))
+        return str(getattr(profile, "message", "") or "军团档案查询完成")
+
     # ------------------------------------------------------------ 空态 / 错误 / 启动
     def _show_empty(self, title: str, hint: str) -> None:
         self.empty_title.setText(title)
@@ -1759,6 +1966,10 @@ class MainWindow(QMainWindow):
         老用户（已有名单数据）或首启已完成：保持 1.0.1 行为——自动扫描全部录像 +
         扫描结束后串行触发启动名单检查（P0 防御：冷启动全量扫描 50–165s 期间不再并发写库）。
         """
+        # T21：工具启动即自动启动内嵌本机桥接监听（用户无需命令行 / 额外进程）：
+        # 仅生产路径用 ``start_live_listener=True`` 构造；单测 / QA 默认不启动、不占端口。
+        if self._start_live_listener:
+            self.start_live_listener()
         self._refresh_data_status()
         self._env_seq += 1
         env = self.service.detect_environment(apply=True)
@@ -1885,6 +2096,17 @@ class MainWindow(QMainWindow):
         必须在 ``app.exec()`` 返回后、进程退出前调用；配合 ``os._exit(0)`` 跳过
         Python 解释器退出阶段的 Qt 全局析构（实测偶发 Qt6Core.dll 0xc0000409）。
         """
+        # T21：先停实时对局页的匹配线程与本机桥接监听（优雅停止，不留后台线程）。
+        try:
+            self.live_battle_page.shutdown()
+        except Exception:  # noqa: BLE001 - 退出阶段不得抛异常
+            pass
+        dialog = getattr(self, "_ban_search_dialog", None)
+        if dialog is not None:
+            try:
+                dialog.shutdown()
+            except Exception:  # noqa: BLE001 - 退出阶段不得抛异常
+                pass
         timer = getattr(self, "_update_timer", None)
         if timer is not None:
             try:
@@ -1932,9 +2154,11 @@ def run_app(cfg: Any, mock: bool = False) -> int:
     -> 刷新日志；调用方 ``src/main.py`` 随后用 ``os._exit(0)`` 跳过解释器退出阶段的
     Qt 全局析构（实测偶发 Qt6Core.dll 0xc0000409 崩溃弹窗）。
     """
-    app = create_application()
+    app = create_application(cfg=cfg)
     service = AppService(cfg=cfg, mock=mock)
-    window = MainWindow(service)
+    # T21：``start_live_listener=True`` ⇒ auto_start 内自动启动内嵌本机桥接监听
+    # （用户无需命令行 / 额外进程）；端口占用或桥接模块未就绪一律中文降级，不阻断启动。
+    window = MainWindow(service, start_live_listener=True)
     window.show()
     window.auto_start()
     code = 0

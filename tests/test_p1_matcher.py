@@ -28,8 +28,8 @@ def conn():
     """内存名单库：1 个红名（ID + 同名历史）、1 个黄名、1 个仅历史昵称。"""
     connection = db.connect(":memory:")
     rows = [
-        ("2026-11-06", "RE_7053765071", "违规使用脚本", "永久", 7053765071),
-        ("2022-08-09", "RE_7053765071", "违规使用插件", "永久", None),
+        ("2026-11-06", "RE_1000000006", "违规使用脚本", "永久", 1000000006),
+        ("2022-08-09", "RE_1000000006", "违规使用插件", "永久", None),
         ("2024-03-27", "老玩家改名前", "违规使用插件", "7天", None),
         ("2021-10-25", "黄名玩家", "违规使用脚本", "永久", None),
         ("2020-09-15", "黄名玩家", "违规使用插件", "7天", None),
@@ -53,7 +53,7 @@ def _detail(players, block_count=2) -> ReplayDetail:
 def test_id_match_merges_nickname_history(conn):
     """ID 命中仍归集同昵称历史记录（同昵称跨批次累加 + 有 ID 优先归并）-> 红标。"""
     index = bans.load_ban_index(conn)
-    detail = _detail([ReplayPlayer(nickname="RE_7053765071", dbid=7053765071, team=1)])
+    detail = _detail([ReplayPlayer(nickname="RE_1000000006", dbid=1000000006, team=1)])
     matched = matcher.match_replay(detail, index)[0]
     assert matched.match_type == MATCH_TYPE_ID
     assert matched.ban_count == 2 and matched.level == LEVEL_RED
@@ -120,7 +120,7 @@ def test_match_players_and_summary(conn):
     """match_players 备用入口 + summarize_matches 汇总。"""
     index = bans.load_ban_index(conn)
     players = [
-        ReplayPlayer(nickname="RE_7053765071", dbid=7053765071),
+        ReplayPlayer(nickname="RE_1000000006", dbid=1000000006),
         ReplayPlayer(nickname="黄名玩家"),
         ReplayPlayer(nickname="历史昵称甲"),
         ReplayPlayer(nickname="路人玩家"),
@@ -130,7 +130,7 @@ def test_match_players_and_summary(conn):
     assert summary["total"] == 4
     assert summary["id_hits"] == 1
     assert summary["nickname_hits"] == 2
-    assert summary["red"] == 2      # RE_7053765071（ID + 同昵称历史）、黄名玩家
+    assert summary["red"] == 2      # RE_1000000006（ID + 同昵称历史）、黄名玩家
     assert summary["yellow"] == 1   # 历史昵称甲
     assert summary["partial"] == 2
 

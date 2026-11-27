@@ -26,10 +26,12 @@ def test_contract_modules_import():
     assert callable(db.set_meta)
     assert models.MATCH_TYPE_ID == "id"
     assert models.LEVEL_RED == "red"
-    assert len(db.EXPECTED_TABLES) == 12
+    assert len(db.EXPECTED_TABLES) == 14
     assert "replay_arena_map" in db.EXPECTED_TABLES
     assert "battlelog_anchor" in db.EXPECTED_TABLES
     assert "battlelog_cap" in db.EXPECTED_TABLES
+    assert "clans" in db.EXPECTED_TABLES
+    assert "clan_members" in db.EXPECTED_TABLES
 
 
 def test_config_defaults():
@@ -44,7 +46,7 @@ def test_config_defaults():
 
 
 def test_init_schema_creates_twelve_tables(tmp_path):
-    """临时库建表：12 张表（含 v2 replay_arena_map / battlelog_anchor / battlelog_cap）。"""
+    """临时库建表：14 张表（含 v2 replay_arena_map/battlelog_* 与 v3 clans/clan_members）。"""
     db_path = tmp_path / "wotban-test.db"
     conn = db.connect(db_path)
     try:

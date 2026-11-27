@@ -219,7 +219,7 @@ def make_player_stats_result(update_time="2026-11-18T12:05:00+08:00",
 
     return PlayerStatsResult(
         stats=models.PlayerStats(
-            account_id=7048141181,
+            account_id=1000000004,
             source="box_index",
             fetched_at=fetched_at,
             update_time=update_time,
@@ -649,20 +649,20 @@ def test_detail_panel_new_fields_and_team(qapp):
     from src.ui.widgets import BATTLE_FIELDS, PlayerDetailPanel
 
     panel = PlayerDetailPanel()
-    player = models.MatchedPlayer(nickname="kingbob_", dbid=7048141181, team=2,
+    player = models.MatchedPlayer(nickname="测试玩家", dbid=1000000004, team=2,
                                   tank="japan:J20_Type_2605", match_type=models.MATCH_TYPE_ID,
                                   ban_count=1, level=models.LEVEL_YELLOW,
                                   records=[models.BanRecord(batch_day="2026-11-06",
-                                                            nickname="kingbob_",
+                                                            nickname="测试玩家",
                                                             reason="违规", duration="永久")])
     stats = models.BattlePlayerStats(
-        dbid=7048141181, nickname="kingbob_", team=2, tank="五式重战",
+        dbid=1000000004, nickname="测试玩家", team=2, tank="五式重战",
         combat=868.464, xp=438, shots=6, piercings=3, damage=2252,
         hits_received=12, potential_damage=4520, damage_blocked=1800,
         spotted=2, vehicles_damaged=2, kills=0, assisted_damage=941,
         capture_points=0, defense_points=0, mileage=1158,
     )
-    panel.set_player(player, {("id", 7048141181): stats}, "ready", "", recorder_team=2)
+    panel.set_player(player, {("id", 1000000004): stats}, "ready", "", recorder_team=2)
     values = {key: label.text() for key, label in panel.battle_values.items()}
     assert [key for key, _label in BATTLE_FIELDS] == list(values.keys())
     assert values["tank"] == "五式重战"
@@ -686,7 +686,7 @@ def test_detail_panel_new_fields_and_team(qapp):
     assert "五式重战" in panel.sub_label.text()
     # 换成敌对方（team 1）-> 红方 · 敌方
     player.team = 1
-    panel.set_player(player, {("id", 7048141181): stats}, "ready", "", recorder_team=2)
+    panel.set_player(player, {("id", 1000000004): stats}, "ready", "", recorder_team=2)
     assert "红方 · 敌方" in panel.sub_label.text()
     # 缺失新字段 -> —（数据层未提供时优雅降级）
     bare = models.BattlePlayerStats(dbid=1, nickname="无数据", tank="五式重战")
@@ -702,11 +702,11 @@ def test_detail_panel_single_refresh_button_and_cached_stats(qapp):
     from src.ui.widgets import PlayerDetailPanel
 
     panel = PlayerDetailPanel()
-    player = models.MatchedPlayer(nickname="kingbob_", dbid=7048141181, team=1,
+    player = models.MatchedPlayer(nickname="测试玩家", dbid=1000000004, team=1,
                                   match_type=models.MATCH_TYPE_ID, ban_count=1,
                                   level=models.LEVEL_YELLOW,
                                   records=[models.BanRecord(batch_day="2026-11-06",
-                                                            nickname="kingbob_")])
+                                                            nickname="测试玩家")])
     panel.set_player(player, {}, "ready", "", recorder_team=1)
     # 第二轮反馈：合并为单个「刷新」按钮（放标题行右上角），旧两个按钮文案不再存在。
     assert panel.refresh_player_stats_button.text() == "刷新"
@@ -1296,7 +1296,7 @@ def test_round3_final_ui_trim(qapp):
     from src.ui.widgets import DataStatusDialog
 
     # 1) 版本号 1.0.2（配置唯一真源；1.0.0 起的定稿版本串）
-    assert load_config().app_version == "1.0.2"
+    assert load_config().app_version == "1.1.0"
 
     service = make_mock_service()
     window = MainWindow(service)
@@ -1305,10 +1305,10 @@ def test_round3_final_ui_trim(qapp):
     try:
         settle(qapp)
         # 2) 窗口标题与顶栏版本标签显示 v1.0.2
-        assert window.windowTitle().endswith("v1.0.2"), window.windowTitle()
+        assert window.windowTitle().endswith("v1.1.0"), window.windowTitle()
         version_labels = [label.text() for label in window.findChildren(QLabel)
                           if label.objectName() == "SubTitle"]
-        assert version_labels == ["v1.0.2"], version_labels
+        assert version_labels == ["v1.1.0"], version_labels
 
         # 3) 两个按钮彻底移除：属性不存在，且全窗口按钮文案里也不存在
         assert not hasattr(window, "scan_recent_button")
@@ -1320,7 +1320,7 @@ def test_round3_final_ui_trim(qapp):
         # 4) 顶栏只剩 3 个按钮：重新检测 / 手动选择游戏目录 / 更新名单
         header = window.redetect_button.parentWidget()
         header_texts = [button.text() for button in header.findChildren(QPushButton)]
-        assert header_texts == ["重新检测", "手动选择游戏目录", "更新名单"], header_texts
+        assert header_texts == ["对局中", "查昵称", "重新检测", "手动选择游戏目录", "更新名单"], header_texts
 
         # 5) 录像区扫描入口只剩 3 个（「取消」按钮仅扫描中显示，不是扫描入口）
         replay_bar = window.scan_latest_button.parentWidget()
@@ -1401,8 +1401,8 @@ def test_auto_start_real_mode_with_fake_scan(qapp, monkeypatch, tmp_path):
         detect_environment=lambda **kwargs: SimpleNamespace(
             game_dir="X:/FakeGame",
             replay_dir="X:/FakeGame/replays",
-            account_id=7048141181,
-            account_name="kingbob_",
+            account_id=1000000004,
+            account_name="测试玩家",
             game_dir_source="registry",
             account_source="replay_meta",
         ),
@@ -1431,7 +1431,7 @@ def test_auto_start_real_mode_with_fake_scan(qapp, monkeypatch, tmp_path):
     # 正确等待方式：processEvents + sleep（不能用 QTest.qWait 高频轮询）
     assert wait_until(qapp, lambda: window.model.player_row_count() > 0, timeout_s=15), "auto_start 未出结果"
     redetect_tip = window.redetect_button.toolTip()
-    assert "FakeGame" in redetect_tip and "kingbob_" in redetect_tip
+    assert "FakeGame" in redetect_tip and "测试玩家" in redetect_tip
     rows_first = window.model.player_row_count()
     # 重新检测后再次扫描仍正常
     window._on_redetect_environment_clicked()
@@ -1683,8 +1683,8 @@ def make_fake_environment():
     return EnvironmentInfo(
         game_dir="X:/FakeGame",
         replay_dir="X:/FakeGame/replays",
-        account_id=7048141181,
-        account_name="kingbob_",
+        account_id=1000000004,
+        account_name="测试玩家",
         game_dir_source="registry",
         account_source="replay_meta",
         detected=True,

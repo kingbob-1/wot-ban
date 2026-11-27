@@ -16,6 +16,11 @@
 对 T2/T3 的接口契约（集成时按此对齐，缺失项见 ``capabilities()``）
 ------------------------------------------------------------------
 - ``src.store.bans.load_ban_index(conn)`` -> 名单索引（供 matcher 使用）
+- ``src.store.bans.search_bans(conn, keyword, limit=50, offset=0)`` -> ``models.BanSearchResult``
+  （名单检索：昵称三级匹配 + wgid 精确查 + 按昵称分组展示；见 ``AppService.search_bans``）
+- ``src.fetcher.clan.ClanClient`` / ``src.fetcher.clan.summarize_clan_members``
+  （T6 军团档案：官方公开 API 只读查询 + DB 缓存 + 当前成员名单命中统计；
+  见 ``AppService.get_clan_profile``，返回 ``src.fetcher.clan.ClanProfile``）
 - ``src.store.bans.ensure_fresh(conn, force=False, progress_cb=..., cancel_cb=...)``
   或 ``src.fetcher.update.ensure_fresh(...)`` -> ``models.UpdateResult``
 - ``src.replay.parser.parse_replay(path)`` -> ``models.ReplayDetail``
@@ -60,6 +65,7 @@ CAPABILITY_MODULES = {
     "matcher": ("src.match.matcher", "匹配（T2 src/match/matcher.py）"),
     "box": ("src.stats.box_client", "战绩接口（T3 src/stats/box_client.py）"),
     "updater": ("src.fetcher.update", "名单更新（T2 src/fetcher/）"),
+    "clan": ("src.fetcher.clan", "军团档案（T6 src/fetcher/clan.py）"),
 }
 
 # 真实查询流程必需的能力；缺一个即整体降级 mock（战绩接口可选）。
@@ -491,6 +497,45 @@ def _as_matched(item: Any) -> models.MatchedPlayer:
     return item
 
 
+def _as_ban_player_hit(item: Any) -> models.BanPlayerHit:
+    """把检索层返回的 dict / 对象归一为 BanPlayerHit（records 逐条归一为 BanRecord）。"""
+    if isinstance(item, models.BanPlayerHit):
+        return item
+    if isinstance(item, dict):
+        known = {name for name in models.BanPlayerHit.__dataclass_fields__}
+        payload = {key: value for key, value in item.items() if key in known}
+        record_fields = {name for name in models.BanRecord.__dataclass_fields__}
+        records = []
+        for record in item.get("records") or []:
+            if isinstance(record, models.BanRecord):
+                records.append(record)
+            elif isinstance(record, dict):
+                records.append(models.BanRecord(
+                    **{key: value for key, value in record.items() if key in record_fields}))
+        payload["records"] = records
+        return models.BanPlayerHit(**payload)
+    return item
+
+
+def _normalize_ban_search_result(raw: Any, keyword_text: str, limit: int,
+                                 offset: int) -> models.BanSearchResult:
+    """把名单检索返回值归一为 BanSearchResult（兼容 dict 回包，字段缺省由调用参数回填）。"""
+    if isinstance(raw, models.BanSearchResult):
+        return raw
+    if isinstance(raw, dict):
+        known = {name for name in models.BanSearchResult.__dataclass_fields__}
+        payload = {key: value for key, value in raw.items() if key in known}
+        payload.setdefault("keyword", keyword_text)
+        payload.setdefault("limit", limit)
+        payload.setdefault("offset", offset)
+        payload["players"] = [
+            entry for entry in (_as_ban_player_hit(item) for item in raw.get("players") or [])
+            if entry is not None
+        ]
+        return models.BanSearchResult(**payload)
+    raise ServiceError("名单库模块返回了无法识别的结果：%r（期望 models.BanSearchResult）" % type(raw))
+
+
 # ---------------------------------------------------------------- 适配器
 class _CancelEventAdapter:
     """把 ``cancel_cb() -> bool`` 适配成 ``threading.Event`` 风格（``is_set()``）。"""
@@ -529,6 +574,9 @@ class AppService:
     # 串行化「打开 SQLite 连接 + PRAGMA journal_mode」：多个 worker 线程同时打开同一库
     # 时（扫描 + 更新并发）WAL 切换可能互相等待，串行化可消除启动期卡死风险。
     _conn_open_lock = threading.Lock()
+    # 军团接口全局限流（跨线程 / 跨实例共用）：相邻请求 ≥ wg_clan_request_interval_s（默认 2s）。
+    _clan_rate_lock = threading.Lock()
+    _last_clan_request_ts = 0.0
 
     def __init__(self, cfg: Optional[Config] = None, mock: bool = False, logger: Any = None) -> None:
         self.cfg = cfg if cfg is not None else load_config()
@@ -854,6 +902,203 @@ class AppService:
             message=message,
             mock=False,
         )
+
+    # ------------------------------------------------------------ 名单检索（T2）
+    def search_bans(self, keyword: Any, limit: Optional[int] = None,
+                    offset: int = 0) -> models.BanSearchResult:
+        """按昵称 / 账号 ID 检索名单库（名单检索页的唯一入口，UI 直接消费返回值）。
+
+        匹配契约（实现见 ``src.store.bans.search_bans``，返回字段见 ``models.BanSearchResult``）
+        -------------------------------------------------------------------------------
+        - 关键词：昵称三级匹配（规范化后 exact > prefix > contains；LIKE 的 % _ \\ 已转义）；
+          纯数字且 5-20 位按 wgid 精确查，未命中自动回退昵称检索（``message`` 会说明）；
+        - 记录：按封禁日期降序返回；同一昵称多条记录归为一行（仅展示便利，不做玩家去重判定），
+          ``players[i].records`` 含该昵称全部封禁记录，记录字段有批次日 / 原因 / 时长 / 来源链接；
+        - 排序：匹配方式（id < exact < prefix < contains）> 最近批次日期降序 > 记录数降序 > 昵称升序
+          （不做永久优先排序）；
+        - 分页：``limit`` 默认 50、上限 200（越界报错，不静默截断）；``offset`` >= 0；
+          ``total_players`` 是全部命中分组数，``truncated`` 表示还有更多未返回；
+        - 错误：空关键词 / 超长关键词 / 非法 limit 或 offset -> ``ServiceError``（中文可直接展示）；
+          数据库错误 -> ``ServiceError``（含原因）。
+        - 性能：真实库（322,806 条）常规查询 40-200ms（``elapsed_ms`` 回填）；候选记录上限
+          20,000 条兜底（超宽关键词标记 ``candidate_capped``，只按最近记录展示）。
+        - 时长：仅展示层归一化（乱码「姘镐箙」->「永久」），不做永久统计 / 永久筛选。
+
+        线程安全：内部经 ``_thread_conn()`` 取本线程连接，可由界面放进 QThread 直接调用。
+        """
+        text = "" if keyword is None else str(keyword).strip()
+        if not text:
+            raise ServiceError("请输入要查询的昵称或账号 ID")
+        max_keyword_len = int(models.BAN_SEARCH_MAX_KEYWORD_LEN)
+        if len(text) > max_keyword_len:
+            raise ServiceError("查询关键词过长（最多 %d 个字符），请缩短后重试" % max_keyword_len)
+        limit_value = self._normalize_search_limit(limit)
+        try:
+            offset_value = int(offset)
+        except (TypeError, ValueError):
+            raise ServiceError("分页偏移量必须是非负整数") from None
+        if offset_value < 0:
+            raise ServiceError("分页偏移量必须是非负整数")
+        if self._mock:
+            return models.BanSearchResult(
+                keyword=text, limit=limit_value, offset=offset_value, mock=True,
+                message="演示模式（mock）：名单检索需连接真实名单库",
+            )
+        module = _load_module("src.store.bans", CAPABILITY_MODULES["bans"][1])
+        func = getattr(module, "search_bans", None)
+        if not callable(func):
+            raise ServiceError(
+                "名单库模块接口不匹配：src.store.bans 未提供 search_bans()（T2 契约）")
+        try:
+            raw = _call_adaptive(func, conn=self._thread_conn(), keyword=text,
+                                 limit=limit_value, offset=offset_value)
+        except ServiceError:
+            raise
+        except ValueError as exc:  # store 的中文校验提示原样转成 ServiceError
+            raise ServiceError(str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001 - 数据库/未知错误要给用户可读提示
+            raise ServiceError("查询名单失败：%s" % exc) from exc
+        result = _normalize_ban_search_result(raw, text, limit_value, offset_value)
+        result.mock = False
+        return result
+
+    def _normalize_search_limit(self, limit: Optional[int]) -> int:
+        """校验并返回生效的检索每页条数（None = 默认 50；越界直接中文报错）。"""
+        default_limit = int(models.BAN_SEARCH_DEFAULT_LIMIT)
+        max_limit = int(models.BAN_SEARCH_MAX_LIMIT)
+        if limit is None:
+            return default_limit
+        try:
+            value = int(limit)
+        except (TypeError, ValueError):
+            raise ServiceError("每页条数必须是 1-%d 之间的整数" % max_limit) from None
+        if value < 1 or value > max_limit:
+            raise ServiceError("每页条数必须是 1-%d 之间的整数" % max_limit)
+        return value
+
+    # ------------------------------------------------------------ 军团档案（T6）
+    def get_clan_profile(self, clan_id: Any, force: bool = False) -> Any:
+        """查询军团档案：当前成员快照 + 成员历史封禁命中统计（UI「军团档案」卡片数据源）。
+
+        流程
+        ----
+        ① 读本地 DB 缓存（``clans`` / ``clan_members``，24h TTL）；
+        ② 缓存命中且未过期且 ``force=False`` -> 直接返回（**零网络**，``status=cached``）；
+        ③ 缓存过期 / 未命中 / ``force=True`` -> 请求官方 WG 公开 API（只读 GET，
+           参数仅 application_id / clan_id），成功后写回缓存（``status=ok``）；
+        ④ 请求失败：有旧缓存 -> 降级展示过期缓存（``status=stale``、``stale=True``、``error`` 中文原因）；
+           无缓存 -> ``status=error``（``error`` 中文原因），**不抛异常**，UI 直接渲染降级卡片。
+
+        返回：``src.fetcher.clan.ClanProfile``（字段见该 dataclass）：
+        ``clan_id/tag/name/members_count/hits/permanent_hits/hit_members/fetched_at/
+        stale/status/error/source/matched_by/message``。
+        - ``hits`` = 当前成员中历史上过封禁名单的人数；``permanent_hits`` = 其中含永久封禁记录的人数；
+        - ``status`` ∈ ``ok/cached/stale/empty/error/invalid``；
+        - ``clan_id`` 非法 -> ``status=invalid``（不发请求、不读库）。
+
+        口径（``message`` 已内置）：军团成员是**当前快照**，命中是**成员个人历史**封禁记录，
+        不代表军团整体违规；名单库仅最新一期 100 条带账号 ID，其余按昵称匹配（可能同名误报）。
+
+        联网约束：请求串行、相邻请求 ≥2s（``wg_clan_request_interval_s``）、单次超时 10s、
+        失败默认不重试（``wg_clan_max_attempts``）；**默认不自动请求**，只在 UI 主动调用时联网。
+        线程安全：DB 走 ``_thread_conn()`` 每线程连接，请求限流用类级锁。
+        """
+        module = self._load_clan_module()
+        clan_value = self._normalize_clan_id(clan_id)
+        if clan_value is None:
+            return self._clan_stub_profile(
+                module, 0, module.CLAN_STATUS_INVALID,
+                "军团 ID 非法：请输入纯数字军团 ID（如 38954）")
+        if self._mock:
+            return self._clan_stub_profile(
+                module, clan_value, module.CLAN_STATUS_EMPTY,
+                "演示模式（mock）：军团档案需连接真实名单库与网络")
+        try:
+            conn = self._thread_conn()
+        except ServiceError as exc:
+            return self._clan_stub_profile(module, clan_value, module.CLAN_STATUS_ERROR, str(exc))
+        ttl_hours = float(getattr(self.cfg, "wg_clan_cache_ttl_hours", 24.0) or 24.0)
+        cached = None
+        try:
+            cached = module.load_cached_clan(conn, clan_value)
+        except Exception:  # noqa: BLE001 - 缓存读失败不阻塞联网查询
+            cached = None
+        if cached is not None and not force and module.is_cache_fresh(cached.fetched_at, ttl_hours):
+            try:
+                return module.build_clan_profile(
+                    conn, cached, status=module.CLAN_STATUS_CACHED,
+                    source=module.CLAN_SOURCE_CACHE, ttl_hours=ttl_hours)
+            except Exception as exc:  # noqa: BLE001
+                return self._clan_stub_profile(
+                    module, clan_value, module.CLAN_STATUS_ERROR, "读取军团缓存失败：%s" % exc)
+        try:
+            self._wait_clan_rate_limit()
+            client = self._make_clan_client(module)
+            info = client.fetch_clan_info(clan_value)
+            module.save_cached_clan(conn, info)
+            return module.build_clan_profile(
+                conn, info, status=module.CLAN_STATUS_OK,
+                source=module.CLAN_SOURCE_API, ttl_hours=ttl_hours)
+        except Exception as exc:  # noqa: BLE001 - 网络/接口/解析失败统一转中文降级
+            error_text = str(exc) or "军团档案查询失败（接口异常）"
+            if cached is not None:
+                try:
+                    return module.build_clan_profile(
+                        conn, cached, status=module.CLAN_STATUS_STALE, stale=True,
+                        error=error_text, source=module.CLAN_SOURCE_CACHE, ttl_hours=ttl_hours)
+                except Exception:  # noqa: BLE001
+                    pass
+            return self._clan_stub_profile(
+                module, clan_value, module.CLAN_STATUS_ERROR, error_text)
+
+    def _load_clan_module(self) -> Any:
+        """惰性加载 T6 军团模块（测试可 monkeypatch 本方法）。"""
+        return _load_module("src.fetcher.clan", CAPABILITY_MODULES["clan"][1])
+
+    def _make_clan_client(self, module: Any) -> Any:
+        """构造 T6 ``ClanClient``（签名差异走 ``_call_adaptive``；测试可 monkeypatch 本方法）。"""
+        kwargs = {
+            "config": self.cfg,
+            "cfg": self.cfg,
+            "timeout": float(getattr(self.cfg, "wg_clan_timeout_s", 10.0) or 10.0),
+            "interval": float(getattr(self.cfg, "wg_clan_request_interval_s", 2.0) or 2.0),
+            "max_attempts": int(getattr(self.cfg, "wg_clan_max_attempts", 1) or 1),
+        }
+        return _call_adaptive(module.ClanClient, **kwargs)
+
+    def _wait_clan_rate_limit(self) -> None:
+        """军团接口全局限流：相邻请求间隔 ≥ ``wg_clan_request_interval_s``（合规下限 2s）。"""
+        interval = max(2.0, float(getattr(self.cfg, "wg_clan_request_interval_s", 2.0) or 2.0))
+        with AppService._clan_rate_lock:
+            now = time.monotonic()
+            if AppService._last_clan_request_ts > 0.0:
+                elapsed = now - AppService._last_clan_request_ts
+                if elapsed < interval:
+                    time.sleep(interval - elapsed)
+            AppService._last_clan_request_ts = time.monotonic()
+
+    def _normalize_clan_id(self, clan_id: Any) -> Optional[int]:
+        """把界面传入的军团 ID 归一为正整数；非法 / 非正数返回 None。"""
+        if clan_id is None or isinstance(clan_id, bool):
+            return None
+        try:
+            value = int(str(clan_id).strip())
+        except (TypeError, ValueError):
+            return None
+        if value <= 0:
+            return None
+        return value
+
+    def _clan_stub_profile(self, module: Any, clan_id: int, status: str, error: str) -> Any:
+        """构造不联网的降级 ClanProfile（空结果 / 非法 / 失败 / mock）。"""
+        profile = module.ClanProfile(
+            clan_id=int(clan_id or 0),
+            status=status,
+            stale=(status == module.CLAN_STATUS_STALE),
+            error=str(error or ""),
+        )
+        profile.message = module.clan_profile_message(profile)
+        return profile
 
     # ------------------------------------------------------------ 数据管理（M6）
     @property
@@ -1264,6 +1509,72 @@ class AppService:
                     return [item for item in (_as_matched(entry) for entry in raw or []) if item is not None]
         raise ServiceError(
             "匹配模块接口不匹配：src.match.matcher 未提供 match_replay(detail, ban_index)（T2 契约）"
+        )
+
+    # ------------------------------------------------------------ 对局中实时匹配（INT1）
+    def match_live_roster(self, players: Any) -> list:
+        """对局中实时名册匹配（与录像结果同构的 ``models.MatchedPlayer`` 列表）。
+
+        输入：协议 player dict 列表（``{name, dbid, team, tank, clan, ...}``，见 ``src.live.protocol``），
+        也接受带 ``nickname/dbid/team/tank/clan_abbrev`` 属性的对象。
+        输出：``[MatchedPlayer]``（含未命中的玩家，``match_type=MATCH_TYPE_NONE``），
+        口径与录像一致：wgid/别名 → ID 确认，昵称 → 昵称匹配，黄/红按记录条数。
+        不抓伤害/战绩；battle 数据字段不在此结构内（T21 显示形态另行消费战局 dict）。
+        线程安全：内部按线程复用 SQLite 连接与 BanIndex（与其它查询一致），可在 ServiceWorker 调用。
+        """
+        if self._mock:
+            return []
+        try:
+            from .. import models as _models
+        except ImportError:
+            from src import models as _models
+        ban_index = self._thread_ban_index()
+        views = []
+        for raw in players or []:
+            if isinstance(raw, dict):
+                name = raw.get("name") or raw.get("nickname")
+                dbid = raw.get("dbid")
+                clan = raw.get("clan") or raw.get("clan_abbrev")
+                team = raw.get("team")
+                tank = raw.get("tank")
+            else:
+                name = getattr(raw, "nickname", None) or getattr(raw, "name", None)
+                dbid = getattr(raw, "dbid", None)
+                clan = getattr(raw, "clan_abbrev", None) or getattr(raw, "clan", None)
+                team = getattr(raw, "team", None)
+                tank = getattr(raw, "tank", None)
+            try:
+                dbid = int(dbid) if dbid else None
+            except (TypeError, ValueError):
+                dbid = None
+            views.append(
+                _models.ReplayPlayer(
+                    nickname=name or None,
+                    dbid=dbid,
+                    clan_abbrev=clan or None,
+                    clan_id=None,
+                    team=team or None,
+                    tank=tank or None,
+                )
+            )
+        module = _load_module("src.match.matcher", CAPABILITY_MODULES["matcher"][1])
+        kwargs = {
+            "players": views,
+            "ban_index": ban_index,
+            "index": ban_index,
+            "conn": self._thread_conn(),
+            "partial": False,
+        }
+        func = getattr(module, "match_players", None)
+        if callable(func):
+            raw_matches = _call_adaptive(func, **kwargs)
+            return [item for item in (_as_matched(entry) for entry in raw_matches or []) if item is not None]
+        match_player = getattr(module, "match_player", None)
+        if callable(match_player):
+            raw_matches = [_call_adaptive(match_player, player=view, ban_index=ban_index) for view in views]
+            return [item for item in (_as_matched(entry) for entry in raw_matches or []) if item is not None]
+        raise ServiceError(
+            "匹配模块接口不匹配：src.match.matcher 未提供 match_players(players, ban_index)（实时匹配契约）"
         )
 
     # ------------------------------------------------------------ 当局战绩

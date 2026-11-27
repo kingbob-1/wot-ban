@@ -8,6 +8,15 @@
 - 官方域名为国内直连，构造 opener 时清空系统代理（本机 shell 有 socks5h 代理变量，
   urllib 不支持 socks5h，绕开可避免误报网络错误）；
 - ``sleep`` / ``clock`` / ``opener`` 可注入，便于单测限流与重试逻辑而不真正联网。
+
+网络异常分类（2026-11-27 诊断加固，不改上面任何合规语义）
+---------------------------------------------------------
+- 失败时用 :mod:`src.fetcher.net_errors` 把异常分类（DNS 解析失败 / 代理 / 超时 /
+  TLS / 连接重置 / HTTP 风控码 / 其它），``FetchError`` 文案带「分类结论 + 可执行建议」，
+  供 ``messages.msg_update_failed`` 直接展示给用户；
+- 诊断字段（host / 异常类 / errno / 系统代理环境是否存在等）写入 ``log\\wot-ban.log``，
+  代理 URL 里的账号密码一律打码；
+- 限流间隔下限、重试次数、风控码立即中止语义**保持原样**（分类只影响文案与日志）。
 """
 from __future__ import annotations
 
@@ -20,16 +29,30 @@ from typing import Optional
 
 try:
     from ..config import Config, load_config
+    from . import net_errors
 except ImportError:  # 直接以脚本方式运行时的兜底
     import sys
     from pathlib import Path
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     from src.config import Config, load_config
+    from src.fetcher import net_errors
+
+#: 诊断日志（挂到项目 ``wotban`` logger，保证写入 log 目录；失败时回退标准 logging）
+LOGGER = net_errors.get_diag_logger("fetcher.client")
 
 
 class FetchError(RuntimeError):
-    """网络/HTTP 异常（可重试后的最终失败）。"""
+    """网络/HTTP 异常（可重试后的最终失败）。
+
+    ``diagnosis`` 为 ``net_errors.NetDiagnosis``（网络异常分类结论），供
+    ``messages.msg_update_failed`` 组装「分类 + 下一步」的用户文案；纯 HTTP 解析类
+    错误可能为 None。
+    """
+
+    def __init__(self, message: str = "", diagnosis=None) -> None:
+        super().__init__(message)
+        self.diagnosis = diagnosis
 
 
 class RiskControlAbort(RuntimeError):
@@ -39,6 +62,16 @@ class RiskControlAbort(RuntimeError):
         super().__init__("命中风控状态码 %s：%s" % (status_code, url))
         self.status_code = int(status_code)
         self.url = url
+
+
+def _log_target(url: str) -> str:
+    """日志用 URL：只保留 ``scheme://host/path``（去查询串、去 userinfo，避免带凭据）。"""
+    try:
+        parts = urllib.parse.urlsplit(str(url))
+    except ValueError:
+        return ""
+    netloc = parts.netloc.rsplit("@", 1)[-1]
+    return "%s://%s%s" % (parts.scheme or "?", netloc, parts.path or "/")
 
 
 def _build_opener():
@@ -64,6 +97,7 @@ class RateLimitedClient:
         self.opener = opener or _build_opener()
         self._last_request_at: Optional[float] = None
         self.request_count = 0
+        self.last_diagnosis = None   # 最近一次网络异常分类（排障/自检用）
 
     # ------------------------------------------------------------ 限流
     def _wait_turn(self) -> None:
@@ -75,8 +109,19 @@ class RateLimitedClient:
         self._last_request_at = self.clock()
 
     # ------------------------------------------------------------ 请求
-    def _open_once(self, url: str, params: Optional[dict]) -> bytes:
-        """单次请求；风控码立即抛 RiskControlAbort，其余错误抛 FetchError。"""
+    def _log_failure(self, diagnosis, target: str, attempt: Optional[int] = None) -> None:
+        """写一条网络诊断日志（字段已打码）；不改变重试/风控中止语义。"""
+        self.last_diagnosis = diagnosis
+        if attempt is None:
+            context = "官方名单接口请求失败"
+        else:
+            context = "官方名单接口第 %d/%d 次尝试失败" % (int(attempt), self.retries)
+        net_errors.log_diagnosis(LOGGER, diagnosis, context=context)
+        LOGGER.info("请求地址：%s", _log_target(target))
+
+    def _open_once(self, url: str, params: Optional[dict],
+                   attempt: Optional[int] = None) -> bytes:
+        """单次请求；风控码立即抛 RiskControlAbort，其余错误分类后抛 FetchError。"""
         target = url
         if params:
             query = urllib.parse.urlencode(params)
@@ -92,28 +137,46 @@ class RateLimitedClient:
                 if status in self.abort_codes:
                     raise RiskControlAbort(status, target)
                 return response.read()
+        except RiskControlAbort:
+            raise
         except urllib.error.HTTPError as exc:
             if exc.code in self.abort_codes:
                 raise RiskControlAbort(exc.code, target) from exc
-            raise FetchError("HTTP %s：%s" % (exc.code, target)) from exc
+            diagnosis = net_errors.classify_exception(
+                exc, url=target, risk_status_codes=self.abort_codes)
+            self._log_failure(diagnosis, target, attempt)
+            raise FetchError(diagnosis.user_text(), diagnosis=diagnosis) from exc
         except urllib.error.URLError as exc:
-            raise FetchError("网络错误：%s（%s）" % (getattr(exc, "reason", exc), target)) from exc
+            diagnosis = net_errors.classify_exception(
+                exc, url=target, risk_status_codes=self.abort_codes)
+            self._log_failure(diagnosis, target, attempt)
+            raise FetchError(diagnosis.user_text(), diagnosis=diagnosis) from exc
         except OSError as exc:
-            raise FetchError("请求失败：%s（%s）" % (exc, target)) from exc
+            diagnosis = net_errors.classify_exception(
+                exc, url=target, risk_status_codes=self.abort_codes)
+            self._log_failure(diagnosis, target, attempt)
+            raise FetchError(diagnosis.user_text(), diagnosis=diagnosis) from exc
 
     def get_bytes(self, url: str, params: Optional[dict] = None) -> bytes:
-        """GET 原始字节；按配置重试（风控码不重试）。"""
+        """GET 原始字节；按配置重试（风控码不重试）。最终失败带分类结论与建议。"""
         last_error = None
         for attempt in range(1, self.retries + 1):
             try:
-                return self._open_once(url, params)
+                return self._open_once(url, params, attempt=attempt)
             except RiskControlAbort:
                 raise
             except FetchError as exc:
                 last_error = exc
                 if attempt < self.retries:
-                    self.sleep(min(5 * attempt, 30))
-        raise FetchError("请求失败（已重试 %d 次）：%s" % (self.retries, last_error))
+                    delay = min(5 * attempt, 30)
+                    diagnosis = getattr(exc, "diagnosis", None)
+                    LOGGER.warning("官方名单接口第 %d/%d 次失败（%s），%.0f 秒后重试",
+                                   attempt, self.retries,
+                                   getattr(diagnosis, "label", "网络异常"), float(delay))
+                    self.sleep(delay)
+        diagnosis = getattr(last_error, "diagnosis", None)
+        raise FetchError("请求失败（已重试 %d 次）：%s" % (self.retries, last_error),
+                         diagnosis=diagnosis)
 
     def get_text(self, url: str, params: Optional[dict] = None, encoding: str = "utf-8") -> str:
         """GET 文本（默认 UTF-8；JSON 接口无需 BOM 处理）。"""

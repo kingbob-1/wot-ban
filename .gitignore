@@ -60,3 +60,21 @@ src/ui/run_qa_guarded.py
 .vscode/
 Thumbs.db
 .DS_Store
+
+# ---- 对局中插件（plugin/，INT1 2026-11-27 并入；运行产物本地保留、不入库）----
+plugin/build/
+plugin/dist/
+plugin/log/
+plugin/output/
+plugin/tools/py27/
+plugin/tools/_download/
+plugin/.pytest_cache/
+plugin/**/__pycache__/
+# 例外（T28 发布可复现）：0.1.1 插件安装包与构建清单入库，干净 clone 才能通过
+# build_portable 的插件资源硬校验；其余 plugin/dist 运行产物（旧版本 wotmod、
+# res_mods 目录、res_mods zip 等）继续忽略。
+!plugin/dist/
+plugin/dist/*
+!plugin/dist/wotban_bridge_0.1.1_2.4.2.0.wotmod
+!plugin/dist/build_manifest.json
+

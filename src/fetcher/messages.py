@@ -7,7 +7,17 @@
 - 只做字符串拼装，不读配置、不联网、无副作用，便于单测；
 - 文案口径对齐计划文档：partial 标注「仅昵称匹配」、更新检查「超过 24 小时未检查」
   提示、风控中止提示、数据来源与免责声明。
+- 网络类失败（2026-11-27 诊断加固）：文案带 ``net_errors`` 的分类结论 + 可执行的下一步，
+  并指引用户附上 ``log\\wot-ban.log``，便于把「DNS 无响应」这类无截图反馈定位到具体环节。
 """
+
+# 便携版日志固定为 log\\wot-ban.log（开发环境由 common_logger 生成 wot-ban-<时间>-<PID>.txt）
+LOG_FILE_NAME = "wot-ban.log"
+LOG_HINT = "若仍失败，请把 log 目录下的日志文件（%s）发给我们排查" % LOG_FILE_NAME
+#: 网络类失败给用户的通用下一步（检查网络 / 代理 / VPN → 重试 → 附日志）
+NETWORK_NEXT_STEPS = (
+    "请检查网络连接、关闭或切换系统代理/VPN 后重试；" + LOG_HINT + "（日志含错误分类与网络诊断信息）"
+)
 
 # ---------------------------------------------------------------- 数据状态
 DISCLAIMER = (
@@ -84,12 +94,37 @@ def msg_update_ok(latest_day: str = "", new_days: int = 0, inserted: int = 0) ->
 def msg_update_aborted(status_code: int) -> str:
     """命中风控状态码中止（合规：不重试、不绕行）。"""
     return ("官方接口返回风控状态码 %s，已立即中止本次更新（不重试、不绕过）；"
-            "请稍后再试。" % status_code)
+            "请等待 5–10 分钟后再试。%s" % (status_code, LOG_HINT))
+
+
+def msg_network_kind(diagnosis) -> str:
+    """把 ``net_errors.NetDiagnosis`` 摘要成中文分类文案（无分类信息返回空串）。"""
+    if diagnosis is None:
+        return ""
+    label = str(getattr(diagnosis, "label", "") or "").strip()
+    if not label:
+        return ""
+    conclusion = str(getattr(diagnosis, "conclusion", "") or "").strip()
+    if conclusion:
+        return "%s，%s" % (label, conclusion)
+    return label
 
 
 def msg_update_failed(error) -> str:
-    """更新失败（网络等异常）。"""
-    return "更新名单失败：%s" % error
+    """更新失败（网络等异常）：分类结论 + 可执行下一步 + 日志位置。
+
+    ``error`` 若是带 ``diagnosis`` 的 ``FetchError``，输出「DNS 解析失败（无法解析域名…）」
+    这类可行动结论；否则退回原始错误文本。始终追加上「检查网络/代理/VPN → 重试 →
+    附 log 日志」的下一步，语气与既有中文文案一致。
+    """
+    diagnosis = getattr(error, "diagnosis", None)
+    category = msg_network_kind(diagnosis)
+    if category:
+        return "更新名单失败：%s。%s" % (category, NETWORK_NEXT_STEPS)
+    detail = str(error).strip() if error is not None else ""
+    if not detail:
+        detail = error.__class__.__name__ if error is not None else "未知错误"
+    return "更新名单失败：%s。%s" % (detail, NETWORK_NEXT_STEPS)
 
 
 def msg_update_cancelled() -> str:

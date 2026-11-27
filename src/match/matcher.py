@@ -157,7 +157,7 @@ def main(argv: list) -> int:
     print("[1/3] 构造内存名单库（base_path=%r）" % ".")
     conn = db.connect(":memory:")
     rows = [
-        ("2026-11-06", "测试红名", "违规使用脚本", "永久", 7053765071),
+        ("2026-11-06", "测试红名", "违规使用脚本", "永久", 1000000006),
         ("2024-03-27", "测试红名", "违规使用插件", "7天", None),
         ("2021-10-25", "测试黄名", "违规使用脚本", "永久", None),
     ]
@@ -171,7 +171,7 @@ def main(argv: list) -> int:
     detail = type("Detail", (), {})()
     detail.block_count = 2
     detail.players = [
-        ReplayPlayer(nickname="测试红名", dbid=7053765071, team=1),
+        ReplayPlayer(nickname="测试红名", dbid=1000000006, team=1),
         ReplayPlayer(nickname="测试黄名", dbid=7999999999, team=2),
         ReplayPlayer(nickname="路人玩家", dbid=7000000001, team=2),
     ]

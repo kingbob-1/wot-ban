@@ -239,7 +239,7 @@ def test_180_day_guard_never_requests(tmp_path):
     client, conn, session, _sleeps = make_client(tmp_path, [FakeResponse(jsonp(make_payload()))])
     try:
         old_time = (datetime.now().astimezone() - timedelta(days=400)).isoformat(timespec="seconds")
-        stats = client.get_battle_stats(ARENA_ID, "kingbob_", battle_time=old_time)
+        stats = client.get_battle_stats(ARENA_ID, "测试玩家", battle_time=old_time)
         assert stats is not None
         assert stats.status == models.STATS_STATUS_EXPIRED
         assert stats.players == []
@@ -260,7 +260,7 @@ def test_guard_boundary_179_and_181_days(tmp_path):
         assert client.is_within_window(None) is False
         assert client.is_within_window("not-a-time") is False
 
-        unavailable = client.get_battle_stats(ARENA_ID, "kingbob_", battle_time=None)
+        unavailable = client.get_battle_stats(ARENA_ID, "测试玩家", battle_time=None)
         assert unavailable is not None
         assert unavailable.status == models.STATS_STATUS_UNAVAILABLE
         assert client.request_count == 0
@@ -274,7 +274,7 @@ def test_retry_once_then_success(tmp_path):
     client, conn, session, sleeps = make_client(
         tmp_path, [FakeResponse("", 500), FakeResponse(jsonp(make_payload()), 200)])
     try:
-        stats = client.get_battle_stats(ARENA_ID, "kingbob_", battle_time=recent_battle_time(1))
+        stats = client.get_battle_stats(ARENA_ID, "测试玩家", battle_time=recent_battle_time(1))
         assert stats is not None
         assert stats.status == models.STATS_STATUS_OK
         assert len(stats.players) == 4
@@ -289,7 +289,7 @@ def test_failure_returns_none_after_one_retry(tmp_path):
     """持续失败：只重试 1 次（共 2 次请求），返回 None 且不抛异常。"""
     client, conn, session, _sleeps = make_client(tmp_path, [FakeResponse("", 500)])
     try:
-        stats = client.get_battle_stats(ARENA_ID, "kingbob_", battle_time=recent_battle_time(1))
+        stats = client.get_battle_stats(ARENA_ID, "测试玩家", battle_time=recent_battle_time(1))
         assert stats is None
         assert client.request_count == 2
         assert len(session.urls) == 2
@@ -303,7 +303,7 @@ def test_network_exception_returns_none(tmp_path):
     client, conn, _session, _sleeps = make_client(
         tmp_path, [ConnectionError("boom"), ConnectionError("boom")])
     try:
-        stats = client.get_battle_stats(ARENA_ID, "kingbob_", battle_time=recent_battle_time(1))
+        stats = client.get_battle_stats(ARENA_ID, "测试玩家", battle_time=recent_battle_time(1))
         assert stats is None
         assert client.request_count == 2
         assert client.is_in_cooldown() is True  # 网络异常计入连续失败 → 熔断
@@ -317,7 +317,7 @@ def test_jsonp_code_not_200_retries_once(tmp_path):
     ok = FakeResponse(jsonp(make_payload()), 200)
     client, conn, session, _sleeps = make_client(tmp_path, [empty, ok])
     try:
-        stats = client.get_battle_stats(ARENA_ID, "kingbob_", battle_time=recent_battle_time(1))
+        stats = client.get_battle_stats(ARENA_ID, "测试玩家", battle_time=recent_battle_time(1))
         assert stats is not None
         assert stats.status == models.STATS_STATUS_OK
         assert client.request_count == 2
@@ -332,10 +332,10 @@ def test_battle_stats_cache_by_arena_id(tmp_path):
     client, conn, session, _sleeps = make_client(
         tmp_path, [FakeResponse(jsonp(make_payload()))])
     try:
-        first = client.get_battle_stats(ARENA_ID, "kingbob_", battle_time=recent_battle_time(1))
+        first = client.get_battle_stats(ARENA_ID, "测试玩家", battle_time=recent_battle_time(1))
         assert first is not None and first.status == models.STATS_STATUS_OK
         assert client.request_count == 1
-        second = client.get_battle_stats(ARENA_ID, "kingbob_", battle_time=recent_battle_time(1))
+        second = client.get_battle_stats(ARENA_ID, "测试玩家", battle_time=recent_battle_time(1))
         assert second is not None
         assert client.request_count == 1  # 缓存命中，无新请求
         assert [player.dbid for player in second.players] == \
@@ -346,7 +346,7 @@ def test_battle_stats_cache_by_arena_id(tmp_path):
         assert row["source"] == "box"
         assert json.loads(row["raw_json"])["code"] == "200"
         # force_refresh 绕过缓存
-        third = client.get_battle_stats(ARENA_ID, "kingbob_", battle_time=recent_battle_time(1),
+        third = client.get_battle_stats(ARENA_ID, "测试玩家", battle_time=recent_battle_time(1),
                                         force_refresh=True)
         assert third is not None
         assert client.request_count == 2
@@ -360,7 +360,7 @@ def test_battle_stats_raw_evidence_written(tmp_path):
     client, conn, _session, _sleeps = make_client(
         tmp_path, [FakeResponse(jsonp(make_payload()))])
     try:
-        stats = client.get_battle_stats(ARENA_ID, "kingbob_", battle_time=recent_battle_time(1),
+        stats = client.get_battle_stats(ARENA_ID, "测试玩家", battle_time=recent_battle_time(1),
                                         raw_out=raw_path)
         assert stats is not None
         assert raw_path.is_file()
@@ -372,9 +372,9 @@ def test_battle_stats_raw_evidence_written(tmp_path):
 # ---------------------------------------------------------------- 个人战绩 index
 INDEX_HTML = """
 <html><body>
-<input type="hidden" id="p_id" value="7048141181">
+<input type="hidden" id="p_id" value="1000000004">
 <input type="hidden" id="wu_id" value="30245539">
-<p class="name">kingbob_</p>
+<p class="name">测试玩家</p>
 <span class="win-rate-1k" win-rate="56"></span>
 <em>战斗力</em><span class="num">1376</span>
 <p class="total">总 1500</p>
@@ -390,9 +390,9 @@ def test_player_stats_parse_and_same_day_cache(tmp_path):
     """index 点查解析 + 自然日缓存（同一天零请求、跨天过期、force 强制刷新）。"""
     client, conn, session, _sleeps = make_client(tmp_path, [FakeResponse(INDEX_HTML)])
     try:
-        first = client.get_player_stats(account_id=7048141181)
+        first = client.get_player_stats(account_id=1000000004)
         assert first is not None
-        assert first.account_id == 7048141181
+        assert first.account_id == 1000000004
         assert first.combat_power == 1376
         assert first.win_rate == 56
         assert first.avg_damage == 2614
@@ -400,17 +400,17 @@ def test_player_stats_parse_and_same_day_cache(tmp_path):
         assert first.update_time == "2026-11-15 06:35"
         assert client.request_count == 1
         # 同一天内：缓存命中，零请求
-        second = client.get_player_stats(account_id=7048141181)
+        second = client.get_player_stats(account_id=1000000004)
         assert second is not None and client.request_count == 1
         # force_refresh=True：跳过缓存强制重新请求（界面「刷新综合战绩」）
-        third = client.get_player_stats(account_id=7048141181, force_refresh=True)
+        third = client.get_player_stats(account_id=1000000004, force_refresh=True)
         assert third is not None
         assert client.request_count == 2
         # 缓存时间改成「昨天」→ 跨天视为过期，重新请求
         yesterday = (datetime.now().astimezone() - timedelta(days=1)).isoformat(timespec="seconds")
         conn.execute("UPDATE player_stats SET fetched_at = ?", (yesterday,))
         conn.commit()
-        fourth = client.get_player_stats(account_id=7048141181)
+        fourth = client.get_player_stats(account_id=1000000004)
         assert fourth is not None
         assert client.request_count == 3
         # 兼容旧配置：TTL 小时字段仍在 12–24h 区间
@@ -446,8 +446,8 @@ def test_player_stats_rate_limit_2s(tmp_path):
     """index 点查限流：相邻请求间隔 ≥ 2 s（注入 sleep 记录等待时长）。"""
     client, conn, session, sleeps = make_client(tmp_path, [FakeResponse(INDEX_HTML)])
     try:
-        client.get_player_stats(account_id=7048141181)
-        client.get_player_stats(account_id=7048141182)
+        client.get_player_stats(account_id=1000000004)
+        client.get_player_stats(account_id=1000000005)
         assert client.request_count == 2
         assert any(wait >= client.config.request_interval_s - 0.1 for wait in sleeps)
         assert client.config.request_interval_s >= 2.0
@@ -496,7 +496,7 @@ def test_circuit_breaker_after_two_403(tmp_path):
     """连续 2 次 403 → 熔断冷却；冷却期所有请求零请求并返回 cooldown 状态。"""
     client, conn, session, _sleeps = make_client(tmp_path, [FakeResponse("", 403)])
     try:
-        assert client.get_battle_stats(ARENA_ID, "kingbob_",
+        assert client.get_battle_stats(ARENA_ID, "测试玩家",
                                        battle_time=recent_battle_time(1)) is None
         assert client.request_count == 2          # 单次重试，共 2 次尝试
         assert client.is_in_cooldown() is True
@@ -506,11 +506,11 @@ def test_circuit_breaker_after_two_403(tmp_path):
         assert "HTTP 403" in state["last_reason"]
 
         before = client.request_count
-        stats = client.get_battle_stats(ARENA_ID + 1, "kingbob_",
+        stats = client.get_battle_stats(ARENA_ID + 1, "测试玩家",
                                         battle_time=recent_battle_time(1))
         assert stats is not None
         assert stats.status == box_client.STATS_STATUS_COOLDOWN
-        assert client.get_player_stats(account_id=7048141181) is None
+        assert client.get_player_stats(account_id=1000000004) is None
         assert client.request_count == before      # 冷却期零网络请求
         assert len(session.urls) == 2
     finally:
@@ -521,13 +521,13 @@ def test_circuit_breaker_after_network_exceptions(tmp_path):
     """连续 2 次网络异常同样触发熔断冷却（冷却期零请求）。"""
     client, conn, _session, _sleeps = make_client(tmp_path, [ConnectionError("boom")])
     try:
-        assert client.get_battle_stats(ARENA_ID, "kingbob_",
+        assert client.get_battle_stats(ARENA_ID, "测试玩家",
                                        battle_time=recent_battle_time(1)) is None
         assert client.request_count == 2
         assert client.is_in_cooldown() is True
         assert box_client.circuit_breaker_state()["last_reason"].startswith("network")
         before = client.request_count
-        stats = client.get_battle_stats(ARENA_ID + 1, "kingbob_",
+        stats = client.get_battle_stats(ARENA_ID + 1, "测试玩家",
                                         battle_time=recent_battle_time(1))
         assert stats.status == box_client.STATS_STATUS_COOLDOWN
         assert client.request_count == before
@@ -541,11 +541,11 @@ def test_circuit_breaker_success_resets_counter(tmp_path):
                  FakeResponse("", 403), FakeResponse("", 403)]
     client, conn, _session, _sleeps = make_client(tmp_path, responses)
     try:
-        first = client.get_battle_stats(ARENA_ID, "kingbob_", battle_time=recent_battle_time(1))
+        first = client.get_battle_stats(ARENA_ID, "测试玩家", battle_time=recent_battle_time(1))
         assert first is not None and first.status == models.STATS_STATUS_OK
         assert client.is_in_cooldown() is False    # 失败 1 次后成功 → 清零
         assert client.request_count == 2
-        second = client.get_battle_stats(ARENA_ID + 1, "kingbob_",
+        second = client.get_battle_stats(ARENA_ID + 1, "测试玩家",
                                          battle_time=recent_battle_time(1))
         assert second is None
         assert client.is_in_cooldown() is True     # 再次连续 2 次 403 → 熔断
@@ -560,12 +560,12 @@ def test_cooldown_expiry_resumes_requests(tmp_path):
                  FakeResponse(jsonp(make_payload()))]
     client, conn, _session, _sleeps = make_client(tmp_path, responses, cooldown_seconds=0.05)
     try:
-        assert client.get_battle_stats(ARENA_ID, "kingbob_",
+        assert client.get_battle_stats(ARENA_ID, "测试玩家",
                                        battle_time=recent_battle_time(1)) is None
         assert client.is_in_cooldown() is True
         time.sleep(0.08)
         assert client.is_in_cooldown() is False
-        stats = client.get_battle_stats(ARENA_ID + 1, "kingbob_",
+        stats = client.get_battle_stats(ARENA_ID + 1, "测试玩家",
                                         battle_time=recent_battle_time(1))
         assert stats is not None and stats.status == models.STATS_STATUS_OK
         assert client.request_count == 3
@@ -581,7 +581,7 @@ def test_cooldown_logs_chinese_warning(tmp_path, caplog):
     client, conn, _session, _sleeps = make_client(tmp_path, [FakeResponse("", 429)])
     try:
         with caplog.at_level(logging_module.WARNING, logger="src.stats.box_client"):
-            client.get_battle_stats(ARENA_ID, "kingbob_", battle_time=recent_battle_time(1))
+            client.get_battle_stats(ARENA_ID, "测试玩家", battle_time=recent_battle_time(1))
         assert any("冷却" in record.getMessage() for record in caplog.records)
         assert client.is_in_cooldown() is True
     finally:
@@ -592,16 +592,34 @@ def test_cooldown_logs_chinese_warning(tmp_path, caplog):
 BOX_RAW_DIR = PROJECT_ROOT.parent / "research" / "wot-ban" / "box" / "raw"
 
 
-@pytest.mark.skipif(not (BOX_RAW_DIR / "page_index_kingbob_.html").is_file(),
+def _find_raw_fixture(pattern):
+    """在调研原始证据目录里按通配符定位样本（证据文件名含真实昵称，不入库，故不写死文件名）。
+
+    证据目录不存在时返回 None（对应测试 skipif 跳过）；仓库与发行包都不含这些原始样本。
+    """
+    if not BOX_RAW_DIR.is_dir():
+        return None
+    matches = sorted(BOX_RAW_DIR.glob(pattern))
+    return matches[0] if matches else None
+
+
+RAW_INDEX_FIXTURE = _find_raw_fixture("page_index_*.html")
+RAW_DETAIL_FIXTURE = _find_raw_fixture("detail_*.jsonp")
+RAW_BATTLELOG_FIXTURE = _find_raw_fixture("battlelog_*.html")
+
+
+@pytest.mark.skipif(RAW_INDEX_FIXTURE is None,
                     reason="research 盒子原始 HTML 样本不存在")
 def test_parse_index_html_real_raw_fixture(tmp_path):
     """用调研原始 HTML 回归 index 字段映射（期望值取自 probe_box.parse_index 同源结果）。"""
-    html = (BOX_RAW_DIR / "page_index_kingbob_.html").read_text(encoding="utf-8")
+    html = RAW_INDEX_FIXTURE.read_text(encoding="utf-8")
     client, conn, _session, _sleeps = make_client(tmp_path, [FakeResponse(html)])
     try:
         stats = client.parse_index_html(html)
         assert stats is not None
-        assert stats.account_id == 7048141181
+        # 期望账号 ID 由「测试侧独立正则」从原始 HTML 取（不复用生产解析器的正则实现）
+        expected_id = int(re.search(r'id="p_id"\s+value="(\d+)"', html).group(1))
+        assert stats.account_id == expected_id
         assert stats.combat_power == 1376
         assert stats.win_rate == 56
         assert stats.avg_damage == 2614
@@ -662,7 +680,7 @@ def battlelog_page(items):
 
 
 def make_partial_detail(tmp_path, battle_time=None, tank_code="japan:J20_Type_2605",
-                        recorder_name="kingbob_",
+                        recorder_name="测试玩家",
                         file_name="20261115_0108_japan-J20_Type_2605_99_poland.wotreplay"):
     """构造 partial 录像解析结果（无 results 块：无 arena_unique_id / winner_team）。"""
     battle_time = battle_time or (
@@ -955,7 +973,7 @@ def test_battlelog_anchor_estimate_not_linear_scan(tmp_path):
         assert client.request_count <= client.config.box_battlelog_budget
         assert client.battlelog_pages_fetched == client.request_count
         # 锚点已持久化（跨进程复用）
-        anchors = db.get_battlelog_anchors(conn, "kingbob_")
+        anchors = db.get_battlelog_anchors(conn, "测试玩家")
         assert len(anchors) >= 2
         # 二次打开同局：映射命中，零请求
         before = client.request_count
@@ -1083,7 +1101,7 @@ def test_battlelog_cap_duplicate_detection_and_window(tmp_path):
         assert client.get_partial_battle_stats(detail) is None
         assert "超出盒子保留窗口" in (client.last_error or "")
         assert client.request_count <= client.config.box_battlelog_budget
-        cap = db.get_battlelog_cap(conn, "kingbob_")
+        cap = db.get_battlelog_cap(conn, "测试玩家")
         assert cap is not None and cap["cap_page"] is not None
         assert cap["oldest_time"] is not None
         # 二次打开：cap 已知且目标早于覆盖下界 → 零请求直接判不可用
@@ -1162,13 +1180,13 @@ def test_battle_stats_permanent_cache_never_refetch(tmp_path):
     client, conn, session, _sleeps = make_client(
         tmp_path, [FakeResponse(jsonp(make_payload()))])
     try:
-        first = client.get_battle_stats(ARENA_ID, "kingbob_", battle_time=recent_battle_time(1))
+        first = client.get_battle_stats(ARENA_ID, "测试玩家", battle_time=recent_battle_time(1))
         assert first is not None and first.status == models.STATS_STATUS_OK
         assert client.request_count == 1
         old_fetch = (datetime.now().astimezone() - timedelta(days=400)).isoformat(timespec="seconds")
         conn.execute("UPDATE battle_stats SET fetched_at = ?", (old_fetch,))
         conn.commit()
-        second = client.get_battle_stats(ARENA_ID, "kingbob_", battle_time=recent_battle_time(1))
+        second = client.get_battle_stats(ARENA_ID, "测试玩家", battle_time=recent_battle_time(1))
         assert second is not None and second.status == models.STATS_STATUS_OK
         assert client.request_count == 1
         assert len(session.urls) == 1
@@ -1182,14 +1200,14 @@ def test_peek_player_stats_ignores_ttl_and_zero_request(tmp_path):
     """peek 只读缓存：跨天过期仍返回（带 fetched_at）、零请求、无缓存返回 None。"""
     client, conn, _session, _sleeps = make_client(tmp_path, [FakeResponse(INDEX_HTML)])
     try:
-        assert client.peek_player_stats(7048141181) is None      # 无缓存
-        client.get_player_stats(account_id=7048141181)
+        assert client.peek_player_stats(1000000004) is None      # 无缓存
+        client.get_player_stats(account_id=1000000004)
         assert client.request_count == 1
         yesterday = (datetime.now().astimezone() - timedelta(days=1)).isoformat(timespec="seconds")
         conn.execute("UPDATE player_stats SET fetched_at = ?", (yesterday,))
         conn.commit()
         # 跨天过期：get_player_stats 视为未命中（会请求），peek 仍只读返回
-        peeked = client.peek_player_stats(7048141181)
+        peeked = client.peek_player_stats(1000000004)
         assert peeked is not None
         assert peeked.combat_power == 1376
         assert peeked.fetched_at == yesterday
@@ -1204,7 +1222,7 @@ def test_service_peek_player_stats_cache_zero_network(tmp_path):
     """门面 peek_player_stats_cache：无缓存 None；有缓存返回带缓存时间提示，零网络。"""
     service = _make_real_service(tmp_path)
     matched = models.MatchedPlayer(
-        nickname="kingbob_", dbid=7048141181, match_type=models.MATCH_TYPE_ID)
+        nickname="测试玩家", dbid=1000000004, match_type=models.MATCH_TYPE_ID)
     try:
         assert service.peek_player_stats_cache(None) is None
         assert service.peek_player_stats_cache(matched) is None      # 无缓存
@@ -1213,7 +1231,7 @@ def test_service_peek_player_stats_cache_zero_network(tmp_path):
         conn.execute(
             "INSERT INTO player_stats(account_id, source, fetched_at, update_time, "
             "combat_power, win_rate, avg_damage, battles_hint) VALUES(?, 'box_index', ?, "
-            "'2026-11-15 06:35', 1376, 56, 2614, 1500)", (7048141181, old))
+            "'2026-11-15 06:35', 1376, 56, 2614, 1500)", (1000000004, old))
         conn.commit()
         result = service.peek_player_stats_cache(matched)
         assert result is not None and result.available is True
@@ -1242,9 +1260,9 @@ class FakePlayerStatsClient:
 def test_service_get_player_stats_unmatched_player_with_dbid(tmp_path):
     """未命中封禁名单的玩家（有 dbid）也可点查综合战绩（不再 is_hit 硬拦截）。"""
     service = _make_real_service(tmp_path)
-    matched = models.MatchedPlayer(nickname="路人甲", dbid=7048141181,
+    matched = models.MatchedPlayer(nickname="路人甲", dbid=1000000004,
                                    match_type=models.MATCH_TYPE_NONE)
-    stats = models.PlayerStats(account_id=7048141181, source="box_index",
+    stats = models.PlayerStats(account_id=1000000004, source="box_index",
                                combat_power=1376, win_rate=56)
     fake = FakePlayerStatsClient(result=stats)
     service._make_box_client = lambda module, kwargs: fake
@@ -1252,7 +1270,7 @@ def test_service_get_player_stats_unmatched_player_with_dbid(tmp_path):
         result = service.get_player_stats(matched)
         assert result.available is True
         assert result.stats.combat_power == 1376
-        assert fake.calls == [{"account_id": 7048141181, "nickname": "路人甲",
+        assert fake.calls == [{"account_id": 1000000004, "nickname": "路人甲",
                                "force_refresh": False}]
     finally:
         service.dispose()
@@ -1303,7 +1321,7 @@ def test_service_get_player_stats_mock_allows_unmatched(tmp_path):
     cfg = Config(project_root=tmp_path, db_path=Path(tmp_path) / "mock.db")
     service = AppService(cfg=cfg, mock=True)
     try:
-        unmatched = models.MatchedPlayer(nickname="路人甲", dbid=7048141181,
+        unmatched = models.MatchedPlayer(nickname="路人甲", dbid=1000000004,
                                          match_type=models.MATCH_TYPE_NONE)
         assert service.get_player_stats(unmatched).available is True
         partial = models.MatchedPlayer(nickname="队友甲", dbid=None, partial=True)
@@ -1319,7 +1337,7 @@ def test_service_get_player_stats_mock_allows_unmatched(tmp_path):
 def test_service_peek_player_stats_cache_unmatched_player(tmp_path):
     """未命中玩家只要有 dbid 且有缓存，peek 也能返回（零网络）。"""
     service = _make_real_service(tmp_path)
-    matched = models.MatchedPlayer(nickname="路人甲", dbid=7048141181,
+    matched = models.MatchedPlayer(nickname="路人甲", dbid=1000000004,
                                    match_type=models.MATCH_TYPE_NONE)
     try:
         assert service.peek_player_stats_cache(matched) is None
@@ -1328,7 +1346,7 @@ def test_service_peek_player_stats_cache_unmatched_player(tmp_path):
             "INSERT INTO player_stats(account_id, source, fetched_at, update_time, "
             "combat_power, win_rate, avg_damage, battles_hint) VALUES(?, 'box_index', ?, "
             "'2026-11-15 06:35', 1376, 56, 2614, 1500)",
-            (7048141181, datetime.now().astimezone().isoformat(timespec="seconds")))
+            (1000000004, datetime.now().astimezone().isoformat(timespec="seconds")))
         conn.commit()
         result = service.peek_player_stats_cache(matched)
         assert result is not None and result.available is True
@@ -1340,7 +1358,7 @@ def test_service_peek_player_stats_cache_unmatched_player(tmp_path):
 
 # ---------------------------------------------------------------- DB 幂等迁移
 def test_db_idempotent_migration_legacy_v1(tmp_path):
-    """旧库（schema_version=1）幂等迁移：补 v2 新表，既有数据一条不丢。"""
+    """旧库（schema_version=1）幂等迁移：补 v2/v3 新表，既有数据一条不丢。"""
     legacy = tmp_path / "legacy-v1.db"
     raw = sqlite3.connect(str(legacy))
     try:
@@ -1360,17 +1378,18 @@ def test_db_idempotent_migration_legacy_v1(tmp_path):
 
     conn = db.connect(legacy)
     try:
-        assert db.SCHEMA_VERSION == 2
-        assert db.get_meta(conn, db.META_SCHEMA_VERSION) == 2
+        assert db.SCHEMA_VERSION == 3
+        assert db.get_meta(conn, db.META_SCHEMA_VERSION) == 3
         tables = db.list_tables(conn)
-        for name in ("replay_arena_map", "battlelog_anchor", "battlelog_cap"):
-            assert name in tables, "迁移后缺少 v2 新表: %s" % name
+        for name in ("replay_arena_map", "battlelog_anchor", "battlelog_cap",
+                     "clans", "clan_members"):
+            assert name in tables, "迁移后缺少新表: %s" % name
         assert conn.execute("SELECT COUNT(*) AS n FROM bans").fetchone()["n"] == 2
         # 重复迁移幂等：不重复建表、不丢数据
         db.init_schema(conn)
         db.init_schema(conn)
         assert conn.execute("SELECT COUNT(*) AS n FROM bans").fetchone()["n"] == 2
-        assert db.get_meta(conn, db.META_SCHEMA_VERSION) == 2
+        assert db.get_meta(conn, db.META_SCHEMA_VERSION) == 3
         # 映射 upsert 幂等（同一录像路径只一行）
         for _ in range(2):
             db.set_replay_arena(conn, "F:/replays/a.wotreplay", PARTIAL_ARENA_ID, arena_win=2,
@@ -1384,16 +1403,16 @@ def test_db_idempotent_migration_legacy_v1(tmp_path):
         assert db.get_replay_arena(conn, "F:/replays/不存在.wotreplay") is None
         # 锚点 / 封顶页 upsert 幂等
         for _ in range(2):
-            db.upsert_battlelog_anchor(conn, "kingbob_", 5,
+            db.upsert_battlelog_anchor(conn, "测试玩家", 5,
                                        newest_time="2026-11-15T01:20:00+08:00",
                                        oldest_time="2026-11-15T01:08:00+08:00",
                                        entry_count=5)
-            db.set_battlelog_cap(conn, "kingbob_", 240,
+            db.set_battlelog_cap(conn, "测试玩家", 240,
                                  oldest_time="2026-01-21T00:32:00+08:00",
                                  newest_time="2026-01-21T00:55:00+08:00")
-        anchors = db.get_battlelog_anchors(conn, "kingbob_")
+        anchors = db.get_battlelog_anchors(conn, "测试玩家")
         assert len(anchors) == 1 and anchors[0]["page"] == 5
-        cap = db.get_battlelog_cap(conn, "kingbob_")
+        cap = db.get_battlelog_cap(conn, "测试玩家")
         assert cap["cap_page"] == 240 and cap["oldest_time"].startswith("2026-01-21")
     finally:
         conn.close()
@@ -1458,7 +1477,7 @@ def test_service_partial_chain_success_cached_and_failure(tmp_path):
     stats = models.BattleStats(
         arena_id=PARTIAL_ARENA_ID, status=models.STATS_STATUS_OK,
         players=[models.BattlePlayerStats(
-            dbid=7048141181, nickname="kingbob_", team=2, tank="五式重战",
+            dbid=1000000004, nickname="测试玩家", team=2, tank="五式重战",
             tank_code=PARTIAL_TANK_SLUG, combat=868.464, damage=2252, xp=438,
             hits_received=12, potential_damage=4520, damage_blocked=1800,
             vehicles_damaged=2, assisted_damage=941, defense_points=0, mileage=1158)],
@@ -1516,44 +1535,45 @@ def test_service_map_display_fallback(monkeypatch):
 
 
 # ---------------------------------------------------------------- 真实原始响应回归（离线）
-@pytest.mark.skipif(not (BOX_RAW_DIR / "detail_kingbob__10974034077980049.jsonp").is_file(),
+@pytest.mark.skipif(RAW_DETAIL_FIXTURE is None,
                     reason="research 盒子 partial 局 battledetail 原始响应不存在")
 def test_parse_real_partial_battledetail_fixture(tmp_path):
     """真实 partial 局 battledetail（arena 10974034077980049）新字段逐项回归。"""
-    text = (BOX_RAW_DIR / "detail_kingbob__10974034077980049.jsonp").read_text(encoding="utf-8")
+    text = RAW_DETAIL_FIXTURE.read_text(encoding="utf-8")
     payload = box_client.unwrap_jsonp(text)
     assert payload is not None
     client, conn, _session, _sleeps = make_client(tmp_path, [FakeResponse("")])
     try:
         players = client.parse_battle_detail(payload)
         assert len(players) == 30
-        king = next(player for player in players if player.nickname == "kingbob_")
-        assert king.xp == 438
-        assert king.shots == 6
-        assert king.piercings == 3
-        assert king.damage == 2252
-        assert king.hits_received == 12
-        assert king.potential_damage == 4520
-        assert king.damage_blocked == 1800
-        assert king.spotted == 2
-        assert king.vehicles_damaged == 2
-        assert king.kills == 0
-        assert king.assisted_damage == 941
-        assert king.capture_points == 0
-        assert king.defense_points == 0
-        assert king.mileage == 1158
-        assert round(king.combat) == 868
-        assert king.tank_code == PARTIAL_TANK_SLUG
+        # 录像者行：原始证据里含真实昵称（不入库），按该行唯一伤害值定位；逐项断言与改前一致
+        recorder = next(player for player in players if player.damage == 2252)
+        assert recorder.xp == 438
+        assert recorder.shots == 6
+        assert recorder.piercings == 3
+        assert recorder.damage == 2252
+        assert recorder.hits_received == 12
+        assert recorder.potential_damage == 4520
+        assert recorder.damage_blocked == 1800
+        assert recorder.spotted == 2
+        assert recorder.vehicles_damaged == 2
+        assert recorder.kills == 0
+        assert recorder.assisted_damage == 941
+        assert recorder.capture_points == 0
+        assert recorder.defense_points == 0
+        assert recorder.mileage == 1158
+        assert round(recorder.combat) == 868
+        assert recorder.tank_code == PARTIAL_TANK_SLUG
         assert box_client.battle_score(payload) == "14v6"
     finally:
         conn.close()
 
 
-@pytest.mark.skipif(not (BOX_RAW_DIR / "battlelog_kingbob_.html").is_file(),
+@pytest.mark.skipif(RAW_BATTLELOG_FIXTURE is None,
                     reason="research 盒子 battleLog 原始 HTML 不存在")
 def test_parse_real_battlelog_fixture(tmp_path):
     """真实 battleLog 页解析：5 条 / arena-id / arena-win / 时间 / 结果比分。"""
-    html = (BOX_RAW_DIR / "battlelog_kingbob_.html").read_text(encoding="utf-8")
+    html = RAW_BATTLELOG_FIXTURE.read_text(encoding="utf-8")
     client, conn, _session, _sleeps = make_client(tmp_path, [FakeResponse("")])
     try:
         entries = client.parse_battlelog_page(html)
@@ -1574,7 +1594,7 @@ def test_parse_real_battlelog_fixture(tmp_path):
 
 @pytest.mark.skipif(
     not (REPLAY_SAMPLES_DIR / "20261115_0108_japan-J20_Type_2605_99_poland.wotreplay").is_file()
-    or not (BOX_RAW_DIR / "battlelog_kingbob_.html").is_file(),
+    or RAW_BATTLELOG_FIXTURE is None,
     reason="真实 partial 录像样本 / battleLog 原始 HTML 不存在")
 def test_offline_partial_match_real_sample(tmp_path):
     """离线真实样本：partial 录像（99_poland）+ 真实 battleLog → arena 10974034077980049/平局。"""
@@ -1584,7 +1604,7 @@ def test_offline_partial_match_real_sample(tmp_path):
         REPLAY_SAMPLES_DIR / "20261115_0108_japan-J20_Type_2605_99_poland.wotreplay")
     assert detail.is_partial is True
     assert detail.map_name == "99_poland"
-    html = (BOX_RAW_DIR / "battlelog_kingbob_.html").read_text(encoding="utf-8")
+    html = RAW_BATTLELOG_FIXTURE.read_text(encoding="utf-8")
     client, conn, _session, _sleeps = make_client(tmp_path, [FakeResponse(html)])
     try:
         if not client.is_within_window(detail.battle_time):
@@ -1601,17 +1621,17 @@ def test_offline_partial_match_real_sample(tmp_path):
 
 @pytest.mark.skipif(
     not (REPLAY_SAMPLES_DIR / "20261115_0108_japan-J20_Type_2605_99_poland.wotreplay").is_file()
-    or not (BOX_RAW_DIR / "battlelog_kingbob_.html").is_file()
-    or not (BOX_RAW_DIR / "detail_kingbob__10974034077980049.jsonp").is_file(),
+    or RAW_BATTLELOG_FIXTURE is None
+    or RAW_DETAIL_FIXTURE is None,
     reason="真实 partial 录像 / battleLog / battledetail 原始证据不存在")
 def test_offline_partial_full_chain_real_sample(tmp_path):
-    """离线真实样本全链路：partial → battleLog 匹配 → battledetail → kingbob_ 逐项与盒子一致。"""
+    """离线真实样本全链路：partial → battleLog 匹配 → battledetail → 录像者行逐项与盒子一致。"""
     from src.replay import parser
 
     detail = parser.parse_replay(
         REPLAY_SAMPLES_DIR / "20261115_0108_japan-J20_Type_2605_99_poland.wotreplay")
-    battlelog_html = (BOX_RAW_DIR / "battlelog_kingbob_.html").read_text(encoding="utf-8")
-    detail_text = (BOX_RAW_DIR / "detail_kingbob__10974034077980049.jsonp").read_text(encoding="utf-8")
+    battlelog_html = RAW_BATTLELOG_FIXTURE.read_text(encoding="utf-8")
+    detail_text = RAW_DETAIL_FIXTURE.read_text(encoding="utf-8")
     client, conn, session, _sleeps = make_client(
         tmp_path, [FakeResponse(battlelog_html), FakeResponse(detail_text)])
     try:
@@ -1624,7 +1644,7 @@ def test_offline_partial_full_chain_real_sample(tmp_path):
         assert stats.outcome_label == "平局"
         assert stats.score == "14v6"
         assert stats.arena_source == models.ARENA_SOURCE_BOX_BATTLELOG
-        king = next(player for player in stats.players if player.nickname == "kingbob_")
+        king = next(player for player in stats.players if player.damage == 2252)
         assert king.xp == 438 and king.shots == 6 and king.piercings == 3
         assert king.damage == 2252 and king.hits_received == 12
         assert king.potential_damage == 4520 and king.damage_blocked == 1800

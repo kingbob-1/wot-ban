@@ -12,6 +12,8 @@
   ``assert_no_source_caches``），且 ``create_zip`` 对 pyc 兜底跳过；
 - 运行期依赖清单含 ``PySide6==<版本>`` / ``requests`` / ``openpyxl``，自检 import 清单
   含 ``src.stats.box_client``（P1：缺 requests/openpyxl 会导致盒子战绩失效、xlsx 导入不可用）；
+- 插件随包资源（T20）：``plugin/dist/*.wotmod`` 与 ``plugin/docs/安装说明-插件.md`` 必须随包复制；
+  ``plugin/dist`` 没有 .wotmod 时组装必须抛 ``BuildError``（不静默生成残缺包）；
 - 组装后的自检能发现本地 QA 脚本误入包；
 - 生成的便携版 ``run.bat`` 指向 ``%PROJECT_DIR%src\\main.py``。
 
@@ -33,6 +35,10 @@ BUILD_SCRIPT = PROJECT_ROOT / "scripts" / "build_portable.py"
 MODULE_NAME = "wot_ban_build_portable"
 IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif")
 README_IMAGE_RELATIVE = "docs/images/v1.0-main.jpg"
+# T20 新增的插件随包资源（硬校验）：wotmod 名字需匹配 ``wotban_bridge_<插件版本>_<游戏版本>.wotmod``
+# 的白名单规则（``_x.y.z_``），否则 select_release_wotmod 会降级按 (0,0,0) 处理。
+FAKE_WOTMOD_RELATIVE = "plugin/dist/wotban_bridge_0.1.1_test.wotmod"
+FAKE_PLUGIN_DOC_RELATIVE = "plugin/docs/安装说明-插件.md"
 
 
 def load_build_portable():
@@ -69,6 +75,12 @@ def _make_fake_project(root: Path, with_shots: bool = True) -> None:
     (root / "坦克世界封号查询.exe").write_bytes(b"MZ fake launcher")
     (root / "assets").mkdir()
     (root / "assets" / "app.ico").write_bytes(b"ico fake")
+    # 插件随包资源（T20 硬校验）：真实树有 plugin/dist/*.wotmod + plugin/docs/安装说明-插件.md，
+    # 夹具必须同步造出，否则 copy_source_tree() 会因缺 .wotmod 抛 BuildError。
+    (root / "plugin" / "dist").mkdir(parents=True)
+    (root / FAKE_WOTMOD_RELATIVE).write_bytes(b"fake wotmod bytes")
+    (root / "plugin" / "docs").mkdir(parents=True)
+    (root / FAKE_PLUGIN_DOC_RELATIVE).write_text("# 插件安装说明\n", encoding="utf-8")
 
 
 def test_required_files_include_src_main():
@@ -120,6 +132,8 @@ def test_environment_check_passes_without_local_screenshots(tmp_path):
     problems = module.check_environment(cfg)
     missing = [item for item in problems if item.startswith("缺少必需文件")]
     assert missing == [], "干净克隆仍缺必需文件：%s" % missing
+    plugin_problems = [item for item in problems if "插件" in item]
+    assert plugin_problems == [], "干净克隆不应缺插件随包资源（T20）：%s" % plugin_problems
 
 
 def test_stage_copy_ships_readme_image_only(tmp_path):
@@ -136,6 +150,10 @@ def test_stage_copy_ships_readme_image_only(tmp_path):
     assert (stage / "docs" / "使用说明.md").is_file(), "使用说明未复制"
     assert (stage / README_IMAGE_RELATIVE).is_file(), "README 首图未随包复制"
     assert (stage / "README.md").is_file(), "README 未复制"
+    # T20 插件随包资源：wotmod 复制到 plugin/dist/，安装说明同时复制到 plugin/ 根与 docs/。
+    assert (stage / FAKE_WOTMOD_RELATIVE).is_file(), "插件 .wotmod 未随包复制"
+    assert (stage / "plugin" / "安装说明-插件.md").is_file(), "插件安装说明未复制到 plugin/ 根"
+    assert (stage / "docs" / "安装说明-插件.md").is_file(), "插件安装说明未复制到 docs/"
     assert not (stage / "docs" / "shots").exists(), "便携包不应包含 docs/shots 目录"
     image_files = [
         path.relative_to(stage).as_posix()
@@ -146,6 +164,37 @@ def test_stage_copy_ships_readme_image_only(tmp_path):
     assert all(
         name.startswith("docs/images/") for name in image_files
     ), "便携包只允许 docs/images 下图片，实际：%s" % image_files
+
+
+def test_missing_plugin_wotmod_raises_build_error(tmp_path):
+    """T20 插件资源硬校验：plugin/dist 没有 .wotmod 时组装必须 BuildError（不得静默生成残缺包）。"""
+    module = load_build_portable()
+    root = tmp_path / "fake_without_wotmod"
+    _make_fake_project(root, with_shots=False)
+    for wotmod in (root / "plugin" / "dist").glob("*.wotmod"):
+        wotmod.unlink()
+    cfg = module.BuildConfig(project_root=root)
+    cfg.resolve_paths()
+    stage = tmp_path / "stage"
+    with pytest.raises(module.BuildError) as info:
+        module.copy_source_tree(cfg, stage)
+    message = str(info.value)
+    assert "plugin/dist" in message and ".wotmod" in message, message
+    assert not (stage / "plugin").exists(), "缺 .wotmod 时不应产出任何 plugin/ 目录"
+
+
+def test_check_environment_reports_missing_plugin_resources(tmp_path):
+    """环境检查（硬校验前置提示）：缺 .wotmod 与缺安装说明都要报出，不能静默跳过。"""
+    module = load_build_portable()
+    root = tmp_path / "fake_without_plugin"
+    _make_fake_project(root, with_shots=False)
+    shutil.rmtree(root / "plugin")  # 整个插件随包资源缺失
+    cfg = module.BuildConfig(project_root=root)
+    cfg.resolve_paths()
+    problems = module.check_environment(cfg)
+    text = "\n".join(problems)
+    assert "缺少对局中插件安装包" in text, problems
+    assert "缺少插件安装说明" in text, problems
 
 
 def test_qa_scripts_excluded_from_src_copy(tmp_path):

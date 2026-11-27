@@ -4,6 +4,7 @@
 字段契约（对齐计划文档 §6.3 / §6.5 / §6.9，后续模块只读取、不改字段名）：
 - 录像：``ReplayInfo``（索引轻量行）/ ``ReplayDetail``（完整解析）/ ``ReplayPlayer``（参战玩家）
 - 名单：``BanRecord``（一行 = 一条封禁记录；去重键 batch_day + nickname + reason + duration）
+- 名单检索：``BanPlayerHit``（一个昵称分组的展示结构）/ ``BanSearchResult``（检索结果 + 分页/截断信息）
 - 匹配：``MatchedPlayer``（单局玩家 + 归集后的封禁记录 + 匹配档位 + 黄/红）
 - 战绩：``BattleStats`` / ``BattlePlayerStats``（当局 battledetail）、``PlayerStats``（综合战绩点查）
 - 更新：``UpdateResult``（更新名单结果，供界面展示）
@@ -30,6 +31,32 @@ MATCH_TYPE_NONE = "none"
 LEVEL_RED = "red"
 LEVEL_YELLOW = "yellow"
 LEVEL_NONE = "none"
+
+# 名单检索：关键词类型（纯数字且长度合理按账号 ID 查，否则按昵称三级匹配）。
+BAN_SEARCH_KEYWORD_NICKNAME = "nickname"
+BAN_SEARCH_KEYWORD_ID = "id"
+
+# 名单检索：匹配方式（BanPlayerHit.match_mode / BanSearchResult.match_mode）。
+BAN_SEARCH_MODE_ID = "id"
+BAN_SEARCH_MODE_EXACT = "exact"
+BAN_SEARCH_MODE_PREFIX = "prefix"
+BAN_SEARCH_MODE_CONTAINS = "contains"
+BAN_SEARCH_MODE_NONE = "none"
+BAN_SEARCH_MODE_LABELS = {
+    BAN_SEARCH_MODE_ID: "账号 ID 精确命中",
+    BAN_SEARCH_MODE_EXACT: "昵称完全匹配",
+    BAN_SEARCH_MODE_PREFIX: "昵称前缀匹配",
+    BAN_SEARCH_MODE_CONTAINS: "昵称包含匹配",
+    BAN_SEARCH_MODE_NONE: "无匹配",
+}
+
+# 封禁时长归一化后的标准值：所有「永久」写法（含 GBK/UTF-8 混读乱码变体）都归为它。
+DURATION_PERMANENT = "永久"
+
+# 名单检索分页 / 关键词上限（数据层与 UI 共用同一份契约值，避免两边漂移）。
+BAN_SEARCH_DEFAULT_LIMIT = 50
+BAN_SEARCH_MAX_LIMIT = 200
+BAN_SEARCH_MAX_KEYWORD_LEN = 64
 
 # 录像解析状态。
 PARSE_STATUS_OK = "ok"
@@ -145,6 +172,81 @@ class BanRecord:
     fetched_at: Optional[str] = None
     credibility: Optional[str] = None
     id: Optional[int] = None
+
+
+@dataclass
+class BanPlayerHit:
+    """名单检索结果里的一名玩家 / 一个昵称分组（展示便利：同一昵称的多条记录归为一行）。
+
+    字段契约（名单检索页直接消费，字段只增不改名）：
+    - ``nickname``：展示昵称 = 该昵称分组**最近一条**封禁记录的昵称；
+    - ``matched_nickname``：命中关键词的那条记录昵称（界面高亮用；无命中记录时同 ``nickname``）；
+    - ``wgid``：账号 ID（库内仅最新一期部分记录有 ID，可能为 None；分组内取首个非空值）；
+    - ``record_count``：该昵称分组的封禁记录条数（不代表「玩家去重」判定）；
+    - ``first_batch_day`` / ``latest_batch_day``：首次 / 最近封禁批次日期（ISO 日期升序比较）；
+    - ``durations``：归一化后的时长集合（去重、永久在前、按天数升序，供展示；不做永久筛选）；
+    - ``aliases``：该分组出现过的其他昵称原始写法（跨批次改名 / 全半角差异）；
+    - ``match_mode``：本次命中的匹配方式（id/exact/prefix/contains）；
+    - ``records``：该昵称分组的封禁记录（``BanRecord``，按 batch_day 降序、同日期 id 降序）。
+    """
+
+    nickname: str = ""
+    matched_nickname: str = ""
+    wgid: Optional[int] = None
+    record_count: int = 0
+    first_batch_day: Optional[str] = None
+    latest_batch_day: Optional[str] = None
+    durations: list = field(default_factory=list)
+    aliases: list = field(default_factory=list)
+    match_mode: str = BAN_SEARCH_MODE_NONE
+    records: list = field(default_factory=list)
+
+    @property
+    def match_mode_label(self) -> str:
+        """匹配方式中文文案（界面直接展示）。"""
+        return BAN_SEARCH_MODE_LABELS.get(self.match_mode, self.match_mode)
+
+
+@dataclass
+class BanSearchResult:
+    """一次名单检索的结果（按昵称分组 + 分页/截断信息，供名单检索页渲染）。
+
+    字段契约：
+    - ``players``：当前页分组（``BanPlayerHit``），排序见 ``store.bans.search_bans``；
+    - ``total_players``：去重后的匹配分组数（不受 limit/offset 影响，用于「共 N 项」）；
+    - ``total_records``：关键词命中的封禁记录总条数；
+    - ``limit`` / ``offset``：生效的分页参数（limit 已按上限收敛）；
+    - ``truncated``：是否还有分组未返回（分页截断或候选记录达到上限）；
+    - ``candidate_capped``：候选记录是否触达上限（关键词过宽，只按最近记录聚合）；
+    - ``elapsed_ms``：本次查询耗时（毫秒，含 SQL 扫描与聚合，供性能展示）；
+    - ``message``：可直接展示的中文提示（空结果 / 截断 / 正常计数）。
+    """
+
+    keyword: str = ""
+    normalized_keyword: str = ""
+    keyword_kind: str = BAN_SEARCH_KEYWORD_NICKNAME
+    match_mode: str = BAN_SEARCH_MODE_NONE
+    players: list = field(default_factory=list)
+    total_players: int = 0
+    total_records: int = 0
+    limit: int = 0
+    offset: int = 0
+    truncated: bool = False
+    candidate_capped: bool = False
+    elapsed_ms: float = 0.0
+    message: str = ""
+    mock: bool = False
+
+    @property
+    def hit_count(self) -> int:
+        """当前页分组数（界面列表行数）。"""
+        return len(self.players or [])
+
+    @property
+    def match_mode_label(self) -> str:
+        """整体匹配方式中文文案。"""
+        return BAN_SEARCH_MODE_LABELS.get(self.match_mode, self.match_mode)
+
 
 
 @dataclass
@@ -267,14 +369,22 @@ class UpdateResult:
 
 def main(argv: list) -> int:
     """自检：构造全部模型各一个实例，验证 dataclass 契约可用（独立运行入口）。"""
-    player = ReplayPlayer(nickname="示例玩家", dbid=7048141181, team=1)
+    player = ReplayPlayer(nickname="示例玩家", dbid=1000000004, team=1)
     detail = ReplayDetail(file_path="example.wotreplay", block_count=2, players=[player])
-    record = BanRecord(batch_day="2026-11-06", nickname="示例玩家", wgid=7048141181)
-    matched = MatchedPlayer(nickname="示例玩家", dbid=7048141181, match_type=MATCH_TYPE_ID,
+    record = BanRecord(batch_day="2026-11-06", nickname="示例玩家", wgid=1000000004)
+    matched = MatchedPlayer(nickname="示例玩家", dbid=1000000004, match_type=MATCH_TYPE_ID,
                             ban_count=1, level=LEVEL_YELLOW, records=[record])
     update = UpdateResult(ok=True, latest_day="2026-11-06")
+    hit = BanPlayerHit(nickname="示例玩家", matched_nickname="示例玩家", wgid=1000000004,
+                       record_count=1, first_batch_day="2026-11-06", latest_batch_day="2026-11-06",
+                       durations=[DURATION_PERMANENT], match_mode=BAN_SEARCH_MODE_EXACT,
+                       records=[record])
+    search = BanSearchResult(keyword="示例玩家", normalized_keyword="示例玩家",
+                             match_mode=BAN_SEARCH_MODE_EXACT, players=[hit],
+                             total_players=1, total_records=1, limit=50, message="命中 1 名玩家")
     print("ReplayDetail: players=%d partial=%s" % (detail.player_count, detail.is_partial))
     print("MatchedPlayer: id_matched=%s hit=%s level=%s" % (matched.is_id_matched, matched.is_hit, matched.level))
+    print("BanSearchResult: players=%d mode=%s hit_count=%d" % (search.total_players, search.match_mode_label, search.hit_count))
     print("UpdateResult: ok=%s latest=%s" % (update.ok, update.latest_day))
     print("[done] models self-check passed")
     return 0

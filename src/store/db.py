@@ -15,6 +15,14 @@ battlelog_anchor —— 盒子战斗日志「页号 → 时间范围」锚点表
 battlelog_cap —— 战斗日志「封顶页」缓存（按昵称）：从该页起盒子返回完全重复的
 同一份数据，记录 cap_page 与覆盖下界时间，后续同账号直接复用、不再探测。
 
+v3 追加（军团档案缓存；幂等迁移，**只增表**，不动前 12 张表与既有 32 万名单）：
+
+clans —— 军团当前快照（``clan_id`` 主键 / tag / name / members_count / fetched_at / raw_json），
+数据来源为官方 WG 国服公开 API（``application_id=demo``）；
+clan_members —— 军团当前成员快照（``clan_id + account_id`` 联合主键 / account_name / role / fetched_at）。
+按需查询（界面主动点「军团档案」才联网）、24h TTL、upsert 幂等；
+见 ``src/fetcher/clan.py`` 与 ``AppService.get_clan_profile``。
+
 约定
 ----
 - 所有时间字段统一存 ISO 8601 字符串（``2026-11-18T15:30:00+08:00``，秒级）。
@@ -41,7 +49,7 @@ except ImportError:  # 直接以脚本方式运行（python src/store/db.py）�
     from src.config import load_config
 
 # 当前 schema 版本；结构变更时 +1 并在 init_schema 里补迁移（只增不改）。
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 META_SCHEMA_VERSION = "schema_version"
 
 EXPECTED_TABLES = (
@@ -51,6 +59,8 @@ EXPECTED_TABLES = (
     "battle_stats",
     "battlelog_anchor",
     "battlelog_cap",
+    "clan_members",
+    "clans",
     "meta",
     "player_stats",
     "players",
@@ -200,6 +210,26 @@ CREATE TABLE IF NOT EXISTS battlelog_cap (
     newest_time TEXT,
     updated_at  TEXT
 );
+
+-- v3：军团档案缓存（官方 WG 公开 API 的当前成员快照；按需查询、24h TTL、只增不改）。
+CREATE TABLE IF NOT EXISTS clans (
+    clan_id       INTEGER PRIMARY KEY,
+    tag           TEXT,
+    name          TEXT,
+    members_count INTEGER,
+    fetched_at    TEXT,
+    raw_json      TEXT
+);
+
+-- v3：军团当前成员快照（同一军团重复写入为覆盖式 upsert，不膨胀）。
+CREATE TABLE IF NOT EXISTS clan_members (
+    clan_id      INTEGER NOT NULL,
+    account_id   INTEGER NOT NULL,
+    account_name TEXT,
+    role         TEXT,
+    fetched_at   TEXT,
+    PRIMARY KEY (clan_id, account_id)
+);
 """
 
 
@@ -243,9 +273,9 @@ def connect(db_path: Optional[Union[str, Path]] = None, ensure_schema: bool = Tr
 def init_schema(conn: sqlite3.Connection) -> int:
     """建表（幂等）并升级 ``meta.schema_version``，返回当前 schema 版本。
 
-    对旧库（如 schema_version=1 的 ``data/wotban.db``）重复执行是安全的：
-    ``CREATE TABLE/INDEX IF NOT EXISTS`` 只补 v2 新表 ``replay_arena_map``，
-    不触碰 bans / replays 等既有表与数据。
+    对旧库重复执行是安全的：``CREATE TABLE/INDEX IF NOT EXISTS`` 只补新表
+    （v2 的 replay_arena_map / battlelog_*，v3 的 clans / clan_members），
+    不触碰 bans / replays 等既有表与数据。**只增不改，绝不 DROP/重建**。
     """
     conn.executescript(SCHEMA_SQL)
     conn.execute("PRAGMA user_version = %d" % SCHEMA_VERSION)
@@ -431,6 +461,131 @@ def set_battlelog_cap(conn: sqlite3.Connection, nickname: Any, cap_page: Any,
         conn.commit()
     except (sqlite3.Error, TypeError, ValueError):  # 缓存写失败不影响主流程
         pass
+
+
+# ---------------------------------------------------------------- 军团档案缓存（v3）
+def get_clan(conn: sqlite3.Connection, clan_id: Any) -> Optional[dict]:
+    """读取军团缓存行（未缓存 / 表缺失 / 参数非法返回 None）。
+
+    返回字段：``clan_id / tag / name / members_count / fetched_at / raw_json``。
+    """
+    safe_id = _to_int_safe(clan_id)
+    if conn is None or safe_id is None:
+        return None
+    try:
+        row = conn.execute(
+            "SELECT clan_id, tag, name, members_count, fetched_at, raw_json "
+            "FROM clans WHERE clan_id = ?", (safe_id,)).fetchone()
+    except sqlite3.Error:  # 旧库尚未迁移：视为未缓存
+        return None
+    if row is None:
+        return None
+    return {
+        "clan_id": int(row["clan_id"]),
+        "tag": row["tag"] or "",
+        "name": row["name"] or "",
+        "members_count": int(row["members_count"] or 0),
+        "fetched_at": row["fetched_at"] or "",
+        "raw_json": row["raw_json"],
+    }
+
+
+def save_clan(conn: sqlite3.Connection, clan_id: Any, tag: Any = None, name: Any = None,
+              members_count: Any = None, fetched_at: Optional[str] = None,
+              raw_json: Optional[str] = None) -> bool:
+    """写入/更新军团缓存（按 clan_id upsert，幂等）；成功返回 True，失败不抛。"""
+    safe_id = _to_int_safe(clan_id)
+    if conn is None or safe_id is None:
+        return False
+    try:
+        conn.execute(
+            "INSERT INTO clans(clan_id, tag, name, members_count, fetched_at, raw_json) "
+            "VALUES(?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(clan_id) DO UPDATE SET tag = excluded.tag, name = excluded.name, "
+            "members_count = excluded.members_count, fetched_at = excluded.fetched_at, "
+            "raw_json = excluded.raw_json",
+            (safe_id, str(tag or ""), str(name or ""), _to_int_safe(members_count),
+             fetched_at or now_iso(), raw_json),
+        )
+        conn.commit()
+        return True
+    except (sqlite3.Error, TypeError, ValueError):  # 缓存写失败不影响主流程
+        return False
+
+
+def get_clan_members(conn: sqlite3.Connection, clan_id: Any) -> list:
+    """读取军团当前成员快照（按 account_id 升序；未缓存 / 表缺失返回空列表）。"""
+    safe_id = _to_int_safe(clan_id)
+    if conn is None or safe_id is None:
+        return []
+    try:
+        rows = conn.execute(
+            "SELECT clan_id, account_id, account_name, role, fetched_at "
+            "FROM clan_members WHERE clan_id = ? ORDER BY account_id ASC", (safe_id,)).fetchall()
+    except sqlite3.Error:
+        return []
+    return [
+        {
+            "clan_id": int(row["clan_id"]),
+            "account_id": int(row["account_id"]),
+            "account_name": row["account_name"] or "",
+            "role": row["role"] or "",
+            "fetched_at": row["fetched_at"] or "",
+        }
+        for row in rows
+    ]
+
+
+def replace_clan_members(conn: sqlite3.Connection, clan_id: Any, members,
+                         fetched_at: Optional[str] = None) -> int:
+    """覆盖式写入军团成员快照（先删该军团旧行再批量插入，重复写入不膨胀/不重复）。
+
+    ``members``：可迭代项，元素为 dict（含 ``account_id`` / ``account_name`` / ``role``）
+    或 ``(account_id, account_name, role)`` 元组。返回实际写入行数；失败不抛（返回 0）。
+    """
+    safe_id = _to_int_safe(clan_id)
+    if conn is None or safe_id is None:
+        return 0
+    stamp = fetched_at or now_iso()
+    payload = []
+    for item in members or []:
+        if isinstance(item, dict):
+            account_id = _to_int_safe(item.get("account_id"))
+            account_name = item.get("account_name") or ""
+            role = item.get("role") or ""
+        elif isinstance(item, (tuple, list)) and len(item) >= 3:
+            account_id = _to_int_safe(item[0])
+            account_name = item[1] or ""
+            role = item[2] or ""
+        else:
+            continue
+        if account_id is None:
+            continue
+        payload.append((safe_id, int(account_id), str(account_name), str(role), stamp))
+    try:
+        conn.execute("DELETE FROM clan_members WHERE clan_id = ?", (safe_id,))
+        if payload:
+            conn.executemany(
+                "INSERT OR REPLACE INTO clan_members(clan_id, account_id, account_name, role, "
+                "fetched_at) VALUES(?, ?, ?, ?, ?)", payload)
+        conn.commit()
+        return len(payload)
+    except (sqlite3.Error, TypeError, ValueError):  # 缓存写失败不影响主流程
+        return 0
+
+
+def clan_cache_summary(conn: sqlite3.Connection) -> dict:
+    """军团缓存行数统计（自检/对账用；表缺失返回 0）。"""
+    summary = {"clans": 0, "clan_members": 0}
+    if conn is None:
+        return summary
+    for table in ("clans", "clan_members"):
+        try:
+            summary[table] = int(conn.execute(
+                "SELECT COUNT(*) AS n FROM %s" % table).fetchone()["n"] or 0)
+        except sqlite3.Error:
+            summary[table] = 0
+    return summary
 
 
 def list_tables(conn: sqlite3.Connection) -> list:

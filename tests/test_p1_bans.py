@@ -93,7 +93,9 @@ def test_source_traceability(imported):
         "SELECT source_url, raw_sheet FROM bans WHERE source_type = 'xlsx' "
         "AND source_url LIKE '%/news/announcement/%' LIMIT 1").fetchone()
     assert xlsx_row is not None and xlsx_row["raw_sheet"]
-    row = bans.query_bans(conn, wgid=7053765071)[0]
+    # 最新一期带 wgid 的合并行（账号 ID 属真实玩家，不在仓库写死；运行期从真实归档现查）
+    latest = bans.query_bans(conn, batch_day="2026-11-06", limit=100000)
+    row = next(item for item in latest if item.wgid is not None)
     assert row.batch_day == "2026-11-06"
     assert "wstop/down" in (row.source_url or "")
 
@@ -130,7 +132,12 @@ def test_load_ban_index_and_lookup(imported):
     assert index.total_records == DB_ROWS
     assert index.wgid_records == WGID_ROWS
     assert index.latest_day == "2026-11-06"
-    match_type, records = index.lookup(7053765071, "RE_7053765071")
+    # ID 档查询：账号 ID 属真实玩家，运行期从真实归档取一条带 wgid 的记录现查（不写入仓库）
+    probe = conn.execute(
+        "SELECT wgid, nickname FROM bans WHERE wgid IS NOT NULL "
+        "ORDER BY batch_day DESC, id DESC LIMIT 1").fetchone()
+    assert probe is not None
+    match_type, records = index.lookup(probe["wgid"], probe["nickname"])
     assert match_type == MATCH_TYPE_ID and records and records[0].batch_day == "2026-11-06"
     match_type, records = index.lookup(None, "夕阳落满山头")
     assert match_type == MATCH_TYPE_NICKNAME and records
@@ -141,7 +148,11 @@ def test_load_ban_index_and_lookup(imported):
 def test_query_bans_sorted_desc(imported):
     """查询按封禁日期降序；昵称查询走清洗后等值。"""
     conn, _ = imported
-    rows = bans.query_bans(conn, nickname="RE_7053765071")
+    probe = conn.execute(
+        "SELECT nickname FROM bans WHERE wgid IS NOT NULL "
+        "ORDER BY batch_day DESC, id DESC LIMIT 1").fetchone()
+    assert probe is not None
+    rows = bans.query_bans(conn, nickname=probe["nickname"])
     assert rows, "该昵称应至少命中 1 条"
     days = [row.batch_day for row in rows]
     assert days == sorted(days, reverse=True)

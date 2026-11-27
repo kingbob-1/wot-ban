@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<root>
+	<id>com.wotban.bridge</id>
+	<version>0.1.1</version>
+	<name>wotban 对局封禁标识桥接（原型）</name>
+	<description><![CDATA[Phase 0 原型：只读本局名册（昵称/账号ID/队伍/车型/军团）并通过 127.0.0.1 回环 socket 发给本机桥接服务，由外部悬浮窗展示官方公开封禁记录。不读内存、不注入、不修改战斗、不模拟输入。]]></description>
+</root>

@@ -33,13 +33,24 @@ partial（中途退出）录像
 - 不调用任何需登录接口（登录/月卡/refreshCombat）。
 - 一个 ``BoxClient`` 实例请单线程使用（内部 SQLite 连接默认同线程）。
 
+网络异常诊断（2026-11-27 加固；不改失败降级 / 熔断 / 限流语义）
+--------------------------------------------------------------
+- 请求异常用 :mod:`src.fetcher.net_errors` 分类（DNS 解析失败 / 代理 / 超时 / TLS /
+  连接重置 / HTTP 风控 / 其它）：``last_error`` 带中文分类结论，诊断字段
+  （host / 异常类 / errno / 系统代理环境是否存在等）写 ``log\\wot-ban.log``，
+  **代理 URL 里的账号密码一律打码**；
+- **仅代理类错误**且目标为国内盒子域名时，允许**一次** ``session.trust_env=False``
+  直连回退：回退响应仍是 403/412/429/503 时照旧立即停（不绕过风控）；回退成功则本实例
+  后续请求走直连；回退同样受 ``_rate_limit``（≥2s）约束；
+- 失败仍**不抛异常**、重试 1 次、连续失败熔断冷却、180 天 guard 等既有语义全部不变。
+
 独立运行（实测取证）
 --------------------
 ::
 
-    python src/stats/box_client.py --arena-id 2315991864109994844 --pn kingbob_ \\
+    python src/stats/box_client.py --arena-id 2315991864109994844 --pn 测试玩家 \\
         --battle-time 2026-11-15T00:58:00 --raw-out data/evidence/raw.jsonp
-    python src/stats/box_client.py --index-pid 7048141181 --out data/evidence/index.json
+    python src/stats/box_client.py --index-pid 1000000004 --out data/evidence/index.json
 """
 from __future__ import annotations
 
@@ -65,11 +76,13 @@ except ImportError:  # pragma: no cover - 共享 runtime 已装 requests
 try:
     from .. import models
     from ..config import Config, load_config
+    from ..fetcher import net_errors
     from ..store import db
 except ImportError:  # 直接以脚本方式运行（python src/stats/box_client.py）时的兜底
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     from src import models
     from src.config import load_config
+    from src.fetcher import net_errors
     from src.store import db
 
 NOT_FOUND_MARK = "没有找到您搜索的玩家"
@@ -91,7 +104,7 @@ TOTAL_BATTLES_RE = re.compile(r'<p class="total">总\s*(\d+)</p>')
 UPDATE_TIME_RE = re.compile(r"更新时间：([\d\-: ]+)")
 AVG_DAMAGE_RE = re.compile(
     r'<li><p class="title">杀伤</p><p class="num">([\d.\-]+)</p>')
-# 盒子「战斗日志」页条目（每页 5 条；实测结构见 research\\wot-ban\\box\\raw\\battlelog_kingbob_.html）：
+# 盒子「战斗日志」页条目（每页 5 条；实测结构见 research\\wot-ban\\box\\raw\\battlelog_测试玩家.html）：
 #   <li class="log-list" arena-id="10974034077980049" arena-win=2 >
 #     <img class="list-img" src="//.../app/japan-j20_type_2605.jpg?v=...">
 #     <span class="state even">平局 14v6</span>
@@ -110,7 +123,10 @@ BATTLELOG_COMBAT_RE = re.compile(
 BATTLELOG_SCORE_RE = re.compile(r"(\d+)\s*v\s*(\d+)", re.I)
 # 战斗日志时间文案：``11-15 01:08``（MM-DD HH:MM，无年份）。
 BATTLELOG_TIME_TEXT_RE = re.compile(r"^(\d{1,2})-(\d{1,2})\s+(\d{1,2}):(\d{2})$")
+# 既有单测按 ``src.stats.box_client`` 校验冷却中文日志，模块 LOGGER 名称保持不变。
 LOGGER = logging.getLogger(__name__)
+# 网络诊断日志单独走项目 ``wotban`` logger（保证诊断字段落 log\\wot-ban.log）。
+DIAG_LOGGER = net_errors.get_diag_logger("stats.box_client")
 
 
 class _CircuitBreaker:
@@ -288,7 +304,8 @@ class BoxClient:
                  session: Any = None, sleep: Any = time.sleep,
                  retry_times: int = DEFAULT_RETRY_TIMES,
                  cooldown_threshold: int = COOLDOWN_FAILURE_THRESHOLD,
-                 cooldown_seconds: float = COOLDOWN_SECONDS) -> None:
+                 cooldown_seconds: float = COOLDOWN_SECONDS,
+                 direct_fallback: bool = True) -> None:
         self.config = config or load_config()
         self.session = session if session is not None else self._make_session()
         self._sleep = sleep
@@ -304,6 +321,11 @@ class BoxClient:
         self.last_error: Optional[str] = None
         self.last_raw_text: Optional[str] = None
         self.last_url: Optional[str] = None
+        # 网络异常诊断（2026-11-27）：最近一次分类结论 / 代理类失败的一次直连回退
+        self.last_diagnosis = None
+        self.direct_fallback_enabled = bool(direct_fallback)
+        self.direct_fallback_attempts = 0   # 本实例已用掉的直连回退次数（上限 1）
+        self.direct_mode = False            # 回退成功后本实例后续请求直连（trust_env=False）
         # partial 录像 battleLog 匹配：本次实际翻页数 / 命中的条目（验收日志用）
         self.battlelog_pages_fetched = 0
         self.last_battlelog_entry: Optional[dict] = None
@@ -342,11 +364,76 @@ class BoxClient:
                     self._sleep(wait)
             self._last_request_ts = time.monotonic()
 
+    # ------------------------------------------------------------ 代理直连回退
+    def _box_domains(self) -> tuple:
+        """盒子接口域名后缀（直连回退只对国内盒子域名生效）。"""
+        domains = []
+        for attr in ("box_base_url", "box_index_url_template", "box_index_pid_url_template",
+                     "box_battlelog_url_template", "box_battledetail_url_template"):
+            host = net_errors.host_from_url(getattr(self.config, attr, "") or "")
+            if not host:
+                continue
+            parts = host.split(".")
+            domains.append(".".join(parts[-2:]) if len(parts) >= 2 else host)
+        return tuple(sorted(set(domains))) or ("ouj.com",)
+
+    def _should_direct_fallback(self, diagnosis, url: str) -> bool:
+        """是否允许本次「代理类失败 → 一次直连回退」（严格三个条件）。"""
+        if not self.direct_fallback_enabled or self.direct_mode:
+            return False
+        if self.direct_fallback_attempts >= 1:
+            return False
+        if diagnosis is None or not getattr(diagnosis, "is_proxy_related", False):
+            return False
+        return net_errors.is_host_in_domains(url or self.last_url or "", self._box_domains())
+
+    def _direct_fallback_request(self, url: str, interval: Optional[float], proxy_diagnosis):
+        """代理类失败后的一次直连回退：``(response, None)`` 成功 / ``(None, diagnosis)`` 也失败。
+
+        - 仅 ``session.trust_env=False`` 这一次请求（成功则本实例后续保持直连）；
+        - 回退请求同样走 ``_rate_limit``（≥2s），不绕过限流；
+        - **不在本方法登记熔断**：一次逻辑请求只登记一次失败，避免熔断计数翻倍；
+        - 回退响应若是 403/412/429/503，仍由调用方按风控码立即停（不重试、不绕过）。
+        """
+        previous = getattr(self.session, "trust_env", True)
+        self.session.trust_env = False
+        self.direct_fallback_attempts += 1
+        self._rate_limit(interval)
+        try:
+            self.request_count += 1
+            response = self.session.get(url, timeout=self.config.http_timeout_s)
+        except Exception as exc:  # noqa: BLE001 - 回退失败同样降级，不向 UI 抛
+            self.session.trust_env = previous
+            diagnosis = net_errors.classify_exception(
+                exc, url=url, risk_status_codes=self.config.abort_status_codes)
+            self.last_diagnosis = diagnosis
+            net_errors.log_diagnosis(DIAG_LOGGER, diagnosis, context="盒子接口直连回退仍失败")
+            return None, diagnosis
+        self.direct_mode = True
+        DIAG_LOGGER.warning(
+            "检测到代理类错误（%s），已放弃代理改用直连并成功：host=%s；"
+            "本实例后续请求均走直连（仍受 ≥2s 限流与 403 立即中止约束）",
+            getattr(proxy_diagnosis, "label", "代理连接失败"),
+            net_errors.host_from_url(url))
+        return response, None
+
+    def _http_status_error_text(self, status: int) -> str:
+        """非 200 响应的分类化错误文案（风控码保持 ``HTTP 403`` 前缀，兼容既有契约）。"""
+        if status in tuple(self.config.abort_status_codes):
+            return "HTTP %s（风控状态码，已立即停止请求；不重试、不绕过）" % status
+        if 400 <= int(status) < 500:
+            return "HTTP %s（请求被拒绝，稍后再试）" % status
+        return "HTTP %s（对方服务异常，可稍后重试）" % status
+
     def _http_get_once(self, url: str, interval: Optional[float] = None) -> Optional[str]:
         """单次 GET；返回文本（HTTP 200）或 None（异常/非 200 均不抛）。
 
         403/412/429/503 与网络异常会计入「连续失败」；连续达到阈值即触发熔断冷却。
         ``interval`` 可覆盖本次请求的限流间隔（battleLog 深翻页要求 ≥3 s）。
+
+        网络异常先分类（DNS/代理/超时/TLS/连接），诊断字段写日志（凭据已打码）；
+        **只有代理类错误**且目标是国内盒子域名时，才允许一次 ``trust_env=False`` 直连
+        回退（不绕过风控码：回退响应仍是 403 时照旧立即停）。
         """
         self._rate_limit(interval)
         self.last_url = url
@@ -354,12 +441,24 @@ class BoxClient:
             self.request_count += 1
             response = self.session.get(url, timeout=self.config.http_timeout_s)
         except Exception as exc:  # noqa: BLE001 - 网络异常一律降级，不向 UI 抛
-            self.last_error = "request failed: %s" % exc
-            self._register_failure("network: %s" % exc)
-            return None
+            diagnosis = net_errors.classify_exception(
+                exc, url=url, risk_status_codes=self.config.abort_status_codes)
+            self.last_diagnosis = diagnosis
+            net_errors.log_diagnosis(DIAG_LOGGER, diagnosis, context="盒子接口请求失败")
+            response = None
+            if self._should_direct_fallback(diagnosis, url):
+                response, fallback_diagnosis = self._direct_fallback_request(
+                    url, interval, diagnosis)
+                if fallback_diagnosis is not None:
+                    diagnosis = fallback_diagnosis
+            if response is None:
+                self.last_error = diagnosis.short_text()
+                self._register_failure("network/%s: %s"
+                                       % (diagnosis.kind, diagnosis.exception_brief))
+                return None
         status = getattr(response, "status_code", 0)
         if status != 200:
-            self.last_error = "HTTP %s" % status
+            self.last_error = self._http_status_error_text(status)
             if status in tuple(self.config.abort_status_codes):
                 self._register_failure("HTTP %s" % status)
             return None

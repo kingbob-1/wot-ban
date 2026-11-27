@@ -37,7 +37,7 @@ ACTION_NOW = datetime(2026, 11, 18, 12, 0, 0).astimezone()
 
 
 # ---------------------------------------------------------------- 伪造件
-def _write_replay(path: Path, account_id: int = 7048141181, account_name: str = "kingbob_",
+def _write_replay(path: Path, account_id: int = 1000000004, account_name: str = "测试玩家",
                   battle_time: str = "2026-11-15T01:08:00", block_count: int = 1) -> Path:
     """写一个最小可用 .wotreplay：8 字节头 + N 个「uint32 长度 + UTF-8 JSON」块。
 
@@ -75,8 +75,8 @@ def _make_install(root: Path, name: str = "World_of_Tanks_CN", replay_count: int
         base_time = ACTION_NOW.timestamp() - newest_hours_ago * 3600
         for index in range(replay_count):
             path = _write_replay(replays / ("20261115_01%02d_map.wotreplay" % index),
-                                 account_id=7048141181 - index,
-                                 account_name="kingbob_" if index == 0 else "alt_%d" % index)
+                                 account_id=1000000004 - index,
+                                 account_name="测试玩家" if index == 0 else "alt_%d" % index)
             stamp = base_time - index * 3600
             path.touch()
             import os
@@ -145,8 +145,8 @@ def test_detect_my_account_reads_newest_partial(tmp_path):
     """最新录像（partial，block_count=1）meta 的 playerID/playerName 即我的账号。"""
     replays = tmp_path / "replays"
     old = _write_replay(replays / "old.wotreplay", account_id=111, account_name="old_player")
-    newest = _write_replay(replays / "newest.wotreplay", account_id=7048141181,
-                           account_name="kingbob_", battle_time="2026-11-15T01:08:00")
+    newest = _write_replay(replays / "newest.wotreplay", account_id=1000000004,
+                           account_name="测试玩家", battle_time="2026-11-15T01:08:00")
     old.touch()
     newest.touch()
     import os
@@ -156,8 +156,8 @@ def test_detect_my_account_reads_newest_partial(tmp_path):
     os.utime(newest, (now_stamp, now_stamp))
     account = detect.detect_my_account(replays)
     assert account is not None
-    assert account["account_id"] == 7048141181
-    assert account["account_name"] == "kingbob_"
+    assert account["account_id"] == 1000000004
+    assert account["account_name"] == "测试玩家"
     assert account["battle_time"] == "2026-11-15T01:08:00"
     assert account["replay_path"].endswith("newest.wotreplay")
 
@@ -166,7 +166,7 @@ def test_detect_my_account_skips_broken_newest(tmp_path):
     """最新文件损坏时跳过，继续读次新的有效录像。"""
     replays = tmp_path / "replays"
     replays.mkdir(parents=True)
-    valid = _write_replay(replays / "valid.wotreplay", account_id=7048141181, account_name="kingbob_")
+    valid = _write_replay(replays / "valid.wotreplay", account_id=1000000004, account_name="测试玩家")
     broken = replays / "broken.wotreplay"
     broken.write_bytes(b"not a replay")
     import os
@@ -175,7 +175,7 @@ def test_detect_my_account_skips_broken_newest(tmp_path):
     os.utime(valid, (now_stamp - 60, now_stamp - 60))
     os.utime(broken, (now_stamp, now_stamp))
     account = detect.detect_my_account(replays)
-    assert account is not None and account["account_id"] == 7048141181
+    assert account is not None and account["account_id"] == 1000000004
 
 
 def test_detect_my_account_none(tmp_path):
@@ -195,15 +195,15 @@ def test_detect_my_account_none(tmp_path):
 def test_detect_environment_with_registry(tmp_path):
     """detect_environment：注册表选出游戏目录 + 从最新录像读账号。"""
     install = _make_install(tmp_path, replay_count=2)
-    _write_replay(install / "replays" / "newest.wotreplay", account_id=7048141181,
-                  account_name="kingbob_")
+    _write_replay(install / "replays" / "newest.wotreplay", account_id=1000000004,
+                  account_name="测试玩家")
     env = detect.detect_environment(
         registry=_registry([{"display_name": "坦克世界", "install_location": str(install),
                              "source": "卸载注册表"}]), scan_drives=False)
     assert env.detected is True
     assert Path(env.game_dir) == install.resolve()
     assert Path(env.replay_dir) == (install / "replays").resolve()
-    assert env.account_id == 7048141181 and env.account_name == "kingbob_"
+    assert env.account_id == 1000000004 and env.account_name == "测试玩家"
     assert env.game_dir_source == "卸载注册表"
     assert "最新录像 meta" in env.account_source
     assert env.message
@@ -276,7 +276,7 @@ def test_load_config_auto_fills_by_detection(tmp_path, monkeypatch):
     install = _make_install(tmp_path, replay_count=1)
     fake_env = detect.DetectedEnvironment(
         game_dir=str(install), replay_dir=str(install / "replays"),
-        account_id=7048141181, account_name="kingbob_", game_dir_source="卸载注册表",
+        account_id=1000000004, account_name="测试玩家", game_dir_source="卸载注册表",
         account_source="最新录像 meta（x.wotreplay）", detected=True)
     monkeypatch.setattr(detect, "detect_environment", lambda *args, **kwargs: fake_env)
     from src import config as config_module
