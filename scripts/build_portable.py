@@ -9,9 +9,10 @@
 4. 解压到构建目录；
 5. 向便携解释器安装运行期依赖 PySide6 / requests / openpyxl（默认清华镜像，可配代理）；
 6. 组装便携包目录：复制源码（排除缓存/编译产物与本地 QA 脚本）+ docs/images 首图 +
-   薄启动器 exe/图标/启动器文档 + 生成便携版 run.bat + 许可证/说明；
+   薄启动器 exe/图标/启动器文档 + 随包插件发行目录 plugin_dist/ + 生成便携版 run.bat +
+   许可证/说明；
 7. 自检：便携解释器 import PySide6/requests/openpyxl 与 ``src.stats.box_client``、
-   跑 src/main.py --version；
+   跑 src/main.py --version；校验包内 plugin_dist/（index.json 登记的文件存在且 sha256 一致）；
 8. 清理自检运行产生的 ``src/**/__pycache__``、``*.pyc`` 后打包 zip 并输出大小与 sha256。
 
 说明
@@ -21,6 +22,13 @@
   两者缺失会让新用户「盒子战绩全链路失效 / xlsx 导入不可用」，故随包安装并在自检中验证；
 - 包内 README 首图相对链接为 ``docs/images/v1.0-main.jpg``，组装时复制 ``docs/images/``；
   ``docs/shots/`` 是本地 gitignored 截图目录（含玩家昵称/账号 ID），仍严禁入包；
+- 插件随包资产**以 ``plugin_dist/`` 为源**（``index.json`` + ``README.md`` + ``.wotmod``）：
+  工具内「安装插件」优先用本地文件，缺失时按 index.json 记录的远端 raw 地址拉取；
+  ``plugin/dist`` 只是本地插件构建产物（已被 .gitignore 排除），本脚本**不得要求它存在**，
+  干净克隆只需仓库内已入库的 ``plugin_dist/`` 即可通过检查；
+- 兼容旧包内路径：仍会把 ``plugin_dist`` 的 wotmod 复制一份到包内 ``plugin/dist/``，
+  并把 ``plugin/docs/安装说明-插件.md`` 复制到包内 ``plugin/`` 与 ``docs/``
+  （旧 README 引用这些路径；复制来源是 plugin_dist，不依赖 plugin/dist 存在）；
 - ``--dry-run`` 只做参数解析、源码检查与步骤预览，不下载、不安装、不写盘；
 - 默认不执行任何网络请求；只有实际构建（非 dry-run）或显式 ``--check-url`` 时才联网。
 
@@ -35,6 +43,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import platform
 import shutil
@@ -70,9 +79,13 @@ LOCAL_QA_SCRIPTS = ("screenshot.py", "screenshot_real.py", "run_qa_guarded.py")
 # 复制源码树时的排除规则：Python 缓存/编译产物 + 本地 QA 脚本
 SOURCE_IGNORE_PATTERNS = ("__pycache__", "*.pyc", "*.pyo", "*.pyd", ".pytest_cache") + LOCAL_QA_SCRIPTS
 
-# 对局中插件的随包资源（INT1）：plugin/dist/*.wotmod 是用户唯一需要手动复制的文件；
-# 安装说明随包附上，读 README 即可知道「复制 .wotmod + 打开工具」两步。
+# 对局中插件的随包资产：plugin_dist/ 是发行源（index.json + README + wotmod）。
+# 工具「安装插件」优先用本地文件，缺失时按 index.json 记录的远端地址拉取；
+# plugin/dist 只是本地构建产物（.gitignore 排除），本脚本不得要求它存在。
 PLUGIN_DIR_NAME = "plugin"
+PLUGIN_DIST_DIR_NAME = "plugin_dist"
+PLUGIN_INDEX_FILE_NAME = "index.json"
+PLUGIN_DIST_README = "README.md"
 PLUGIN_INSTALL_DOC = Path("docs") / "安装说明-插件.md"
 
 # 便携包运行期依赖（PySide6 版本由 BuildConfig.pyside_version 决定）：
@@ -181,6 +194,8 @@ def print_header(cfg: BuildConfig) -> None:
     print("CPython    : %s（python-build-standalone %s）" % (cfg.python_version, cfg.python_tag))
     print("运行期依赖 : %s" % ", ".join(runtime_package_specs(cfg)))
     print("自带图片   : docs/images/（README 首图；docs/shots 仍不入包）")
+    print("插件资产   : %s/（index.json + README.md + .wotmod；工具内「安装插件」自动复制）"
+          % PLUGIN_DIST_DIR_NAME)
     print("输出目录   : %s" % cfg.output_dir)
     print("构建目录   : %s" % cfg.work_dir)
     print("模式       : %s" % ("DRY-RUN（只预览，不下载不打包）" if cfg.dry_run else "实际构建"))
@@ -212,9 +227,13 @@ def print_plan(cfg: BuildConfig, state: BuildState, problems: list) -> None:
           % ", ".join(runtime_package_specs(cfg)))
     print("随包图片     : docs/images/（README 首图；docs/shots 本地截图仍不入包）")
     plugin_assets = collect_plugin_assets(cfg)
-    print("对局中插件   : %s（复制到游戏 mods\\<版本>\\ 后打开工具即自动监听）"
-          % (", ".join(path.name for path in plugin_assets["wotmods"]) or "缺少 plugin/dist/*.wotmod"))
-    print("插件说明     : plugin/%s" % PLUGIN_INSTALL_DOC.as_posix())
+    print("对局中插件   : %s（随包目录 %s/，工具内「安装插件」自动复制到游戏 mods\\<版本>\\）"
+          % (", ".join(path.name for path in plugin_assets["wotmods"])
+             or "缺少 %s/*.wotmod" % PLUGIN_DIST_DIR_NAME, PLUGIN_DIST_DIR_NAME))
+    print("插件发行索引 : %s（sha256 校验；本地缺失时按记录从远端拉取）"
+          % plugin_assets["index_file"].as_posix())
+    print("插件说明     : plugin/%s + %s/%s"
+          % (PLUGIN_INSTALL_DOC.as_posix(), PLUGIN_DIST_DIR_NAME, PLUGIN_DIST_README))
     print("压缩前清理   : src/**/__pycache__、*.pyc、*.pyo 与 .pytest_cache 不进入 zip")
     print("")
     if problems:
@@ -251,34 +270,92 @@ def collect_source_files(cfg: BuildConfig) -> dict:
     }
 
 
-def select_release_wotmod(wotmods: list) -> list:
-    """白名单：只随包分发**最新一个** .wotmod（旧版本只留本地，避免用户装错）。
-
-    文件名约定：``wotban_bridge_<插件版本>_<游戏版本>.wotmod``；按插件版本号排序取最大。
-    """
-    import re
-
-    best = None
-    best_key = None
-    for path in wotmods:
-        match = re.search(r"_(\d+\.\d+\.\d+)_", Path(path).name)
-        key = tuple(int(part) for part in match.group(1).split(".")) if match else (0, 0, 0)
-        if best_key is None or key > best_key:
-            best, best_key = path, key
-    return [best] if best is not None else []
-
-
 def collect_plugin_assets(cfg: BuildConfig) -> dict:
-    """插件随包资源：``plugin/dist`` 下**最新** .wotmod + 安装说明（白名单，不乱塞）。"""
-    plugin_dir = Path(cfg.project_root) / PLUGIN_DIR_NAME
-    dist_dir = plugin_dir / "dist"
+    """插件随包资源：以项目根 ``plugin_dist/`` 为源（wotmod + index.json + README + 安装说明）。
+
+    ``plugin/dist`` 是本地插件构建产物、已被 .gitignore 排除，本函数**不读取它**：
+    干净克隆只要仓库内已入库的 ``plugin_dist/`` 即可通过检查与构建。
+    """
+    root = Path(cfg.project_root)
+    dist_dir = root / PLUGIN_DIST_DIR_NAME
     wotmods = sorted(dist_dir.glob("*.wotmod")) if dist_dir.is_dir() else []
     return {
-        "plugin_dir": plugin_dir,
-        "wotmods": select_release_wotmod(wotmods),
-        "all_wotmods": wotmods,
-        "install_doc": plugin_dir / PLUGIN_INSTALL_DOC,
+        "dist_dir": dist_dir,
+        "wotmods": wotmods,
+        "index_file": dist_dir / PLUGIN_INDEX_FILE_NAME,
+        "readme": dist_dir / PLUGIN_DIST_README,
+        "install_doc": root / PLUGIN_DIR_NAME / PLUGIN_INSTALL_DOC,
+        "legacy_plugin_dir": root / PLUGIN_DIR_NAME,
     }
+
+
+def load_plugin_dist_index(dist_dir) -> tuple:
+    """读取并结构校验 ``plugin_dist/index.json``，返回 ``(index_dict, error)``。"""
+    index_path = Path(dist_dir) / PLUGIN_INDEX_FILE_NAME
+    if not index_path.is_file():
+        return None, "缺少插件发行索引：%s" % index_path
+    try:
+        payload = json.loads(index_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        return None, "插件发行索引不是合法 JSON：%s（%s）" % (index_path, exc)
+    if not isinstance(payload, dict):
+        return None, "插件发行索引格式错误（顶层必须是 JSON 对象）：%s" % index_path
+    if payload.get("schema") != 1:
+        return None, "插件发行索引 schema 不支持：%r（期望 1）：%s" % (
+            payload.get("schema"), index_path)
+    plugins = payload.get("plugins")
+    if not isinstance(plugins, list) or not plugins:
+        return None, "插件发行索引 plugins 为空：%s" % index_path
+    return payload, ""
+
+
+def collect_plugin_dist_problems(dist_dir) -> list:
+    """校验 plugin_dist（目录 / wotmod / index.json / README / 索引-文件哈希），返回问题列表。"""
+    dist = Path(dist_dir)
+    problems = []
+    if not dist.is_dir():
+        return ["缺少对局中插件发行目录：%s（应含 %s + %s + .wotmod）"
+                % (dist, PLUGIN_INDEX_FILE_NAME, PLUGIN_DIST_README)]
+    wotmods = sorted(dist.glob("*.wotmod"))
+    if not wotmods:
+        problems.append("缺少对局中插件安装包：%s 下没有 .wotmod"
+                        "（先运行 scripts/sync_plugin_dist.py 生成发行目录）" % dist)
+    readme = dist / PLUGIN_DIST_README
+    if not readme.is_file():
+        problems.append("缺少插件发行说明：%s" % readme)
+    index, index_error = load_plugin_dist_index(dist)
+    if index_error:
+        problems.append(index_error)
+        return problems
+    indexed = set()
+    for entry in index.get("plugins") or []:
+        if not isinstance(entry, dict):
+            problems.append("插件发行索引存在非对象条目：%r" % (entry,))
+            continue
+        file_name = str(entry.get("file") or "")
+        indexed.add(file_name)
+        target = dist / file_name
+        if not target.is_file():
+            problems.append("插件发行索引登记的文件不存在：%s" % target)
+            continue
+        try:
+            actual_size = target.stat().st_size
+        except OSError:
+            problems.append("无法读取插件文件：%s" % target)
+            continue
+        if actual_size != int(entry.get("size") or 0):
+            problems.append("插件文件大小与索引不一致：%s（期望 %s，实际 %d）"
+                            % (target, entry.get("size"), actual_size))
+            continue
+        expected_sha = str(entry.get("sha256") or "").lower()
+        if expected_sha and sha256_file(target) != expected_sha:
+            problems.append("插件文件 sha256 与索引不一致：%s" % target)
+    for wotmod in wotmods:
+        if wotmod.name not in indexed:
+            problems.append("plugin_dist 下存在未登记进 %s 的文件：%s"
+                            "（先运行 scripts/sync_plugin_dist.py）"
+                            % (PLUGIN_INDEX_FILE_NAME, wotmod.name))
+    return problems
 
 
 def check_environment(cfg: BuildConfig) -> list:
@@ -288,11 +365,8 @@ def check_environment(cfg: BuildConfig) -> list:
         if not Path(path).exists():
             problems.append("缺少必需文件/目录：%s（%s）" % (label, path))
     plugin_assets = collect_plugin_assets(cfg)
-    if not plugin_assets["wotmods"]:
-        problems.append(
-            "缺少对局中插件安装包：plugin/dist 下没有 .wotmod"
-            "（先构建插件：plugin 下运行 build_mod，或从仓库 plugin/dist 取现成文件）"
-        )
+    for item in collect_plugin_dist_problems(plugin_assets["dist_dir"]):
+        problems.append(item)
     if not plugin_assets["install_doc"].is_file():
         problems.append("缺少插件安装说明：plugin/docs/安装说明-插件.md")
     if platform.system() != "Windows":
@@ -658,22 +732,41 @@ def assert_qa_scripts_excluded(stage_dir: Path) -> None:
 
 
 def copy_plugin_assets(cfg: BuildConfig, stage_dir: Path) -> None:
-    """把插件安装包与安装说明放进便携包（``plugin/dist/*.wotmod`` + 说明）。"""
+    """把插件发行目录与安装说明放进便携包（源 = ``plugin_dist/``）。
+
+    - 包内 ``plugin_dist/`` = index.json + README.md + 全部 .wotmod（工具运行期安装插件的源）；
+    - 兼容旧包内路径：wotmod 再复制一份到 ``plugin/dist/``（旧 README/使用说明引用），
+      复制来源仍是 plugin_dist，**不要求仓库 plugin/dist 存在**；
+    - 安装说明（plugin/docs/安装说明-插件.md）复制到包内 ``plugin/`` 与 ``docs/``。
+    """
     assets = collect_plugin_assets(cfg)
-    if not assets["wotmods"]:
+    problems = collect_plugin_dist_problems(assets["dist_dir"])
+    if problems:
         raise BuildError(
-            "缺少对局中插件安装包：plugin/dist 下没有 .wotmod",
-            "先在 plugin 下构建 wotmod（或从仓库 plugin/dist 取现成文件），再重新执行便携包构建",
+            "插件发行目录不可用：%s" % "；".join(problems),
+            "先运行 scripts/sync_plugin_dist.py 生成 plugin_dist"
+            "（index.json + README.md + wotmod），再重新执行便携包构建",
         )
-    plugin_target = Path(stage_dir) / PLUGIN_DIR_NAME
-    dist_target = plugin_target / "dist"
+    stage = Path(stage_dir)
+    dist_target = stage / PLUGIN_DIST_DIR_NAME
     dist_target.mkdir(parents=True, exist_ok=True)
     for wotmod in assets["wotmods"]:
         shutil.copy2(wotmod, dist_target / wotmod.name)
+    for key in ("index_file", "readme"):
+        source = assets[key]
+        if source.is_file():
+            shutil.copy2(source, dist_target / source.name)
+    # 兼容旧包内路径（旧 README 引用 plugin/dist/*.wotmod）：来源是 plugin_dist，不依赖 plugin/dist。
+    legacy_dist = stage / PLUGIN_DIR_NAME / "dist"
+    legacy_dist.mkdir(parents=True, exist_ok=True)
+    for wotmod in assets["wotmods"]:
+        shutil.copy2(wotmod, legacy_dist / wotmod.name)
     install_doc = assets["install_doc"]
     if install_doc.is_file():
+        plugin_target = stage / PLUGIN_DIR_NAME
+        plugin_target.mkdir(parents=True, exist_ok=True)
         shutil.copy2(install_doc, plugin_target / install_doc.name)
-        docs_target = Path(stage_dir) / "docs"
+        docs_target = stage / "docs"
         docs_target.mkdir(parents=True, exist_ok=True)
         shutil.copy2(install_doc, docs_target / install_doc.name)
 
@@ -779,15 +872,18 @@ def verify_stage(cfg: BuildConfig, stage_dir: Path, python_dir: Path) -> dict:
         "launcher_output": "",
         "plugin_wotmods": [],
     }
-    plugin_wotmods = sorted(
-        path.name for path in (Path(stage_dir) / PLUGIN_DIR_NAME / "dist").glob("*.wotmod")
-    )
-    if not plugin_wotmods:
+    plugin_problems = collect_plugin_dist_problems(Path(stage_dir) / PLUGIN_DIST_DIR_NAME)
+    if plugin_problems:
         raise BuildError(
-            "便携包自检失败：缺少 plugin/dist/*.wotmod（对局中插件安装包）",
-            "先在 plugin 下构建 wotmod，再重新执行便携包构建",
+            "便携包自检失败：包内插件发行目录不完整：%s" % "；".join(plugin_problems),
+            "检查 copy_plugin_assets 是否正确复制目标 plugin_dist"
+            "（index.json + README.md + wotmod，且索引 sha256 与文件一致）",
         )
+    plugin_wotmods = sorted(
+        path.name for path in (Path(stage_dir) / PLUGIN_DIST_DIR_NAME).glob("*.wotmod")
+    )
     report["plugin_wotmods"] = plugin_wotmods
+    report["plugin_dist_dir"] = PLUGIN_DIST_DIR_NAME
     launcher_exe = stage_dir / "坦克世界封号查询.exe"
     if launcher_exe.is_file():
         launcher_result = subprocess.run(

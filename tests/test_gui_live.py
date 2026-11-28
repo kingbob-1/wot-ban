@@ -1,17 +1,17 @@
 # -*- coding: utf-8 -*-
-"""T16「对局中」入口 + 页面骨架 GUI 测试（offscreen，不弹窗、不联网）。
+"""T16「实时对局」入口 + 页面骨架 GUI 测试（offscreen，不弹窗、不联网）。
 
 覆盖（对齐 task-16 验收）
 ------------------------
-1. 页面结构：标题「对局中」、状态行（未连接 / 等待本机桥接数据）、占位空态
+1. 页面结构：标题「实时对局」、状态行（未连接 / 等待本机桥接数据）、占位空态
    （尚无实时对局数据 / 待插件·桥接接入，中性文案）+ **左右双队 7 列面板**
    （左=我方 / 右=敌方，昵称/车型/军团缩写/封禁次数/最近封禁日期/原因/时长；旧 24 列
    结果表已移除）；全部文本容器只走全局 QSS objectName，不写死颜色 ⇒ 三档主题自动适配；
-2. 顶栏入口：常规按钮样式（2026-11-28 起不再用 Ghost 链接样式，与顶栏其他按钮一致）、
-   有 tooltip、位于顶栏；主窗口外层页面栈共 2 页；
-3. 切换：点顶栏「对局中」切到页面 1，再点一次返回；页内「返回录像」按钮同样返回；
+2. 顶栏入口：主按钮样式（objectName "Primary"，与「刷新录像」同款主题蓝底，2026-11-28
+   起不再用 Ghost 链接样式）、有 tooltip、位于顶栏；主窗口外层页面栈共 2 页；
+3. 切换：点顶栏「实时对局」切到页面 1，再点一次返回；页内「返回录像」按钮同样返回；
 4. 哨兵：切页 / 切回不改变当前录像、结果表模型行数、下拉当前对局与选中行（不销毁录像页）；
-5. 既有功能不受影响：切到「对局中」后扫描 / 更新 / 查昵称按钮仍可用，查昵称窗口仍可
+5. 既有功能不受影响：切到「实时对局」后扫描 / 更新 / 查昵称按钮仍可用，查昵称窗口仍可
    非模态打开，关闭后页面状态不变；
 6. 主题：浅 / 深 / 跟随系统三档切换不崩；深色实际渲染像素背景亮度 < 0.25、文字对比度
    达标（无黑底黑字）；浅色背景为浅底；
@@ -57,6 +57,23 @@ TARGET_WINDOW_HEIGHT = 1080
 # 左右双队 7 列契约（顺序冻结；QA 侧独立固化，不从实现 import）
 LIVE_COLUMN_TITLES = ["昵称", "车型", "军团缩写", "封禁次数", "最近封禁日期", "原因", "时长"]
 
+# 实时页离线缓存隔离：本文件所有页面都走 mock 服务，data_dir 指向每个用例的 tmp 目录，
+# 避免真实「上一局」缓存（data/live_last_battle.json）污染初始空态断言。
+_CURRENT_DATA_DIR = None
+
+
+@pytest.fixture(autouse=True)
+def isolated_live_data_dir(tmp_path):
+    """每个用例独立的 data_dir（实时页持久化不读写仓库 data/）。"""
+    global _CURRENT_DATA_DIR
+    path = tmp_path / "data"
+    path.mkdir(parents=True, exist_ok=True)
+    _CURRENT_DATA_DIR = path
+    try:
+        yield path
+    finally:
+        _CURRENT_DATA_DIR = None
+
 
 # ---------------------------------------------------------------- 通用等待
 def wait_until(app, predicate, timeout_s: float = 15.0) -> bool:
@@ -95,8 +112,11 @@ def restore_light_theme(qapp):
 
 # ---------------------------------------------------------------- 造数工具
 def make_mock_service() -> AppService:
-    """构造 mock 业务门面（不联网、不写真实库）。"""
-    return AppService(cfg=load_config(), mock=True)
+    """构造 mock 业务门面（不联网、不写真实库；data_dir 指向用例 tmp 目录）。"""
+    cfg = load_config()
+    if _CURRENT_DATA_DIR is not None:
+        cfg.data_dir = _CURRENT_DATA_DIR
+    return AppService(cfg=cfg, mock=True)
 
 
 def make_window(qapp):
@@ -204,7 +224,7 @@ def test_page_live_result_table_structure_and_initial_empty_state(qapp):
     qapp.processEvents()
     try:
         # 标题与状态行（尚未收到桥接数据时的初始态）
-        assert page.title_label.text() == PAGE_TITLE == "对局中"
+        assert page.title_label.text() == PAGE_TITLE == "实时对局"
         status = page.status_text()
         assert STATUS_UNCONNECTED in status and STATUS_WAITING in status, status
         assert status == STATUS_LINE_TEXT, status
@@ -311,23 +331,24 @@ def test_back_button_emits_back_requested(qapp):
 
 # ---------------------------------------------------------------- 2) 顶栏入口
 def test_main_window_header_live_entry_and_page_stack(qapp):
-    """顶栏「对局中」按钮：常规按钮样式、有 tooltip、与既有按钮同一顶栏；页面栈 2 页。"""
+    """顶栏「实时对局」按钮：Primary 主按钮样式（与「刷新录像」同款蓝底）、有 tooltip；
+    顶栏按钮顺序按 2026-11-28 新口径；页面栈 2 页。"""
     window, service = make_window(qapp)
     try:
         button = window.live_battle_button
         assert isinstance(button, QPushButton)
-        assert button.text() == "对局中"
-        # 2026-11-28：对局中/查昵称 改成与顶栏其他按钮一致的常规样式（不再 Ghost）
-        assert button.objectName() != "Ghost", "不应再用 Ghost 链接样式"
-        assert button.objectName() == window.manual_game_button.objectName(), \
-            "与顶栏其他常规按钮使用同一 objectName（默认样式）"
+        assert button.text() == "实时对局"
+        # 2026-11-28：实时对局 = 主按钮（蓝色底，与「刷新录像」一致），不再 Ghost / 常规样式
+        assert button.objectName() == "Primary", button.objectName()
+        assert button.objectName() == window.scan_latest_button.objectName(), \
+            "与「刷新录像」使用同一 Primary 主按钮样式"
         assert button.toolTip(), "顶栏按钮必须保留 tooltip（既有约定）"
         header = window.manual_game_button.parentWidget()
-        assert button.parentWidget() is header, "「对局中」按钮必须在同一顶栏"
+        assert button.parentWidget() is header, "「实时对局」按钮必须在同一顶栏"
         header_texts = [item.text() for item in header.findChildren(QPushButton)]
-        assert header_texts == ["刷新录像", "手动选择…", "对局中", "查昵称",
+        assert header_texts == ["刷新录像", "手动选择", "实时对局", "查昵称",
                                 "手动选择游戏目录", "更新名单"], header_texts
-        # 外层页面栈：0 = 录像页（现 _build_body），1 = 对局中页
+        # 外层页面栈：0 = 录像页（现 _build_body），1 = 实时对局页
         assert window.page_stack.count() == 2
         assert window.page_stack.widget(0) is window.replay_page
         assert window.page_stack.widget(1) is window.live_battle_page
@@ -339,7 +360,7 @@ def test_main_window_header_live_entry_and_page_stack(qapp):
 
 
 def test_header_button_switches_page_and_toggles_back(qapp):
-    """点「对局中」切到页面 1（录像页隐藏），再点一次返回页面 0。"""
+    """点「实时对局」切到页面 1（录像页隐藏），再点一次返回页面 0。"""
     window, service = make_window(qapp)
     try:
         window.live_battle_button.click()
@@ -376,7 +397,7 @@ def test_page_back_button_returns_to_replay_page(qapp):
 
 # ---------------------------------------------------------------- 3) 哨兵：状态不丢
 def test_switch_pages_keeps_replay_state_and_selection(qapp):
-    """哨兵：切到「对局中」再切回，当前录像 / 模型行 / 下拉 / 选中行完全不变。"""
+    """哨兵：切到「实时对局」再切回，当前录像 / 模型行 / 下拉 / 选中行完全不变。"""
     window, service, sentinel = make_window_with_replay_state(qapp)
 
     def snapshot() -> dict:
@@ -396,13 +417,13 @@ def test_switch_pages_keeps_replay_state_and_selection(qapp):
         assert before["model_rows"] > 0 and before["table_row"] >= 0
         assert before["selected"], "前置：应选中一名玩家"
         assert window._current_replay is sentinel
-        # 切到「对局中」：录像页状态一律不动
+        # 切到「实时对局」：录像页状态一律不动
         window.live_battle_button.click()
         settle(qapp)
         assert window.page_stack.currentIndex() == 1
         assert window._current_replay is sentinel
         during = snapshot()
-        assert during == before, "切到「对局中」不得改变当前录像 / 结果 / 选中行"
+        assert during == before, "切到「实时对局」不得改变当前录像 / 结果 / 选中行"
         # 切回：状态与切换前完全一致
         window.live_battle_page.back_button.click()
         settle(qapp)
@@ -433,7 +454,7 @@ def test_switch_pages_keeps_empty_state_when_no_result(qapp):
 
 # ---------------------------------------------------------------- 4) 既有功能不受影响
 def test_existing_controls_usable_while_live_page_shown(qapp):
-    """停在「对局中」页时：扫描 / 更新 / 查昵称仍可用，查昵称窗口仍非模态且不改变页面。"""
+    """停在「实时对局」页时：扫描 / 更新 / 查昵称仍可用，查昵称窗口仍非模态且不改变页面。"""
     window, service = make_window(qapp)
     dialog = None
     try:
@@ -442,12 +463,12 @@ def test_existing_controls_usable_while_live_page_shown(qapp):
         window.live_battle_button.click()
         settle(qapp)
         assert window.page_stack.currentIndex() == 1
-        # 既有按钮在「对局中」页仍可用（页面切换不禁用任何既有功能）
+        # 既有按钮在「实时对局」页仍可用（页面切换不禁用任何既有功能）
         assert window.scan_latest_button.isEnabled()
         assert window.manual_button.isEnabled()
         assert window.update_button.isEnabled()
         assert window.ban_search_button.isEnabled()
-        # 查昵称窗口照常非模态打开；关闭后仍停在「对局中」页
+        # 查昵称窗口照常非模态打开；关闭后仍停在「实时对局」页
         window.ban_search_button.click()
         settle(qapp)
         dialog = window._ban_search_dialog
@@ -488,7 +509,7 @@ def test_theme_modes_switch_pages_without_crash(qapp, monkeypatch):
             assert window.live_battle_page.title_label.text() == PAGE_TITLE
             assert window.live_battle_page.status_text() == STATUS_LINE_TEXT
             assert window.live_battle_page.empty_title.text() == EMPTY_TITLE
-        # 深色下切回录像页再切回「对局中」仍正常
+        # 深色下切回录像页再切回「实时对局」仍正常
         window.live_battle_button.click()
         settle(qapp)
         assert window.page_stack.currentIndex() == 0
@@ -599,7 +620,7 @@ def test_live_page_rendered_pixels_readable_in_both_themes(qapp):
 
 # ---------------------------------------------------------------- 7) 生命周期
 def test_live_page_shutdown_does_not_crash(qapp):
-    """页面无后台线程；停在「对局中」页时关闭主窗口 / shutdown 不抛异常。"""
+    """页面无后台线程；停在「实时对局」页时关闭主窗口 / shutdown 不抛异常。"""
     window, service = make_window(qapp)
     try:
         window.live_battle_button.click()

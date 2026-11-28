@@ -1,8 +1,8 @@
-# 对局中封禁标识插件（wot-ban/plugin，v0.1.1）
+# 实时对局封禁标识插件（wot-ban/plugin，v0.1.1）
 
 > **已并入 wot-ban（2026-11-27 INT1）**：本目录是工具的插件子项目，不再是独立项目；
 > 工具进程内已内嵌监听服务（`wot-ban/src/live/`），**用户不需要命令行/run_bridge.bat**。
-> 用户流程 = **把 `dist/wotban_bridge_0.1.1_2.4.2.0.wotmod` 复制到游戏 `mods\<版本>\` → 打开工具**（详见 `docs/安装说明-插件.md`）。
+> 用户流程（2026-11-28 第五轮起）= **在工具「实时对局」页点「安装插件」一键安装**（工具自动确认游戏版本 → 本地 `plugin_dist/` 无适配文件则从 GitHub 远端拉取并校验 → 复制到游戏 `mods\<版本>\`）；手动备选 = 把 `../plugin_dist/`（或本目录构建产物 `dist/`）下的 `.wotmod` 复制到游戏 `mods\<版本>\` 后打开工具（详见 `docs/安装说明-插件.md`）。
 > 状态：Phase 0 完成 + 真机一局跑通；真机暴露的 tank/匿名/日志问题已在 mod **v0.1.1** 修复（`docs/真机校准修复报告-0.1.1.md`）。
 > 集成契约（给 T21）：`wot-ban/src/live/契约-给T21.md`；迁移/集成报告：`docs/迁移清单与INT1集成报告-20261127.md`。
 
@@ -15,7 +15,7 @@
    → 127.0.0.1 TCP JSON Lines
    → 本机桥接服务（只读 wotban.db 匹配官方公开封禁记录）
    → 结构化命中 JSON（latest_report.json / 进程内回调）
-   → 由 wot-ban 工具「对局中」页面（另由 ui-dev 承接）决定怎么显示
+   → 由 wot-ban 工具「实时对局」页面（另由 ui-dev 承接）决定怎么显示
 ```
 
 本轮**只做链路与协议，不做任何显示形态**（用户 2026-11-27 口径：显示形态另行说明：
@@ -38,8 +38,8 @@ bat\build_mod.bat        :: 构建 .wotmod（Python 2.7 编译 + 冒烟）
 ..\..\runtime\python.exe bridge\run_bridge.py --inspect   :: 只读查看名单索引
 ```
 
-工具内嵌监听的 mock 端到端证据：`..\runtime\python.exe scripts\demo_live_e2e.py`（仓库根运行）
-→ 证据落 `output/live_e2e/`。
+工具内嵌监听的 mock 端到端证据：`..\runtime\python.exe plugin\scripts\demo_live_e2e.py`（在仓库根 `wot-ban/` 运行）
+→ 证据落 `plugin/output/live_e2e/`。
 
 真机测试（需用户本人启动游戏）见 [`docs/真机测试步骤.md`](docs/真机测试步骤.md)。
 
@@ -47,8 +47,10 @@ bat\build_mod.bat        :: 构建 .wotmod（Python 2.7 编译 + 冒烟）
 
 | 路径 | 内容 | 状态 |
 |---|---|---|
+| `../plugin_dist/` | **发行目录（入库、随便携包分发）**：`wotban_bridge_0.1.1_2.4.2.0.wotmod` + `index.json`（文件名 / 插件版本 / 游戏版本 / sha256 / size）+ `README.md`；工具「安装插件」优先从这里取文件 | 发行源 |
+| `../scripts/sync_plugin_dist.py` | 发行目录维护脚本：把 `plugin/dist` 的发布 `.wotmod` 同步进 `plugin_dist/` 并重建 `index.json`；`--check`（只校验，退出码 0/2）/ `--dry-run` / `--json` | 已测 |
 | `mod/wotban_bridge/` | 原型 mod 源码（Python 2.7，9 个模块）+ `meta.xml` | v0.1.1 |
-| `dist/wotban_bridge_0.1.1_2.4.2.0.wotmod` | **现行产物**（53,432 B；真机校准版，sha256 见 `dist/build_manifest.json`） | 真机链路已通；可选复验 |
+| `dist/wotban_bridge_0.1.1_2.4.2.0.wotmod` | **构建产物**（53,432 B；真机校准版，sha256 见 `dist/build_manifest.json`）；发行请用仓库根 `plugin_dist/` | 真机链路已通；可选复验 |
 | `dist/wotban_bridge_0.1.0_2.4.2.0.wotmod` | 历史产物（真机首局验证过；tank/匿名有 bug，仅回滚/留档） | 保留 |
 | `dist/res_mods_0.1.1_2.4.2.0.zip` | 旧式 res_mods 安装形态（调试用） | 已生成 |
 | `dist/build_manifest.json` | 构建清单（版本/哈希/条目/冒烟结果） | 已生成 |
@@ -75,7 +77,7 @@ bat\build_mod.bat        :: 构建 .wotmod（Python 2.7 编译 + 冒烟）
 
 - 本轮**不修改 wot-ban 内任何文件**（只读 `data/wotban.db`；数据库以 SQLite `mode=ro` 打开，
   e2e 已用 sha256 证明未被改动）；
-- 集成接口已为「对局中」页面预留两种方式（见设计文档 §4）：
+- 集成接口已为「实时对局」页面预留两种方式（见设计文档 §4）：
   1. **同进程**：`from bridge.service import BridgeService` → `subscribe()` / `latest_report()`；
   2. **跨进程**：单独跑 `bridge/run_bridge.py`，页面读 `output/latest_report.json`。
 

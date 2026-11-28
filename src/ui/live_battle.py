@@ -1,14 +1,14 @@
 # -*- coding: utf-8 -*-
-"""「对局中」页面：接收本机桥接的实时名册，按「左右双队、每侧 7 列」展示本局玩家与封禁记录。
+"""「实时对局」页面：接收本机桥接的实时名册，按「左右双队、每侧 7 列」展示本局玩家与封禁记录。
 
 背景（2026-11-27 改版口径）
 ---------------------------
-工具开着打一局，切到「对局中」页面就能看到本局玩家与历史封禁记录：左块 = 我方
+工具开着打一局，切到「实时对局」页面就能看到本局玩家与历史封禁记录：左块 = 我方
 （``own_team`` 那一队，固定绿）、右块 = 敌方（固定红），每侧 7 列（昵称 / 车型 /
 军团缩写 / 封禁次数 / 最近封禁日期 / 原因 / 时长）；昵称列整格队伍底色、本人昵称加粗、
 命中行封禁黄/红标色 + 昵称列竖条；不再复用录像页 24 列结果表（**录像页零改动**）。
 不抓实时伤害：本页列契约里没有战斗数据列；对局结束后保留显示并标注已结束；
-切回录像页不丢录像结果、切回对局页不丢本局结果（两者独立）；全程无需命令行。
+切回录像页不丢录像结果、切回实时对局页不丢本局结果（两者独立）；全程无需命令行。
 
 数据链路
 --------
@@ -17,6 +17,15 @@ T20）发出 ``battle_started`` / ``battle_ended`` / ``status_changed`` 信号 �
 本页在 ``ServiceWorker`` 后台线程调用 ``AppService.match_live_roster(players)``
 （T20）→ ``list[models.MatchedPlayer]`` → ``LiveTeamsPanel``（``live_teams``）左右
 双队 7 列渲染 + ``PlayerDetailPanel``（live 模式隐藏战绩 / 军团三张无关卡片）渲染。
+
+上一局保留（离线缓存）
+----------------------
+「实时对局」页持久化最近一次在线战斗（``battle_start`` 的原始名册 + battle_id /
+map / own_team / ended / end_reason），落盘位置 ``<data_dir>/live_last_battle.json``
+（见 ``src/live/persistence.py``；运行产物，不入库）。页面显示时恢复顺序：
+① 内存已有本局 → 直接保留（切页不清空）；② ``controller.latest_battle()`` 有数据 →
+沿用原逻辑补齐；③ 以上都没有 → 读磁盘离线缓存 → 按名册重新跑封禁匹配再渲染，
+状态行标注「已恢复上一局（离线缓存）」。缓存损坏 / 缺失一律按空态处理，不影响界面。
 
 降级与测试
 ----------
@@ -80,8 +89,50 @@ except ImportError:  # 直接以脚本方式运行时的兜底
     from src.ui.table_model import STATS_STATE_UNAVAILABLE  # type: ignore[no-redef]
     from src.ui.widgets import PlayerDetailPanel  # type: ignore[no-redef]
 
+try:
+    from ..logger import get_logger
+except ImportError:  # 直接以脚本方式运行时的兜底
+    try:
+        from src.logger import get_logger  # type: ignore[no-redef]
+    except ImportError:
+        import logging
+
+        def get_logger(name: Optional[str] = None):  # type: ignore[misc]
+            return logging.getLogger("wotban.%s" % (name or "ui"))
+
+
+def _persistence_module() -> Any:
+    """惰性导入 ``src.live.persistence``（离线缓存）；不可用时返回 None（降级不崩）。"""
+    try:
+        from ..live import persistence  # type: ignore[attr-defined]
+
+        return persistence
+    except Exception:  # noqa: BLE001 - 模块缺失 / 依赖异常均按无缓存降级
+        try:
+            from src.live import persistence  # type: ignore[no-redef]
+
+            return persistence
+        except Exception:  # noqa: BLE001
+            return None
+
+
+def _plugin_install_module() -> Any:
+    """惰性导入 ``src.plugin_install``（插件安装核心，T2）；不可用时返回 None（降级不崩）。"""
+    try:
+        from .. import plugin_install  # type: ignore[attr-defined]
+
+        return plugin_install
+    except Exception:  # noqa: BLE001 - 模块缺失 / 依赖异常均按「不可用」降级
+        try:
+            from src import plugin_install  # type: ignore[no-redef]
+
+            return plugin_install
+        except Exception:  # noqa: BLE001
+            return None
+
+
 # ---------------------------------------------------------------- 常量 / 文案
-PAGE_TITLE = "对局中"
+PAGE_TITLE = "实时对局"
 BACK_BUTTON_TEXT = "返回录像"
 LIVE_DEFAULT_PORT = 39301
 # 右侧明细面板：宽 26% 自适应、clamp 500–620；< 自动收起阈值（1700 逻辑宽）时收起明细。
@@ -107,6 +158,40 @@ STATUS_NO_MATCHER = "状态：匹配服务未就绪 · 仅显示本局名单（�
 STATUS_NO_CONTROLLER = "状态：桥接模块未就绪 · 暂不接收实时数据（等待插件桥接集成）"
 STATUS_NO_PLAYERS = "状态：本局暂无玩家数据（已保留显示，等待下一局）"
 STATUS_BATTLE_STARTED = "实时对局：收到本局名册（%d 人），正在匹配封禁记录…"
+# 离线缓存恢复（重启 / 切页后从 data_dir 读回上一局）的状态行标注。
+RESTORED_NOTE = "已恢复上一局（离线缓存）"
+STATUS_RESTORED_FMT = "状态：" + RESTORED_NOTE + " · %s · 正在匹配封禁记录…"
+STATUS_RESTORED_READY_FMT = ("状态：" + RESTORED_NOTE + " · %d 人 · 命中 %d 人"
+                             "（只读官方公开历史封禁记录，不抓实时伤害）")
+STATUS_RESTORED_ENDED = "状态：" + RESTORED_NOTE + " · 对局已结束 · 本局结果已保留"
+STATUS_RESTORED_MESSAGE = "实时对局：已恢复上一局（离线缓存），正在匹配封禁记录…"
+
+# 插件安装（需求3）：状态行文案 + 「安装插件」按钮。文案均为可直接显示的中文提示。
+PLUGIN_BUTTON_TEXT = "安装插件"
+PLUGIN_BUTTON_BUSY_TEXT = "正在安装…"
+PLUGIN_STATUS_INITIAL = "插件：检测中…"
+PLUGIN_CHECKING_TEXT = "插件：正在准备插件…"
+PLUGIN_UNAVAILABLE = "插件：插件安装模块不可用（不影响实时对局与其它功能）"
+PLUGIN_NO_SERVICE = "插件：暂未检测（业务服务未就绪）"
+PLUGIN_DETECT_FAILED_FMT = "插件：检测失败 · %s"
+PLUGIN_INSTALLED_FMT = "插件：已安装 · 游戏版本 %s"
+PLUGIN_INSTALLED_TEXT = "插件：已安装"
+PLUGIN_NOT_INSTALLED_FALLBACK = "插件：未安装，点击「安装插件」一键安装"
+PLUGIN_UNABLE_FALLBACK = "插件：无法自动安装，请检查游戏目录与游戏版本"
+PLUGIN_MANUAL_SELECT_HINT = "请先在顶栏「手动选择游戏目录」确认游戏目录"
+PLUGIN_INSTALL_DONE_FMT = "插件：安装完成 · 游戏版本 %s · 目标 %s（重启游戏后生效）"
+PLUGIN_INSTALL_DONE_VERSION_FMT = "插件：安装完成 · 游戏版本 %s（重启游戏后生效）"
+PLUGIN_INSTALL_DONE_TEXT = "插件：安装完成（重启游戏后生效）"
+PLUGIN_INSTALL_FAILED_FMT = "插件：%s"
+# 按钮显示按 reason 判定（而不是 installed 布尔）：ok=已安装隐藏；
+# not_installed / mismatch=可一键安装（mismatch 用 state.message 提示修复版本）；
+# no_game_dir / no_version / 其它=无法自动安装，隐藏并给中文引导。
+PLUGIN_REASON_OK = "ok"
+PLUGIN_REASON_NOT_INSTALLED = "not_installed"
+PLUGIN_REASON_MISMATCH = "mismatch"
+PLUGIN_INSTALLABLE_REASONS = (PLUGIN_REASON_NOT_INSTALLED, PLUGIN_REASON_MISMATCH)
+# 这些 reason 表示「无法自动安装」，需要引导用户先选择游戏目录（message 缺该引导时补上）。
+PLUGIN_GUIDE_REASONS = ("no_game_dir", "no_version")
 
 BADGE_UNCONNECTED = "未连接"
 BADGE_LISTENING = "监听中"
@@ -205,8 +290,41 @@ def battle_own_team(battle: dict) -> Optional[int]:
     return to_int(battle.get("own_team"))
 
 
+def _coerce_data_dir(value: Any) -> Optional[Path]:
+    """把配置 / 服务返回的 data_dir 归一为 Path；空 / 非法返回 None。"""
+    if value is None:
+        return None
+    if isinstance(value, str) and not value.strip():
+        return None
+    try:
+        path = Path(value)
+    except (TypeError, ValueError):
+        return None
+    if not str(path).strip():
+        return None
+    return path
+
+
+def resolve_data_dir(service: Any) -> Optional[Path]:
+    """实时页离线缓存目录：优先 ``service.data_dir()``，否则 ``service.cfg.data_dir``；
+    都没有返回 None（不持久化，页面功能不受影响）。"""
+    if service is None:
+        return None
+    probe = getattr(service, "data_dir", None)
+    if callable(probe):
+        try:
+            path = _coerce_data_dir(probe())
+        except Exception:  # noqa: BLE001 - 服务门面异常按「无 data_dir」降级
+            path = None
+        if path is not None:
+            return path
+    cfg = getattr(service, "cfg", None)
+    value = getattr(cfg, "data_dir", None) if cfg is not None else None
+    return _coerce_data_dir(value)
+
+
 class LiveBattlePage(QWidget):
-    """「对局中」页面：实时名册按左右双队 7 列渲染 + 右侧明细面板。
+    """「实时对局」页面：实时名册按左右双队 7 列渲染 + 右侧明细面板。
 
     对外入口（主窗口 / 测试用）：
     - ``start_listener(port=None)`` / ``stop_listener()`` / ``is_listening()`` /
@@ -241,6 +359,12 @@ class LiveBattlePage(QWidget):
         self._own_team_note = ""
         self._identity_note = ""
         self._battle_ended = False
+        # 离线缓存（上一局持久化）：data_dir 解析不到时 None ⇒ 不写盘、不恢复。
+        self._data_dir: Optional[Path] = resolve_data_dir(service)
+        self._restored_from_cache = False
+        # 插件安装（需求3）：最近一次检测状态 + 安装 worker（与 _match_worker 相互独立）。
+        self._plugin_state: Any = None
+        self._plugin_install_worker: Any = None
         self._detail_hidden = False
         self._detail_user_choice: Optional[bool] = None
         self._listening = False
@@ -249,18 +373,25 @@ class LiveBattlePage(QWidget):
         self._port = LIVE_DEFAULT_PORT
         self._build_ui()
         self._connect_signals()
+        # 初始化也检测一次插件状态（切页时 showEvent 会再次检测）。
+        self.refresh_plugin_state()
 
     # ------------------------------------------------------------ 构建界面
     def _build_ui(self) -> None:
-        """构建页面：状态行（标题 / 徽标 / 状态 / 返回）+ 左右双队 7 列面板 + 明细面板。"""
+        """构建页面：状态区（标题 / 徽标 / 状态 / 插件状态 + 返回）+ 左右双队 7 列面板 + 明细面板。"""
         outer = QVBoxLayout(self)
         outer.setContentsMargins(12, 8, 12, 4)
         outer.setSpacing(4)
 
         status_card = QFrame()
         status_card.setObjectName("Card")
-        status_layout = QHBoxLayout(status_card)
-        status_layout.setContentsMargins(12, 4, 12, 4)
+        # 状态区两行：第一行 = 标题 / 徽标 / 状态 / 口径 / 返回；第二行 = 插件安装状态 + 按钮
+        # （插件提示文案较长，单独一行避免挤压第一行并保证窄窗可读）。
+        card_layout = QVBoxLayout(status_card)
+        card_layout.setContentsMargins(12, 4, 12, 4)
+        card_layout.setSpacing(2)
+        status_layout = QHBoxLayout()
+        status_layout.setContentsMargins(0, 0, 0, 0)
         status_layout.setSpacing(10)
         self.title_label = QLabel(PAGE_TITLE)
         self.title_label.setObjectName("SectionTitle")
@@ -277,6 +408,23 @@ class LiveBattlePage(QWidget):
         status_layout.addStretch(1)
         status_layout.addWidget(self.scope_label)
         status_layout.addWidget(self.back_button)
+        card_layout.addLayout(status_layout)
+
+        plugin_layout = QHBoxLayout()
+        plugin_layout.setContentsMargins(0, 0, 0, 0)
+        plugin_layout.setSpacing(8)
+        self.plugin_label = QLabel(PLUGIN_STATUS_INITIAL)
+        self.plugin_label.setObjectName("MetaHint")
+        self.plugin_label.setToolTip("实时对局插件安装状态（只读检测；不装插件不影响其它全部功能）")
+        self.install_plugin_button = QPushButton(PLUGIN_BUTTON_TEXT)
+        self.install_plugin_button.setObjectName("Primary")
+        self.install_plugin_button.setToolTip(
+            "一键安装实时对局插件：确认游戏版本 → 本地发行目录无匹配版本则从远端获取 → "
+            "复制到 <游戏目录>/mods/<游戏版本>/（重启游戏后生效）")
+        self.install_plugin_button.setVisible(False)
+        plugin_layout.addWidget(self.plugin_label, 1)
+        plugin_layout.addWidget(self.install_plugin_button)
+        card_layout.addLayout(plugin_layout)
         outer.addWidget(status_card)
 
         # 左：左右双队 7 列面板（实时页专用，不再复用录像页 24 列结果表）；
@@ -310,6 +458,7 @@ class LiveBattlePage(QWidget):
 
     def _connect_signals(self) -> None:
         self.back_button.clicked.connect(self._on_back_clicked)
+        self.install_plugin_button.clicked.connect(self._on_install_plugin_clicked)
         if self.teams_panel.player_selected is not None:
             self.teams_panel.player_selected.connect(self._on_player_selected)
         if self.teams_panel.filter_changed is not None:
@@ -328,34 +477,66 @@ class LiveBattlePage(QWidget):
         super().showEvent(event)
         if QTimer is not None:
             QTimer.singleShot(0, self._apply_splitter_sizes)
-        # 若一局已经开始但页面尚未收到信号（例如页面构建晚于监听启动），用
-        # controller.latest_battle() 补齐最近一局；不重复接收已在展示的对局。
-        self._restore_latest_battle()
+        # 恢复上一局（页面构建晚于监听启动 / 切页回来 / 关闭软件重开都走这里）：
+        # 内存已有 → 保留；controller 有缓存 → 补齐；都没有 → 读本地离线缓存。
+        self._restore_last_battle()
+        # 每次切到本页都重新检测插件安装状态（只读；不干扰上面的恢复链与监听状态机）。
+        self.refresh_plugin_state()
 
     def resizeEvent(self, event: Any) -> None:  # noqa: N802 - Qt 命名
         """窗口变宽/变窄：重算明细宽度；<1600 逻辑宽自动收起明细（用户手动 toggle 后尊重用户）。"""
         super().resizeEvent(event)
         self._apply_splitter_sizes()
 
-    def _restore_latest_battle(self) -> None:
-        """页面显示时补齐 controller 已缓存的最近一局（幂等；无 controller 时跳过）。"""
+    def _restore_last_battle(self) -> None:
+        """页面显示时补齐上一局（幂等）：① 内存已有直接保留；② controller 最近一局；
+        ③ 本地离线缓存（关闭软件重开后仍显示上一局）。"""
         if self._battle or self._matches:
             return
+        if self._restore_latest_battle():
+            return
+        self._restore_cached_battle()
+
+    def _restore_latest_battle(self) -> bool:
+        """controller.latest_battle() 有数据则恢复；返回是否恢复（无 controller 时跳过）。"""
         controller = self._controller
         if controller is None:
-            return
+            return False
         probe = getattr(controller, "latest_battle", None)
         if not callable(probe):
-            return
+            return False
         try:
             battle = probe()
         except Exception:  # noqa: BLE001 - 恢复失败不影响正常监听
-            return
+            return False
         if not isinstance(battle, dict) or not battle.get("players"):
-            return
+            return False
         self._on_battle_started(battle)
         if battle.get("ended"):
             self._on_battle_ended(battle)
+        return True
+
+    def _restore_cached_battle(self) -> bool:
+        """从 ``<data_dir>/live_last_battle.json`` 恢复上一局并重新匹配；返回是否恢复。
+
+        缓存损坏 / 缺失 / 无 data_dir 一律返回 False（按初始空态处理，不抛异常）。
+        """
+        if self._data_dir is None:
+            return False
+        module = _persistence_module()
+        if module is None:
+            return False
+        try:
+            battle = module.load_last_battle(self._data_dir)
+        except Exception:  # noqa: BLE001 - 读盘异常按无缓存降级
+            battle = None
+        if not isinstance(battle, dict) or not battle.get("players"):
+            return False
+        # restored=True：状态行标注「已恢复上一局（离线缓存）」，并按名册重新匹配。
+        self._on_battle_started(battle, restored=True)
+        if battle.get("ended"):
+            self._on_battle_ended(battle)
+        return True
 
     def _apply_splitter_sizes(self) -> None:
         """按页面实际宽度分配双队面板 / 明细面板比例：26% 自适应 clamp 500–620；
@@ -601,9 +782,14 @@ class LiveBattlePage(QWidget):
         except Exception:  # noqa: BLE001 - 环境探测失败只影响本人加粗
             return None
 
-    def _on_battle_started(self, payload: Any = None) -> None:
-        """收到本局开始：解析名册 / 本人 / 我方队伍，立即置状态，再在后台线程匹配封禁记录。"""
+    def _on_battle_started(self, payload: Any = None, restored: bool = False) -> None:
+        """收到本局开始：解析名册 / 本人 / 我方队伍，立即置状态，再在后台线程匹配封禁记录。
+
+        ``restored=True`` 表示本局来自本地离线缓存（关闭软件重开后恢复）：状态行与状态栏
+        标注「已恢复上一局（离线缓存）」，名册照常重新跑封禁匹配。
+        """
         battle = as_battle_dict(payload)
+        self._restored_from_cache = bool(restored)
         self._battle_seq += 1
         self._battle = battle
         self._battle_ended = False
@@ -619,8 +805,13 @@ class LiveBattlePage(QWidget):
         self._own_team_note = note
         self._identity_note = ""
         self._set_badge(BADGE_IN_BATTLE, "complete")
-        self._set_status(STATUS_MATCHING_FMT % map_text)
-        self._emit_status_message(STATUS_BATTLE_STARTED % len(players))
+        if self._restored_from_cache:
+            self._set_status(STATUS_RESTORED_FMT % map_text)
+            self._emit_status_message(STATUS_RESTORED_MESSAGE)
+        else:
+            self._set_status(STATUS_MATCHING_FMT % map_text)
+            self._emit_status_message(STATUS_BATTLE_STARTED % len(players))
+        self._persist_battle()
         if not players:
             self._matches = []
             self.teams_panel.clear_matches()
@@ -631,7 +822,7 @@ class LiveBattlePage(QWidget):
         self._schedule_match(players, self._battle_seq)
 
     def _on_battle_ended(self, payload: Any = None) -> None:
-        """对局结束：保留当前显示并标注「对局已结束」（不丢本局结果）。"""
+        """对局结束：保留当前显示并标注「对局已结束」（不丢本局结果），结束态也落盘。"""
         battle = as_battle_dict(payload)
         if battle:
             self._battle = {**self._battle, **battle}
@@ -640,9 +831,30 @@ class LiveBattlePage(QWidget):
         self._battle_ended = True
         self.teams_panel.set_ended(True)
         self._set_badge(BADGE_ENDED, "partial")
-        self._set_status(STATUS_ENDED)
+        self._set_status(STATUS_RESTORED_ENDED if self._restored_from_cache else STATUS_ENDED)
         self._refresh_summary()
-        self._emit_status_message("实时对局已结束：本局结果保留在「对局中」页面")
+        self._emit_status_message("实时对局已结束：本局结果保留在「实时对局」页面")
+        self._persist_battle()
+
+    def _persist_battle(self) -> None:
+        """把当前战局写入离线缓存（失败仅记日志，不影响界面 / 状态机）。"""
+        if self._data_dir is None or not self._battle:
+            return
+        module = _persistence_module()
+        if module is None:
+            return
+        battle = dict(self._battle)
+        battle["ended"] = bool(self._battle_ended or battle.get("ended"))
+        try:
+            path = module.save_last_battle(self._data_dir, battle)
+        except Exception:  # noqa: BLE001 - 缓存写入不得影响页面
+            path = None
+        if path is None and battle.get("players"):
+            try:
+                get_logger("ui.live_battle").warning(
+                    "实时对局离线缓存写入失败（不影响显示）：data_dir=%s", self._data_dir)
+            except Exception:  # noqa: BLE001 - 日志失败同样吞掉
+                pass
 
     # ------------------------------------------------------------ 后台匹配
     def _match_callable(self) -> Any:
@@ -702,7 +914,16 @@ class LiveBattlePage(QWidget):
         players = list(self._battle.get("players") or [])
         rows = [unmatched_player(item) for item in players]
         self._apply_rows(seq, rows, degraded=True)
-        self._set_status(STATUS_MATCH_FAILED_FMT % (str(message or "").strip() or "未知原因"))
+        self._set_status(self._with_restore_note(
+            STATUS_MATCH_FAILED_FMT % (str(message or "").strip() or "未知原因")))
+
+    def _with_restore_note(self, text: str) -> str:
+        """从离线缓存恢复时给状态文案加「已恢复上一局（离线缓存）」前缀。"""
+        if not self._restored_from_cache:
+            return text
+        prefix = "状态："
+        rest = text[len(prefix):] if text.startswith(prefix) else text
+        return prefix + RESTORED_NOTE + " · " + rest
 
     def _apply_rows(self, seq: int, matches: list, degraded: bool = False) -> None:
         """把匹配结果按「我方 / 敌方」拆成左右两块 7 列渲染（实时页无战斗数据列）。"""
@@ -718,13 +939,22 @@ class LiveBattlePage(QWidget):
         self._identity_note = self.teams_panel.self_bold_note()
         self._reselect(None)
         if degraded:
-            self._set_status(STATUS_NO_MATCHER if self._match_callable() is None
-                             else STATUS_MATCH_FAILED_FMT % "匹配结果不可用")
+            self._set_status(self._with_restore_note(
+                STATUS_NO_MATCHER if self._match_callable() is None
+                else STATUS_MATCH_FAILED_FMT % "匹配结果不可用"))
             if not self._matches:
                 self.teams_panel.show_empty(EMPTY_TITLE_NO_MATCHER, EMPTY_HINT_NO_MATCHER)
             return
         hits = sum(1 for item in self._matches if getattr(item, "is_hit", False))
-        self._set_status(STATUS_READY_FMT % (len(self._matches), hits))
+        if self._battle_ended:
+            # 恢复「已结束」的上一局时匹配结果可能晚于 ended 事件回填：结束态优先，
+            # 不得被「数据已就绪」覆盖掉（普通在线流程 ended 晚于匹配，同样适用）。
+            self._set_status(STATUS_RESTORED_ENDED if self._restored_from_cache
+                             else STATUS_ENDED)
+        elif self._restored_from_cache:
+            self._set_status(STATUS_RESTORED_READY_FMT % (len(self._matches), hits))
+        else:
+            self._set_status(STATUS_READY_FMT % (len(self._matches), hits))
         self._emit_status_message(
             "实时对局数据已就绪：%d 人 · 命中 %d 人" % (len(self._matches), hits))
 
@@ -774,6 +1004,130 @@ class LiveBattlePage(QWidget):
         if callable(shower):
             shower("实时对局页不提供军团档案查询（只展示封禁记录与来源）")
 
+    # ------------------------------------------------------------ 插件安装（需求3）
+    def refresh_plugin_state(self, force: bool = False) -> None:
+        """检测插件安装状态并刷新状态行 / 「安装插件」按钮（只读，失败降级不崩）。
+
+        按钮显示按 ``state.reason`` 判定（不是 installed 布尔）：
+        - ``ok`` ⇒ 隐藏按钮，显示「插件：已安装 · 游戏版本 X」；
+        - ``can_install=True`` 且 reason 为 ``not_installed`` / ``mismatch`` ⇒ 显示
+          「安装插件」按钮并展示 ``state.message``（mismatch 时 message 已含修复引导）；
+        - ``can_install=False``（no_game_dir / no_version / error 等）⇒ 隐藏按钮 +
+          中文引导（无游戏目录 / 无法确认版本时补「手动选择游戏目录」引导）；
+        - 安装模块不可用 / 无业务服务 ⇒ 中文提示 + 隐藏按钮。
+        安装进行中默认跳过（避免覆盖「正在准备插件…」），``force=True`` 供安装完成后强制刷新。
+        """
+        label = getattr(self, "plugin_label", None)
+        button = getattr(self, "install_plugin_button", None)
+        if label is None or button is None:
+            return
+        if self._plugin_install_worker is not None and not force:
+            return
+        module = _plugin_install_module()
+        if module is None:
+            label.setText(PLUGIN_UNAVAILABLE)
+            button.hide()
+            return
+        cfg = getattr(self.service, "cfg", None) if self.service is not None else None
+        if cfg is None:
+            # 页面级降级（无业务服务 / 测试 stub）：不做探测，避免误读本机真实游戏目录。
+            label.setText(PLUGIN_NO_SERVICE)
+            button.hide()
+            return
+        try:
+            state = module.detect_plugin_state(cfg=cfg)
+        except Exception as exc:  # noqa: BLE001 - 检测失败不得影响页面
+            self._plugin_state = None
+            label.setText(PLUGIN_DETECT_FAILED_FMT % exc)
+            button.hide()
+            return
+        self._plugin_state = state
+        installed = bool(getattr(state, "installed", False))
+        can_install = bool(getattr(state, "can_install", False))
+        message = str(getattr(state, "message", "") or "").strip()
+        version = str(getattr(state, "game_version", "") or "").strip()
+        reason = str(getattr(state, "reason", "") or "").strip()
+        button.setText(PLUGIN_BUTTON_TEXT)
+        button.setEnabled(True)
+        if reason == PLUGIN_REASON_OK:
+            label.setText(PLUGIN_INSTALLED_FMT % version if version else PLUGIN_INSTALLED_TEXT)
+            button.hide()
+            return
+        if can_install and reason in PLUGIN_INSTALLABLE_REASONS:
+            # not_installed / mismatch 都允许一键安装；mismatch 时直接用 message（已含
+            # 「点击「安装插件」」修复版本引导），点击后走 install_plugin 安装适配版本。
+            label.setText(message or PLUGIN_NOT_INSTALLED_FALLBACK)
+            button.show()
+            return
+        if not can_install or reason in PLUGIN_GUIDE_REASONS:
+            text = message or PLUGIN_UNABLE_FALLBACK
+            if reason in PLUGIN_GUIDE_REASONS and PLUGIN_MANUAL_SELECT_HINT not in text:
+                text = "%s；%s" % (text, PLUGIN_MANUAL_SELECT_HINT)
+            label.setText(text)
+            button.hide()
+            return
+        # 兜底（未知 reason）：已安装显示已安装提示、否则显示中文 message；都不自动安装。
+        if installed:
+            label.setText(PLUGIN_INSTALLED_FMT % version if version else PLUGIN_INSTALLED_TEXT)
+        else:
+            label.setText(message or PLUGIN_UNABLE_FALLBACK)
+        button.hide()
+
+    def _on_install_plugin_clicked(self, _checked: bool = False) -> None:
+        """「安装插件」按钮：立即置忙 → ServiceWorker 后台安装 → 成功/失败回写状态行。"""
+        module = _plugin_install_module()
+        if module is None or self._plugin_install_worker is not None:
+            return
+        cfg = getattr(self.service, "cfg", None) if self.service is not None else None
+        if cfg is None:
+            return
+        button = self.install_plugin_button
+        button.setEnabled(False)
+        button.setText(PLUGIN_BUTTON_BUSY_TEXT)
+        self.plugin_label.setText(PLUGIN_CHECKING_TEXT)
+        logger = get_logger("ui.live_battle")
+        fn = lambda progress, should_cancel: module.install_plugin(cfg=cfg, logger=logger)  # noqa: E731
+        worker = ServiceWorker(fn, title="安装插件", parent=self)
+        self._plugin_install_worker = worker
+        worker.succeeded.connect(self._on_plugin_install_succeeded)
+        worker.failed.connect(self._on_plugin_install_failed)
+        worker.finished.connect(self._on_plugin_install_worker_finished)
+        worker.start()
+
+    def _on_plugin_install_succeeded(self, result: Any) -> None:
+        """安装 worker 成功：隐藏按钮并显示中文成功信息（游戏版本 / 目标路径 / 重启生效）。"""
+        data = result if isinstance(result, dict) else {}
+        if not data.get("ok"):
+            self._on_plugin_install_failed(str(data.get("message") or "安装实时对局插件失败"))
+            return
+        version = str(data.get("game_version") or "").strip()
+        target = str(data.get("target") or "").strip()
+        # 重新检测一次，保证后续切页显示与真实安装状态一致（force 绕过「安装进行中」跳过）。
+        self.refresh_plugin_state(force=True)
+        if version and target:
+            self.plugin_label.setText(PLUGIN_INSTALL_DONE_FMT % (version, target))
+        elif version:
+            self.plugin_label.setText(PLUGIN_INSTALL_DONE_VERSION_FMT % version)
+        else:
+            self.plugin_label.setText(PLUGIN_INSTALL_DONE_TEXT)
+        button = self.install_plugin_button
+        button.setText(PLUGIN_BUTTON_TEXT)
+        button.setEnabled(True)
+        button.hide()
+
+    def _on_plugin_install_failed(self, message: Any) -> None:
+        """安装失败：状态行显示中文原因（模块已含处理建议），按钮恢复可再点。"""
+        text = str(message or "").strip() or "安装实时对局插件失败（未知原因）"
+        self.plugin_label.setText(text if text.startswith("插件：")
+                                  else (PLUGIN_INSTALL_FAILED_FMT % text))
+        button = self.install_plugin_button
+        button.setText(PLUGIN_BUTTON_TEXT)
+        button.setEnabled(True)
+        button.show()
+
+    def _on_plugin_install_worker_finished(self) -> None:
+        self._plugin_install_worker = None
+
     # ------------------------------------------------------------ 状态 / 主题 / 生命周期
     def _status_tooltip(self, text: str) -> str:
         """状态行 tooltip：状态文案 + 本人识别口径 + 我方队伍降级说明。"""
@@ -816,12 +1170,14 @@ class LiveBattlePage(QWidget):
             pass
 
     def shutdown(self) -> None:
-        """窗口关闭：先停匹配线程（QThread 未结束就析构会崩），再停本机监听。"""
+        """窗口关闭：先停匹配 / 插件安装线程（QThread 未结束就析构会崩），再停本机监听。"""
         self._listen_requested = False
         self._pending_battle = None
-        worker = self._match_worker
-        self._match_worker = None
-        if worker is not None:
+        for attribute_name in ("_match_worker", "_plugin_install_worker"):
+            worker = getattr(self, attribute_name, None)
+            setattr(self, attribute_name, None)
+            if worker is None:
+                continue
             try:
                 worker.cancel()
             except Exception:  # noqa: BLE001 - 退出路径不得抛异常

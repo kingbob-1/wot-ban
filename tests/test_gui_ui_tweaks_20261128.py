@@ -4,12 +4,16 @@
 对应需求（用户截图标注）：
 1. 截图打叉的 1 个按钮（「全部录像」）与 2 行提示语（结果表底部汇总行、底部状态栏
    「已返回录像页」）删除；用户补充「重新检测」按钮也删（有「手动选择游戏目录」就够）；
-2. 「最新完整录像」改名「刷新录像」并移到顶栏，录像区「手动选择…」同样移入顶栏；
-3. 顶栏顺序：刷新录像 / 手动选择… / 对局中 / 查昵称 / 主题[跟随系统] / 手动选择游戏目录 /
+2. 「最新完整录像」改名「刷新录像」并移到顶栏，录像区「手动选择」同样移入顶栏；
+3. 顶栏顺序：刷新录像 / 手动选择 / 实时对局 / 查昵称 / 主题[跟随系统] / 手动选择游戏目录 /
    更新名单（主题整体移到「手动选择游戏目录」左边）；
-4. 「对局中」「查昵称」不再用 Ghost 链接样式，与顶栏其他按钮一致；
+4. 「实时对局」改为主按钮（Primary，与「刷新录像」一致蓝底），「查昵称」保持常规按钮
+   （不再用 Ghost 链接样式）；
 5. 蓝底徽标改「完整 · N 人」（去掉「（可核对账号 ID）」括号内容）；
 6. 右侧明细面板第一张卡顶部与左侧结果表卡片顶部对齐。
+
+第五轮迭代（2026-11-28）：顶栏「手动选择…」去省略号改名「手动选择」；「对局中」按钮
+改名「实时对局」并设 objectName="Primary"（与「刷新录像」一致主题蓝底）。
 
 运行：``pytest tests/test_gui_ui_tweaks_20261128.py -q``。
 """
@@ -28,7 +32,7 @@ from src.app.service import AppService  # noqa: E402
 from src.config import load_config  # noqa: E402
 
 # 顶栏按钮顺序（2026-11-28 用户确认的 1 号方案，去掉「重新检测」）。
-HEADER_BUTTONS = ["刷新录像", "手动选择…", "对局中", "查昵称",
+HEADER_BUTTONS = ["刷新录像", "手动选择", "实时对局", "查昵称",
                   "手动选择游戏目录", "更新名单"]
 
 
@@ -88,12 +92,13 @@ def test_header_buttons_order_and_removals_20261128(qapp):
         header_texts = [button.text() for button in header.findChildren(QPushButton)]
         assert header_texts == HEADER_BUTTONS, header_texts
 
-        # 移入顶栏的两个入口：刷新录像（主按钮）/ 手动选择…（常规按钮）
+        # 移入顶栏的两个入口：刷新录像（主按钮）/ 手动选择（常规按钮，第五轮去省略号）
         assert window.scan_latest_button.parentWidget() is header
         assert window.manual_button.parentWidget() is header
         assert window.scan_latest_button.text() == "刷新录像"
         assert window.scan_latest_button.objectName() == "Primary"
         assert window.scan_latest_button.toolTip()
+        assert window.manual_button.text() == "手动选择"
         assert window.manual_button.toolTip()
 
         # 打叉 / 用户补充删除的三个入口：属性与界面都不存在
@@ -103,11 +108,16 @@ def test_header_buttons_order_and_removals_20261128(qapp):
         for text in ("全部录像", "重新检测", "最新完整录像"):
             assert text not in all_texts, (text, all_texts)
 
-        # 对局中 / 查昵称：常规按钮样式（不再 Ghost），与顶栏其他按钮一致
-        for button in (window.live_battle_button, window.ban_search_button):
-            assert button.objectName() != "Ghost", button.text()
-            assert button.objectName() == window.manual_game_button.objectName()
-            assert button.toolTip()
+        # 第五轮：「实时对局」改为主按钮 Primary（蓝底，与「刷新录像」一致）；
+        # 「查昵称」保持常规按钮（两者均不再 Ghost 链接样式）
+        assert window.live_battle_button.text() == "实时对局"
+        assert window.live_battle_button.objectName() == "Primary"
+        assert window.live_battle_button.objectName() == window.scan_latest_button.objectName()
+        assert window.live_battle_button.objectName() != "Ghost", window.live_battle_button.text()
+        assert window.live_battle_button.toolTip()
+        assert window.ban_search_button.objectName() != "Ghost"
+        assert window.ban_search_button.objectName() == window.manual_game_button.objectName()
+        assert window.ban_search_button.toolTip()
 
         # 主题（标签 + 下拉框）位于「手动选择游戏目录」左边
         layout = header.layout()
@@ -140,13 +150,16 @@ def test_replay_bar_has_no_scan_entries_20261128(qapp):
 
 # ---------------------------------------------------------------- 1 底部状态栏
 def test_statusbar_hidden_20261128(qapp):
-    """T3：底部状态栏整条隐藏；从「对局中」返回不再提示「已返回录像页」。"""
+    """T3：底部状态栏整条隐藏；从「实时对局」返回不再提示「已返回录像页」。"""
     window, service = _make_window()
     try:
         _settle(qapp)
         assert window.statusBar().isVisible() is False
         window.show_live_battle_page()
         _settle(qapp)
+        # 第五轮：顶栏按钮改名「实时对局」后，面向用户的状态栏提示同步改「实时对局」
+        assert "已切换到「实时对局」页面" in window.statusBar().currentMessage(), \
+            window.statusBar().currentMessage()
         window.show_replay_page()
         _settle(qapp)
         assert "已返回录像页" not in window.statusBar().currentMessage()

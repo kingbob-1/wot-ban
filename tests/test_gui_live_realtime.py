@@ -21,6 +21,7 @@
 测试替身：fake controller（QObject 信号）与 monkeypatch 的
 ``AppService.match_live_roster``；不真连游戏、不写游戏目录。
 """
+import json
 import os
 import socket
 import sys
@@ -86,6 +87,23 @@ RAW_BATTLE = {
     "ended": False,
     "players": RAW_PLAYERS,
 }
+
+# 实时页离线缓存隔离：每个用例独立 data_dir（不读写仓库 data/，避免真实「上一局」缓存
+# 让「页面初始无数据」类断言变成环境依赖）。
+_CURRENT_DATA_DIR = None
+
+
+@pytest.fixture(autouse=True)
+def isolated_live_data_dir(tmp_path):
+    """每个用例独立的 data_dir（实时页持久化落 tmp；模拟重启时同用例内共用）。"""
+    global _CURRENT_DATA_DIR
+    path = tmp_path / "data"
+    path.mkdir(parents=True, exist_ok=True)
+    _CURRENT_DATA_DIR = path
+    try:
+        yield path
+    finally:
+        _CURRENT_DATA_DIR = None
 
 
 # ---------------------------------------------------------------- 通用等待
@@ -215,7 +233,10 @@ def make_matches(players: list) -> list:
 
 def make_service(live_matches=None) -> AppService:
     """mock 业务门面 + 注入 ``match_live_roster``（默认按 make_matches 造真实命中）。"""
-    service = AppService(cfg=load_config(), mock=True)
+    cfg = load_config()
+    if _CURRENT_DATA_DIR is not None:
+        cfg.data_dir = _CURRENT_DATA_DIR
+    service = AppService(cfg=cfg, mock=True)
     matches_by_name = {}
     for item in (live_matches if live_matches is not None else make_matches(RAW_PLAYERS)):
         matches_by_name[item.nickname] = item
@@ -616,6 +637,115 @@ def test_switch_pages_keeps_live_and_replay_state_independent(qapp):
             assert window.live_battle_page.teams_panel.own_block.model.rowCount() == live_own_rows
             assert window.live_battle_page.get_battle()["battle_id"] == BATTLE_ID
         assert window._current_replay is sentinel
+    finally:
+        close_window(window, service)
+
+
+# ---------------------------------------------------------------- 5.5) 上一局持久化（需求5）
+def test_switch_pages_back_keeps_last_battle_in_memory(qapp):
+    """场景A：实时页显示一局 → 返回录像 → 再切回，仍显示上一局（内存保留、不重载清空）。"""
+    controller = FakeController()
+    window, service = make_window(qapp, controller=controller)
+    try:
+        window.live_battle_button.click()
+        settle(qapp)
+        assert window.start_live_listener() is True
+        controller.push_battle_started()
+        assert wait_until(qapp, lambda: bool(window.live_battle_page.get_matches()))
+        settle(qapp, 6)
+        page = window.live_battle_page
+        matches_before = [item.nickname for item in page.get_matches()]
+        rows_before = page.teams_panel.total_count()
+        assert rows_before == 4 and matches_before == [raw["name"] for raw in RAW_PLAYERS]
+        for _ in range(3):
+            window.live_battle_button.click()   # -> 录像页
+            settle(qapp)
+            assert window.page_stack.currentIndex() == 0
+            window.live_battle_button.click()   # -> 实时对局页
+            settle(qapp, 6)
+            assert window.page_stack.currentIndex() == 1
+            assert page.get_battle()["battle_id"] == BATTLE_ID
+            assert [item.nickname for item in page.get_matches()] == matches_before
+            assert page.teams_panel.total_count() == rows_before
+        # 内存已有本局 ⇒ 切页回来走「保留」而不是「恢复缓存」，状态行不得出现恢复标注
+        assert "已恢复上一局" not in page.status_text(), page.status_text()
+        assert "本局数据已就绪" in page.status_text()
+    finally:
+        close_window(window, service)
+
+
+def test_restart_restores_last_battle_from_disk_and_rematches(qapp, isolated_live_data_dir):
+    """场景B：关闭软件重开 → 切到实时对局页仍显示上一局，并按名册重新跑封禁匹配。
+
+    判据（弄红法）：删掉落盘 / load 恢复分支 ⇒ 重启后 get_matches() 空、battle_id 缺失 ⇒ 红。
+    """
+    data_dir = isolated_live_data_dir
+    controller = FakeController()
+    window, service = make_window(qapp, controller=controller)
+    try:
+        window.live_battle_button.click()
+        settle(qapp)
+        assert window.start_live_listener() is True
+        controller.push_battle_started()
+        assert wait_until(qapp, lambda: bool(window.live_battle_page.get_matches()))
+        settle(qapp, 6)
+        controller.push_battle_ended()
+        settle(qapp, 6)
+        assert window.live_battle_page.battle_badge_text() == "对局已结束"
+        cache = data_dir / "live_last_battle.json"
+        assert cache.is_file(), "对局结束也应落盘（重启后仍是「已结束」状态）"
+        # 运行产物在 data_dir 内（data/ 已被 .gitignore 覆盖）
+        assert cache.parent == data_dir
+        record = json.loads(cache.read_text(encoding="utf-8"))
+        assert record["schema"] == 1
+        assert record["battle_id"] == BATTLE_ID
+        assert record["ended"] is True
+        assert [item["name"] for item in record["players"]] == [raw["name"] for raw in RAW_PLAYERS]
+    finally:
+        close_window(window, service)
+
+    # 模拟重启：全新 MainWindow + 全新 fake controller（latest_battle 为空）+ 同 cfg data_dir；
+    # 不启动监听、不推新局，只能靠磁盘缓存恢复。
+    restarted, restarted_service = make_window(qapp, controller=FakeController())
+    try:
+        assert restarted.live_battle_page.latest_battle() is None
+        restarted.live_battle_button.click()
+        settle(qapp, 6)
+        page = restarted.live_battle_page
+        assert wait_until(qapp, lambda: bool(page.get_matches()), timeout_s=20), \
+            "重启后应按缓存名册重新跑封禁匹配"
+        settle(qapp, 6)
+        assert page.get_battle()["battle_id"] == BATTLE_ID
+        assert page.get_battle()["map"] == RAW_BATTLE["map"]
+        assert [item.nickname for item in page.get_matches()] == [raw["name"] for raw in RAW_PLAYERS]
+        assert "已恢复上一局" in page.status_text(), page.status_text()
+        assert "对局已结束" in page.status_text(), page.status_text()
+        assert page.battle_badge_text() == "对局已结束"
+        assert page.teams_panel.total_count() == 4
+        own, enemy = page.get_sides()
+        assert (len(own), len(enemy)) == (2, 2)
+        summary = page.teams_panel.summary_label.text()
+        assert "命中 2 人" in summary, summary
+        assert "对局已结束" in summary, summary
+    finally:
+        close_window(restarted, restarted_service)
+
+
+def test_corrupt_cache_file_does_not_crash_page(qapp, isolated_live_data_dir):
+    """缓存损坏：切到实时对局页不崩、按空态处理（不显示脏数据、不抛异常）。"""
+    (isolated_live_data_dir / "live_last_battle.json").write_text(
+        "{broken json", encoding="utf-8")
+    window, service = make_window(qapp, controller=FakeController())
+    try:
+        window.live_battle_button.click()
+        settle(qapp, 6)
+        page = window.live_battle_page
+        assert page.get_battle() == {}
+        assert page.get_matches() == []
+        assert page.teams_panel.total_count() == 0
+        assert page.status_text() == LITERAL_STATUS_LINE, page.status_text()
+        assert page.empty_title.text() == LITERAL_EMPTY_TITLE
+        assert page.battle_badge_text() == "未连接"
     finally:
         close_window(window, service)
 

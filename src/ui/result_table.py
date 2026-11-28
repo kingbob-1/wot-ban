@@ -86,7 +86,7 @@ RESULT_HEADER_HEIGHT = 26
 
 # 录像页空态默认文案（实时页传入自己的中性空态文案）。
 RESULT_EMPTY_TITLE = "暂无对局数据"
-RESULT_EMPTY_HINT = "请先点击顶栏「刷新录像」扫描录像；也可以「手动选择…」单个 .wotreplay 文件。"
+RESULT_EMPTY_HINT = "请先点击顶栏「刷新录像」扫描录像；也可以「手动选择」单个 .wotreplay 文件。"
 
 # 标色筛选：索引 -> 模型 level 值。
 LEVEL_FILTER_LABELS = ["全部", "红标（≥2 次）", "黄标（1 次）"]

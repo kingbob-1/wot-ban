@@ -3,7 +3,7 @@
 
 界面全部代码构建（无 .ui 文件）。窗口 16:9 可缩放，默认 1920×1080（屏幕可用区域
 不足时等比收缩）；字体微软雅黑、高 DPI 由 Qt 处理。2026-11-28 顶栏改为：刷新录像 /
-手动选择… / 对局中 / 查昵称 / 主题（标签 + 下拉框）/ 手动选择游戏目录 / 更新名单
+手动选择 / 实时对局 / 查昵称 / 主题（标签 + 下拉框）/ 手动选择游戏目录 / 更新名单
 （「全部录像」「重新检测」入口移除；底部状态栏与结果表底部汇总行同时隐藏/移除）。
 录像区只保留「当前对局」下拉与解析进度。数据状态页仍保留 ``open_data_status()``
 供开发 / QA 脚本直接调用。
@@ -129,7 +129,7 @@ except ImportError:  # 直接以脚本方式运行时的兜底
         player_clan_id,
     )
 
-# 2026-11-28：扫描入口改为顶栏「刷新录像 / 手动选择…」两个；「全部录像」按钮移除，
+# 2026-11-28：扫描入口改为顶栏「刷新录像 / 手动选择」两个；「全部录像」按钮移除，
 # 但 service 层 all / recent 能力与 config.default_scan_days 不变（启动自动扫描仍走 all）。
 SCAN_MODE_LABELS = {"latest": "刷新录像", "all": "全部录像", "file": "手动选择"}
 
@@ -137,7 +137,7 @@ SCAN_MODE_LABELS = {"latest": "刷新录像", "all": "全部录像", "file": "�
 FIRST_RUN_FLOW_META_KEY = "first_run_flow_done"
 
 # 「查询结果」区域（标题 / 筛选 / 结果表 / 汇总）的公共构建已抽到
-# ``src/ui/result_table.py``（T21：录像结果页与实时「对局中」页共用，
+# ``src/ui/result_table.py``（T21：录像结果页与实时对局页共用，
 # 保证两处列 / 分组 / 标色 / 排序 / 筛选 / 汇总 / 明细口径一致）。
 # ``RESULT_TITLE_BASE`` / ``OUTCOME_*`` / ``RESULT_*`` 常量与 ``ResultRowDelegate``
 # 由该模块导入并在本模块保持同名可用（兼容既有测试 / 脚本）。
@@ -261,7 +261,7 @@ class MainWindow(QMainWindow):
                  live_controller: Any = None, start_live_listener: bool = False) -> None:
         super().__init__(parent)
         self.service = service
-        # T21：实时「对局中」页的本机桥接 controller（生产由 run_app 以
+        # T21：实时对局页的本机桥接 controller（生产由 run_app 以
         # ``start_live_listener=True`` 构造并在 auto_start 里自动启动；测试可注入
         # fake controller，默认构造不启动监听、不占端口）。
         self._live_controller = live_controller
@@ -322,11 +322,11 @@ class MainWindow(QMainWindow):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
         root.addWidget(self._build_header())
-        # 录像区（当前对局下拉 / 进度行）只属于录像页；切到「对局中」页时隐藏，
+        # 录像区（当前对局下拉 / 进度行）只属于录像页；切到「实时对局」页时隐藏，
         # 把纵向空间让给与录像结果页同款的结果表（切页不销毁其状态）。
         self._replay_bar = self._build_replay_bar()
         root.addWidget(self._replay_bar)
-        # T16：外层页面栈（页 0 录像页 / 页 1「对局中」页）。切换只改当前页索引，
+        # T16：外层页面栈（页 0 录像页 / 页 1「实时对局」页）。切换只改当前页索引，
         # 不销毁也不修改录像页内的结果表 / 当前录像 / 选中行。
         self.page_stack = QStackedWidget()
         self.page_stack.setObjectName("PageStack")
@@ -350,12 +350,13 @@ class MainWindow(QMainWindow):
         元信息行、「本地真实数据」徽标与「本机环境」路径信息行全部移除。
         1.0 定稿：再移除「数据状态」按钮；数据状态页保留 ``open_data_status()`` 内部入口。
         T1：主题三档（浅色 / 深色 / 跟随系统，默认跟随系统），运行期即时生效。
-        T5：新增「查昵称」入口；T16：新增「对局中」页面入口（见 ``live_battle``）。
+        T5：新增「查昵称」入口；T16：新增「实时对局」页面入口（见 ``live_battle``）。
         2026-11-28 用户改版（本页反馈第 2 / 3 / 4 项）：
-        - 「最新完整录像」改名「刷新录像」并移到顶栏；录像区「手动选择…」同样移入；
+        - 「最新完整录像」改名「刷新录像」并移到顶栏；录像区「手动选择」同样移入；
         - 「全部录像」「重新检测」入口移除（启动自动扫描仍走 all；手动选择游戏目录会
           重新探测环境）；
-        - 「对局中 / 查昵称」不再用 Ghost 链接样式，改成与顶栏其他按钮一致的常规按钮；
+        - 「对局中」改名「实时对局」并改为主按钮样式（objectName="Primary"，与
+          「刷新录像」一致主题蓝底）；「查昵称」保持常规按钮（均不再用 Ghost 链接样式）；
         - 主题（标签 + 下拉框）整体移到「手动选择游戏目录」左边。
         """
         header = QFrame()
@@ -372,18 +373,19 @@ class MainWindow(QMainWindow):
         layout.addWidget(version)
         layout.addStretch(1)
         # 录像入口（原录像区扫描按钮，2026-11-28 移入顶栏）：
-        # 「刷新录像」= 扫描录像目录并定位最近一局完整录像；「手动选择…」= 指定单个文件。
+        # 「刷新录像」= 扫描录像目录并定位最近一局完整录像；「手动选择」= 指定单个文件。
         self.scan_latest_button = QPushButton("刷新录像")
         self.scan_latest_button.setObjectName("Primary")
         self.scan_latest_button.setToolTip("重新扫描录像目录，定位最近一局完整录像并查询")
-        self.manual_button = QPushButton("手动选择…")
+        self.manual_button = QPushButton("手动选择")
         self.manual_button.setToolTip("手动选择一个 .wotreplay 文件进行查询")
         layout.addWidget(self.scan_latest_button)
         layout.addWidget(self.manual_button)
-        # T16：「对局中」入口（不依赖录像；切到独立页面，不影响当前录像与查询结果）。
-        self.live_battle_button = QPushButton("对局中")
+        # T16：「实时对局」入口（不依赖录像；切到独立页面，不影响当前录像与查询结果）。
+        self.live_battle_button = QPushButton("实时对局")
+        self.live_battle_button.setObjectName("Primary")
         self.live_battle_button.setToolTip(
-            "切换到「对局中」页面（实时查看本局玩家与历史封禁记录；"
+            "切换到「实时对局」页面（实时查看本局玩家与历史封禁记录；"
             "再点一次返回录像页，不丢当前录像）"
         )
         # T5：「查昵称」入口（不依赖录像，打开非模态查询窗口，不影响当前对局）。
@@ -427,8 +429,8 @@ class MainWindow(QMainWindow):
     def _build_replay_bar(self) -> Any:
         """录像区（只读信息行）：当前对局下拉 + 完整/partial 徽标 + 解析进度。
 
-        2026-11-28 用户改版：原「最新完整录像 / 全部录像 / 手动选择…」三个扫描入口
-        全部移出（刷新录像 / 手动选择… 移到顶栏，全部录像入口删除）；本区不再有按钮，
+        2026-11-28 用户改版：原「最新完整录像 / 全部录像 / 手动选择」三个扫描入口
+        全部移出（刷新录像 / 手动选择 移到顶栏，全部录像入口删除）；本区不再有按钮，
         只保留当前对局选择与进度/取消。
         """
         card = QFrame()
@@ -486,7 +488,7 @@ class MainWindow(QMainWindow):
         return container
 
     def _build_table_area(self) -> Any:
-        """结果表区域：公共 ``ResultTablePanel``（T21 起录像页与实时「对局中」页共用）。
+        """结果表区域：公共 ``ResultTablePanel``（T21 起录像页与实时对局页共用）。
 
         面板内部构建与原实现逐项一致（标题 / 筛选 / 空态 / 结果表 / 汇总），这里把
         面板内的控件暴露为同名窗口属性，保证既有业务方法与测试继续直接访问
@@ -562,7 +564,7 @@ class MainWindow(QMainWindow):
             self.table.viewport().update()
         except Exception:  # noqa: BLE001
             pass
-        # T21：实时「对局中」页的结果表同样走 theme 动态取色。
+        # T21：实时对局页的结果表同样走 theme 动态取色。
         try:
             self.live_battle_page.refresh_theme()
         except Exception:  # noqa: BLE001
@@ -601,7 +603,7 @@ class MainWindow(QMainWindow):
     def _connect_signals(self) -> None:
         self.update_button.clicked.connect(self._on_update_clicked)
         self.ban_search_button.clicked.connect(self._on_ban_search_clicked)
-        # T16：顶栏「对局中」按钮 + 页内「返回录像」按钮（外层页面栈互切）。
+        # T16：顶栏「实时对局」按钮 + 页内「返回录像」按钮（外层页面栈互切）。
         self.live_battle_button.clicked.connect(self._on_live_battle_clicked)
         back_requested = getattr(self.live_battle_page, "back_requested", None)
         if back_requested is not None:
@@ -813,16 +815,16 @@ class MainWindow(QMainWindow):
         except Exception:  # noqa: BLE001 - 退出路径不得抛异常
             pass
 
-    # ------------------------------------------------------------ T16 对局中页面
+    # ------------------------------------------------------------ T16 实时对局页面
     def _on_live_battle_clicked(self, _checked: bool = False) -> None:
-        """顶栏「对局中」按钮：切到「对局中」页面；已在该页时再点一次返回录像页。"""
+        """顶栏「实时对局」按钮：切到「实时对局」页面；已在该页时再点一次返回录像页。"""
         if self.is_live_battle_page_active():
             self.show_replay_page()
         else:
             self.show_live_battle_page()
 
     def show_live_battle_page(self) -> None:
-        """切到「对局中」页面（只切外层页面栈，不触碰录像结果 / 模型 / 选中行）。"""
+        """切到「实时对局」页面（只切外层页面栈，不触碰录像结果 / 模型 / 选中行）。"""
         stack = getattr(self, "page_stack", None)
         if stack is None:
             return
@@ -831,7 +833,7 @@ class MainWindow(QMainWindow):
             replay_bar.setVisible(False)
         stack.setCurrentIndex(1)
         self._show_status_message(
-            "已切换到「对局中」页面（实时数据来自本机桥接，不影响当前录像）", 6000)
+            "已切换到「实时对局」页面（实时数据来自本机桥接，不影响当前录像）", 6000)
 
     def show_replay_page(self) -> None:
         """切回录像页：当前录像、结果表模型、选中行原样保留。"""
@@ -848,7 +850,7 @@ class MainWindow(QMainWindow):
         # 2026-11-28：底部状态栏整条隐藏后不再提示「已返回录像页」（用户截图打叉）。
 
     def is_live_battle_page_active(self) -> bool:
-        """当前是否停在「对局中」页面（测试 / 截图脚本用）。"""
+        """当前是否停在「实时对局」页面（测试 / 截图脚本用）。"""
         stack = getattr(self, "page_stack", None)
         return stack is not None and stack.currentIndex() == 1
 
@@ -1365,7 +1367,7 @@ class MainWindow(QMainWindow):
         if not self._current_replays:
             self._show_empty(
                 "未找到录像文件",
-                "录像目录（%s）中没有找到 .wotreplay 文件：请确认游戏已产生录像，或点击「手动选择…」指定文件。"
+                "录像目录（%s）中没有找到 .wotreplay 文件：请确认游戏已产生录像，或点击「手动选择」指定文件。"
                 % self.service.cfg.replay_dir,
             )
             self.progress_label.setText("扫描完成：0 个录像")

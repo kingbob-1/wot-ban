@@ -1,0 +1,1249 @@
+# -*- coding: utf-8 -*-
+"""对局中插件安装核心：游戏版本探测 / 安装状态 / 本地发行目录 / 远端拉取 / 复制安装。
+
+用途
+----
+给工具「安装插件」按钮与状态提示提供**纯逻辑、无 Qt、纯标准库**的实现：
+
+1. ``detect_game_version(game_dir)``：从 ``<游戏目录>/version.xml`` 解析 ``v.X.Y.Z.W``，
+   失败回退 ``<游戏目录>/mods`` 下最新的 4 段数字版本目录，再失败返回 ``None``；
+2. ``detect_plugin_state(cfg=..., project_root=...)``：返回 ``PluginState``，中文 ``message``
+   可直接显示在界面上（已安装 / 未安装 / 无游戏目录 / 无法确认版本 / 版本不匹配）；
+3. ``ensure_plugin_file(game_version, ...)``：先找本地 ``plugin_dist``，
+   缺文件/校验失败时按远端 ``index.json`` 用 ``urllib`` 下载（``.part`` 临时文件 ->
+   sha256/size 校验 -> ``os.replace`` 原子落盘）；
+4. ``install_plugin(cfg=..., ...)``：探测 -> 获取插件文件 -> 复制到
+   ``<游戏目录>/mods/<游戏版本>/``（幂等；只复制、不删除、不覆盖无关文件）。
+
+设计约束
+--------
+- **错误一律降级为中文 message**（返回 ``dict`` / ``PluginState``），不向调用方抛异常；
+  失败时 ``ok=False`` / ``can_install=False``，界面直接展示 ``message`` 即可。
+- **远端地址可参数覆盖**：``ensure_plugin_file(..., index_url=..., base_url=...)``；
+  测试用 ``file://`` 指向临时假 index + payload，**禁止测试真连 GitHub**。
+- **默认走系统代理**：直接使用 ``urllib.request.urlopen`` 的默认 opener（不写死代理、
+  不禁用代理），与工具其它网络链路口径一致；``file://`` URL 不经过代理。
+- 可在 ``ServiceWorker`` 后台线程调用；下载器有模块级锁，重复安装/并发调用不会把
+  同一个 ``.part`` 文件写坏。
+- **不写真实游戏目录**：安装动作只写 ``<游戏目录>/mods/<版本>/`` 下的目标插件文件，
+  由用户显式点「安装插件」触发；本模块其余函数只读。
+
+远端约定（与 GitHub 仓库 ``master`` 分支的 ``plugin_dist/`` 一致）
+------------------------------------------------------------------
+index.json::
+
+    {
+      "schema": 1,
+      "updated_at": "2026-11-28",
+      "plugins": [
+        {
+          "file": "wotban_bridge_0.1.1_2.4.2.0.wotmod",
+          "mod_version": "0.1.1",
+          "game_version": "2.4.2.0",
+          "sha256": "<64 位小写十六进制>",
+          "size": 53432
+        }
+      ]
+    }
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import sys
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import asdict, dataclass, replace
+from datetime import date
+from pathlib import Path
+from typing import Any, Optional
+
+# ============================================================ 常量（模块顶层）
+# 本地发行目录名：开发态 = 项目根/plugin_dist；便携包态 = 包根/plugin_dist。
+PLUGIN_DIST_DIR_NAME = "plugin_dist"
+PLUGIN_INDEX_FILE_NAME = "index.json"
+PLUGIN_INDEX_SCHEMA = 1
+PLUGIN_FILE_PREFIX = "wotban_bridge_"
+PLUGIN_FILE_SUFFIX = ".wotmod"
+# 远端 raw 基址（公开仓库 master 分支）；参数 index_url/base_url 可覆盖（测试用 file://）。
+PLUGIN_REMOTE_INDEX_URL = (
+    "https://raw.githubusercontent.com/kingbob-1/wot-ban/master/plugin_dist/index.json"
+)
+PLUGIN_REMOTE_BASE_URL = (
+    "https://raw.githubusercontent.com/kingbob-1/wot-ban/master/plugin_dist/"
+)
+DEFAULT_TIMEOUT_S = 30.0
+DOWNLOAD_CHUNK_SIZE = 256 * 1024
+# 模块所在项目根（src/plugin_install.py 的上一级目录）；便携包态 = 包根。
+MODULE_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+# PluginState.reason 取值（界面可用它做分支，message 用于直接展示）
+REASON_OK = "ok"
+REASON_NO_GAME_DIR = "no_game_dir"
+REASON_NO_VERSION = "no_version"
+REASON_NOT_INSTALLED = "not_installed"
+REASON_MISMATCH = "mismatch"
+REASON_ERROR = "error"
+
+# ``wotban_bridge_<插件版本>_<游戏版本>.wotmod``：插件版本 3 段、游戏版本 4 段数字。
+_WOTMOD_NAME_RE = re.compile(
+    r"^wotban_bridge_(\d{1,4}(?:\.\d{1,4}){2})_(\d{1,4}(?:\.\d{1,4}){3})\.wotmod$",
+    re.IGNORECASE,
+)
+# version.xml 里的 ``v.2.4.2.0``；失败再退化为裸的 4 段数字。
+_VERSION_TOKEN_RE = re.compile(r"[vV]\.\s*(\d{1,4}(?:\.\d{1,4}){3})")
+_VERSION_FALLBACK_RE = re.compile(r"\b(\d{1,4}(?:\.\d{1,4}){3})\b")
+_MODS_VERSION_NAME_RE = re.compile(r"^\d{1,4}(?:\.\d{1,4}){3}$")
+_URL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.\-]*:")
+
+# 同一进程内多个 worker 同时下载插件时串行化（避免 .part 互相踩）。
+_DOWNLOAD_LOCK = threading.Lock()
+
+
+# ============================================================ 数据结构
+@dataclass(frozen=True)
+class PluginState:
+    """插件安装状态（界面只读；中文 ``message`` 可直接展示）。
+
+    字段
+    ----
+    game_dir: 游戏目录（未检测到为 ``""``）。
+    game_version: 当前游戏版本（``X.Y.Z.W``；无法确认时为 ``""``）。
+    installed: 当前版本 ``mods`` 目录下是否已存在 ``wotban_bridge_*.wotmod``。
+    installed_files: 已安装插件文件名 tuple（basename）。
+    dist_dir: 本地发行目录 ``plugin_dist`` 路径（不存在也给出预期路径）。
+    dist_files: 本地发行目录内合法命名的 ``.wotmod`` 文件名 tuple。
+    message: 中文提示，可直接给界面展示。
+    can_install: 当前是否具备安装条件（已知游戏目录 + 游戏版本）。
+    reason: 机器可读原因码：ok / no_game_dir / no_version / not_installed /
+        mismatch / error（见模块常量 REASON_*）。
+    """
+
+    game_dir: str = ""
+    game_version: str = ""
+    installed: bool = False
+    installed_files: tuple = ()
+    dist_dir: str = ""
+    dist_files: tuple = ()
+    message: str = ""
+    can_install: bool = False
+    reason: str = REASON_ERROR
+
+    def to_dict(self) -> dict:
+        """导出为 JSON 友好的字典（tuple -> list）。"""
+        payload = asdict(self)
+        payload["installed_files"] = list(self.installed_files)
+        payload["dist_files"] = list(self.dist_files)
+        return payload
+
+
+# ============================================================ 路径 / 文本工具
+def _safe_path(value: Any) -> Optional[Path]:
+    """把任意路径值转成 ``Path``；``None`` / 非法值返回 ``None``（不抛异常）。"""
+    if value is None:
+        return None
+    try:
+        text = str(value).strip()
+    except Exception:  # noqa: BLE001 - 极端对象转字符串失败也降级
+        return None
+    if not text:
+        return None
+    try:
+        return Path(text).expanduser()
+    except (TypeError, ValueError, OSError):
+        return None
+
+
+def _is_dir(path: Optional[Path]) -> bool:
+    """安全判断目录是否存在（吞掉权限/路径异常）。"""
+    if path is None:
+        return False
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def _is_file(path: Optional[Path]) -> bool:
+    """安全判断文件是否存在（吞掉权限/路径异常）。"""
+    if path is None:
+        return False
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _match_version_text(text: str) -> Optional[str]:
+    """从任意文本里提取 ``X.Y.Z.W`` 游戏版本（优先 ``v.`` 前缀写法）。"""
+    match = _VERSION_TOKEN_RE.search(text or "")
+    if match:
+        return match.group(1)
+    match = _VERSION_FALLBACK_RE.search(text or "")
+    return match.group(1) if match else None
+
+
+def _read_game_version_xml(game_dir: Path) -> Optional[str]:
+    """读 ``<game_dir>/version.xml`` 解析版本号；文件缺失/损坏/无版本号返回 ``None``。"""
+    version_file = game_dir / "version.xml"
+    if not _is_file(version_file):
+        return None
+    try:
+        raw = version_file.read_bytes()
+    except OSError:
+        return None
+    # 官方 version.xml 为 UTF-8；容忍 BOM / UTF-16 / GBK 变体（坏解码就换下一种）。
+    for encoding in ("utf-8-sig", "utf-16", "gbk"):
+        try:
+            text = raw.decode(encoding)
+        except (UnicodeError, LookupError):
+            continue
+        version = _match_version_text(text)
+        if version:
+            return version
+    return None
+
+
+def _latest_mods_version_dir(game_dir: Path) -> Optional[str]:
+    """回退探测：``<game_dir>/mods`` 下最新的 4 段数字版本目录名。"""
+    mods_dir = game_dir / "mods"
+    if not _is_dir(mods_dir):
+        return None
+    try:
+        children = sorted(mods_dir.iterdir())
+    except OSError:
+        return None
+    best_name: Optional[str] = None
+    best_key: tuple = ()
+    for child in children:
+        if not _is_dir(child):
+            continue
+        name = child.name
+        if not _MODS_VERSION_NAME_RE.match(name):
+            continue
+        key = tuple(int(part) for part in name.split("."))
+        if best_name is None or key > best_key:
+            best_name, best_key = name, key
+    return best_name
+
+
+def detect_game_version(game_dir: Any) -> Optional[str]:
+    """探测游戏版本（``X.Y.Z.W``）；失败返回 ``None``，**不抛异常**。
+
+    解析顺序：``<game_dir>/version.xml`` 的 ``v.X.Y.Z.W`` ->
+    ``<game_dir>/mods`` 下最新 4 段数字版本目录 -> ``None``。
+    """
+    root = _safe_path(game_dir)
+    if root is None or not _is_dir(root):
+        return None
+    version = _read_game_version_xml(root)
+    if version:
+        return version
+    return _latest_mods_version_dir(root)
+
+
+# ============================================================ 文件名 / 哈希 / 版本
+def parse_wotmod_filename(name: Any) -> Optional[tuple]:
+    """解析 ``wotban_bridge_<插件版本>_<游戏版本>.wotmod``，返回 (mod_version, game_version)。"""
+    match = _WOTMOD_NAME_RE.match(str(name or "").strip())
+    if not match:
+        return None
+    return match.group(1), match.group(2)
+
+
+def version_key(value: Any) -> tuple:
+    """把 ``0.1.1`` / ``2.4.2.0`` 转成可比较的整数 tuple；非法值返回 ``(0,)``。"""
+    try:
+        parts = str(value or "").strip().split(".")
+        return tuple(int(part) for part in parts)
+    except (TypeError, ValueError):
+        return (0,)
+
+
+def sha256_file(path: Any) -> str:
+    """计算文件 sha256（小写十六进制）；读失败返回 ``""``。"""
+    target = _safe_path(path)
+    if target is None or not _is_file(target):
+        return ""
+    digest = hashlib.sha256()
+    try:
+        with target.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+    except OSError:
+        return ""
+    return digest.hexdigest()
+
+
+def _file_size(path: Optional[Path]) -> int:
+    """安全取文件字节大小；失败返回 ``-1``。"""
+    if path is None or not _is_file(path):
+        return -1
+    try:
+        return int(path.stat().st_size)
+    except OSError:
+        return -1
+
+
+# ============================================================ plugin_dist 扫描
+def iter_release_wotmods(directory: Any) -> list:
+    """列出目录下**合法命名**的发布用 ``.wotmod``（``wotban_bridge_<modver>_<gamever>.wotmod``）。"""
+    target = _safe_path(directory)
+    if target is None or not _is_dir(target):
+        return []
+    try:
+        children = sorted(target.iterdir())
+    except OSError:
+        return []
+    paths = []
+    for child in children:
+        if not _is_file(child):
+            continue
+        if parse_wotmod_filename(child.name):
+            paths.append(child)
+    return paths
+
+
+def _list_bridge_names(directory: Optional[Path]) -> list:
+    """列出目录下所有 ``wotban_bridge_*.wotmod`` 文件名（含命名不规范者，用于状态提示）。"""
+    if directory is None or not _is_dir(directory):
+        return []
+    try:
+        children = sorted(directory.iterdir())
+    except OSError:
+        return []
+    names = []
+    for child in children:
+        if not _is_file(child):
+            continue
+        name = child.name
+        lower = name.lower()
+        if lower.startswith(PLUGIN_FILE_PREFIX.lower()) and lower.endswith(PLUGIN_FILE_SUFFIX):
+            names.append(name)
+    return names
+
+
+def _pick_latest_release(names: list, game_version: str) -> str:
+    """在一组文件名里挑出指定游戏版本下**插件版本最高**的文件名；没有返回 ``""``。"""
+    best_name = ""
+    best_key: tuple = ()
+    for name in names or []:
+        parsed = parse_wotmod_filename(name)
+        if parsed is None:
+            continue
+        mod_version, file_game_version = parsed
+        if file_game_version != game_version:
+            continue
+        key = version_key(mod_version)
+        if not best_name or key > best_key:
+            best_name, best_key = name, key
+    return best_name
+
+
+def _filename_game_version(name: str) -> str:
+    """从文件名取游戏版本；命名不规范返回 ``""``。"""
+    parsed = parse_wotmod_filename(name)
+    return parsed[1] if parsed else ""
+
+
+# ============================================================ index.json
+def _find_index_entry(index: Optional[dict], file_name: str) -> Optional[dict]:
+    """在 index 里按文件名查条目（不存在/格式不对返回 ``None``）。"""
+    if not isinstance(index, dict):
+        return None
+    plugins = index.get("plugins")
+    if not isinstance(plugins, list):
+        return None
+    for entry in plugins:
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("file") or "") == file_name:
+            return entry
+    return None
+
+
+def _entry_sha256(entry: Optional[dict]) -> str:
+    """取 index 条目的 sha256（小写）；缺失/非法返回 ``""``。"""
+    if not isinstance(entry, dict):
+        return ""
+    value = str(entry.get("sha256") or "").strip().lower()
+    return value if re.fullmatch(r"[0-9a-f]{64}", value) else ""
+
+
+def _entry_size(entry: Optional[dict]) -> int:
+    """取 index 条目的 size；缺失/非法返回 ``-1``。"""
+    if not isinstance(entry, dict):
+        return -1
+    try:
+        return int(entry.get("size"))
+    except (TypeError, ValueError):
+        return -1
+
+
+def load_plugin_index(dist_dir: Any) -> Optional[dict]:
+    """读取 ``<dist_dir>/index.json``；缺失 / 非法 JSON / 顶层非对象返回 ``None``。"""
+    target = _safe_path(dist_dir)
+    if target is None:
+        return None
+    index_path = target / PLUGIN_INDEX_FILE_NAME
+    if not _is_file(index_path):
+        return None
+    try:
+        raw = index_path.read_bytes()
+        data = json.loads(raw.decode("utf-8-sig"))
+    except (OSError, UnicodeError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _plugin_index_has_file(index: Optional[dict], file_name: str) -> bool:
+    """index 里是否有该文件名的条目。"""
+    return _find_index_entry(index, file_name) is not None
+
+
+def _entry_sort_key(entry: dict) -> tuple:
+    """index 条目排序键：游戏版本 -> 插件版本 -> 文件名。"""
+    return (
+        version_key(entry.get("game_version")),
+        version_key(entry.get("mod_version")),
+        str(entry.get("file") or ""),
+    )
+
+
+def build_plugin_index(entries: list, updated_at: Any = None) -> dict:
+    """由条目列表生成 index.json 内容（文件名解析出 mod/game 版本，按版本排序）。"""
+    plugins = []
+    for raw in entries or []:
+        if not isinstance(raw, dict):
+            continue
+        file_name = str(raw.get("file") or "")
+        parsed = parse_wotmod_filename(file_name)
+        if parsed is None:
+            continue
+        mod_version, game_version = parsed
+        try:
+            size = int(raw.get("size"))
+        except (TypeError, ValueError):
+            size = 0
+        plugins.append(
+            {
+                "file": file_name,
+                "mod_version": mod_version,
+                "game_version": game_version,
+                "sha256": str(raw.get("sha256") or "").strip().lower(),
+                "size": size,
+            }
+        )
+    plugins.sort(key=_entry_sort_key)
+    return {
+        "schema": PLUGIN_INDEX_SCHEMA,
+        "updated_at": str(updated_at or date.today().isoformat()),
+        "plugins": plugins,
+    }
+
+
+def write_plugin_index(dist_dir: Any, entries: list, updated_at: Any = None) -> Path:
+    """把条目写成 ``<dist_dir>/index.json``（UTF-8、2 空格缩进、末尾换行）。"""
+    target_dir = _safe_path(dist_dir)
+    if target_dir is None:
+        raise ValueError("插件发行目录无效：%r" % (dist_dir,))
+    target_dir.mkdir(parents=True, exist_ok=True)
+    payload = build_plugin_index(entries, updated_at=updated_at)
+    content = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    target = target_dir / PLUGIN_INDEX_FILE_NAME
+    target.write_text(content, encoding="utf-8", newline="\n")
+    return target
+
+
+# ============================================================ 日志 / 配置
+def _log(logger: Any, level: str, message: str) -> None:
+    """调用方传入的 logger（标准 logging.Logger）；为空/异常时静默跳过。"""
+    if logger is None:
+        return
+    method = getattr(logger, level, None)
+    if not callable(method):
+        return
+    try:
+        method(message)
+    except Exception:  # noqa: BLE001 - 日志失败不得影响主流程
+        pass
+
+
+def _import_config_module() -> Any:
+    """导入 ``src.config``（兼容包内 import 与直接以脚本运行两种方式）。"""
+    try:
+        from . import config as config_module
+    except ImportError:  # python src/plugin_install.py
+        root = str(MODULE_PROJECT_ROOT)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        from src import config as config_module
+    return config_module
+
+
+def _load_default_config() -> Any:
+    """无 cfg 传入时按默认配置加载（含自动探测；verbose=False 不打印）。"""
+    return _import_config_module().load_config(verbose=False)
+
+
+def _resolve_environment(cfg: Any = None, project_root: Any = None) -> tuple:
+    """返回 (project_root, game_dir)；``cfg`` 为空时尝试加载默认配置找游戏目录。"""
+    if cfg is None:
+        try:
+            cfg = _load_default_config()
+        except Exception:  # noqa: BLE001 - 配置加载失败按「无游戏目录」降级
+            cfg = None
+    root: Optional[Path] = None
+    if project_root is not None:
+        root = _safe_path(project_root)
+    if root is None and cfg is not None:
+        root = _safe_path(getattr(cfg, "project_root", None))
+    if root is None:
+        root = MODULE_PROJECT_ROOT
+    game_dir = _safe_path(getattr(cfg, "game_dir", None)) if cfg is not None else None
+    return root, game_dir
+
+
+# ============================================================ 状态检测
+def _make_state(base: PluginState, **changes: Any) -> PluginState:
+    """基于既有状态派生一个新状态（frozen dataclass 用 dataclasses.replace）。"""
+    return replace(base, **changes)
+
+
+def _build_plugin_state(cfg: Any, project_root: Any) -> PluginState:
+    """detect_plugin_state 的实际实现（外层负责兜底异常）。"""
+    root, game_dir = _resolve_environment(cfg, project_root)
+    dist_dir = root / PLUGIN_DIST_DIR_NAME
+    dist_names = tuple(path.name for path in iter_release_wotmods(dist_dir))
+    base = PluginState(
+        game_dir=str(game_dir) if game_dir is not None else "",
+        dist_dir=str(dist_dir),
+        dist_files=dist_names,
+    )
+
+    if game_dir is None:
+        return _make_state(
+            base,
+            message="未检测到游戏目录：请先「手动选择游戏目录」，再安装实时对局插件",
+            can_install=False,
+            reason=REASON_NO_GAME_DIR,
+        )
+    if not _is_dir(game_dir):
+        return _make_state(
+            base,
+            message="游戏目录不存在：%s；请重新「手动选择游戏目录」" % game_dir,
+            can_install=False,
+            reason=REASON_NO_GAME_DIR,
+        )
+
+    version = detect_game_version(game_dir)
+    if not version:
+        return _make_state(
+            base,
+            message="无法确认游戏版本：游戏目录下没有可解析的 version.xml，"
+                    "mods 目录也没有 4 段数字版本子目录",
+            can_install=False,
+            reason=REASON_NO_VERSION,
+        )
+
+    mods_version_dir = game_dir / "mods" / version
+    installed_names = _list_bridge_names(mods_version_dir)
+    best_release = _pick_latest_release(list(dist_names), version)
+    state = _make_state(
+        base,
+        game_version=version,
+        installed=bool(installed_names),
+        installed_files=tuple(installed_names),
+        can_install=True,
+    )
+
+    if installed_names:
+        matched = [name for name in installed_names if _filename_game_version(name) == version]
+        unmatched = [name for name in installed_names if _filename_game_version(name) != version]
+        if unmatched and not matched:
+            return _make_state(
+                state,
+                message="已安装的实时对局插件与当前游戏版本（%s）不匹配：已装 %s；"
+                        "点击「安装插件」可安装适配版本" % (version, "、".join(unmatched)),
+                reason=REASON_MISMATCH,
+            )
+        if best_release:
+            if best_release in matched:
+                return _make_state(
+                    state,
+                    message="实时对局插件已安装（%s），无需重复安装" % best_release,
+                    reason=REASON_OK,
+                )
+            return _make_state(
+                state,
+                message="已安装的实时对局插件版本较旧（已装 %s，可更新为 %s）："
+                        "点击「安装插件」更新" % ("、".join(matched) or "未知", best_release),
+                reason=REASON_MISMATCH,
+            )
+        return _make_state(
+            state,
+            message="实时对局插件已安装（%s）；本地发行目录暂无该游戏版本的文件，"
+                    "如需重装将尝试从远端获取" % "、".join(matched or unmatched),
+            reason=REASON_OK,
+        )
+
+    if best_release:
+        message = ("实时对局插件未安装：点击「安装插件」将复制 %s 到 <游戏目录>\\mods\\%s\\"
+                   % (best_release, version))
+    else:
+        message = ("实时对局插件未安装：本地发行目录没有适配游戏版本 %s 的文件，"
+                   "点击「安装插件」将尝试从远端获取" % version)
+    return _make_state(
+        state,
+        message=message,
+        reason=REASON_NOT_INSTALLED,
+    )
+
+
+def detect_plugin_state(cfg: Any = None, project_root: Any = None) -> PluginState:
+    """检测对局中插件安装状态（只读；失败也返回中文 ``PluginState``，不抛异常）。
+
+    参数
+    ----
+    cfg: ``src.config.Config`` 实例（读取 ``cfg.project_root`` / ``cfg.game_dir``）；
+        为空时按默认配置（含自动探测）解析游戏目录。
+    project_root: 项目根 / 便携包根；显式传入时优先于 ``cfg.project_root``。
+    """
+    try:
+        return _build_plugin_state(cfg, project_root)
+    except Exception as exc:  # noqa: BLE001 - 界面调用不能因为探测异常崩溃
+        base = PluginState(
+            dist_dir=str(_safe_path(project_root) or MODULE_PROJECT_ROOT),
+            message="插件状态检测失败：%s" % exc,
+            can_install=False,
+            reason=REASON_ERROR,
+        )
+        return base
+
+
+# ============================================================ 远端 / 本地落盘
+def open_url(url: str, timeout_s: float = DEFAULT_TIMEOUT_S) -> Any:
+    """打开一个 URL（默认 opener，遵循系统代理；``file://`` 不经过代理）。
+
+    单独抽成模块级函数便于测试替换（测试用 ``file://`` 或 monkeypatch 本函数，不真连 GitHub）。
+    """
+    return urllib.request.urlopen(url, timeout=timeout_s)
+
+
+def normalize_url(value: Any) -> str:
+    """把参数规范成 URL：带 scheme 原样返回；本地路径转 ``file://`` URI。"""
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    if _URL_SCHEME_RE.match(raw):
+        return raw
+    candidate = _safe_path(raw)
+    if candidate is not None:
+        try:
+            return candidate.resolve().as_uri()
+        except (OSError, ValueError):
+            return raw
+    return raw
+
+
+def _join_url(base_url: Any, file_name: str) -> str:
+    """拼接远端基址与文件名（对文件名做 URL 编码）。"""
+    base = normalize_url(base_url)
+    quoted = urllib.parse.quote(str(file_name or ""))
+    if not base:
+        return quoted
+    return base.rstrip("/") + "/" + quoted
+
+
+def _read_url_bytes(url: str, timeout_s: float, logger: Any = None) -> tuple:
+    """读取 URL 全部字节，返回 (data, error_chinese)；失败不抛异常。"""
+    try:
+        with open_url(url, timeout_s=timeout_s) as response:
+            data = response.read()
+    except urllib.error.HTTPError as exc:
+        message = "HTTP 错误 %s（%s）" % (exc.code, url)
+        _log(logger, "warning", "[plugin_install] " + message)
+        return None, message
+    except urllib.error.URLError as exc:
+        message = "网络不可用：%s（%s）" % (getattr(exc, "reason", exc), url)
+        _log(logger, "warning", "[plugin_install] " + message)
+        return None, message
+    except ValueError as exc:
+        return None, "地址无效：%s（%s）" % (url, exc)
+    except (TimeoutError, OSError) as exc:
+        message = "请求超时或 IO 失败：%s（%s）" % (exc, url)
+        _log(logger, "warning", "[plugin_install] " + message)
+        return None, message
+    return data, ""
+
+
+def _fetch_remote_index(index_url: str, timeout_s: float, logger: Any = None) -> tuple:
+    """拉取并解析远端 index.json，返回 (index_dict, error_chinese)。"""
+    data, error = _read_url_bytes(index_url, timeout_s, logger)
+    if data is None:
+        return None, error
+    try:
+        payload = json.loads(data.decode("utf-8-sig"))
+    except (UnicodeError, ValueError) as exc:
+        return None, "远端插件索引不是合法 JSON（%s）" % exc
+    if not isinstance(payload, dict):
+        return None, "远端插件索引格式错误（顶层必须是 JSON 对象）"
+    schema = payload.get("schema")
+    if schema is not None and schema != PLUGIN_INDEX_SCHEMA:
+        return None, "远端插件索引版本不支持（schema=%r，当前支持 %d）" % (
+            schema, PLUGIN_INDEX_SCHEMA)
+    if not isinstance(payload.get("plugins"), list):
+        return None, "远端插件索引缺少 plugins 列表"
+    return payload, ""
+
+
+def _pick_remote_entry(index: Optional[dict], game_version: str) -> Optional[dict]:
+    """在远端索引里挑指定游戏版本下插件版本最高的条目。"""
+    if not isinstance(index, dict):
+        return None
+    plugins = index.get("plugins")
+    if not isinstance(plugins, list):
+        return None
+    best_entry: Optional[dict] = None
+    best_key: tuple = ()
+    for entry in plugins:
+        if not isinstance(entry, dict):
+            continue
+        parsed = parse_wotmod_filename(entry.get("file"))
+        if parsed is None:
+            continue
+        mod_version, file_game_version = parsed
+        if file_game_version != game_version:
+            continue
+        key = version_key(mod_version)
+        if best_entry is None or key > best_key:
+            best_entry, best_key = entry, key
+    return best_entry
+
+
+def _verify_local_candidate(path: Path, index: Optional[dict]) -> tuple:
+    """校验本地插件文件；返回 (ok, detail)。
+
+    ``index`` 为 ``None``（索引缺失/损坏）时不做哈希校验、直接认可本地文件；
+    索引里有该文件记录时按 sha256 + size 校验。
+    """
+    entry = _find_index_entry(index, path.name)
+    if entry is None:
+        return True, ""
+    expected_sha = _entry_sha256(entry)
+    expected_size = _entry_size(entry)
+    actual_size = _file_size(path)
+    if expected_size >= 0 and actual_size != expected_size:
+        return False, "大小与 index.json 不一致（期望 %d 字节，实际 %d 字节）" % (
+            expected_size, actual_size)
+    if expected_sha:
+        actual_sha = sha256_file(path)
+        if actual_sha != expected_sha:
+            return False, "sha256 与 index.json 不一致（期望 %s，实际 %s）" % (
+                expected_sha, actual_sha)
+    return True, ""
+
+
+def _download_to_part(url: str, part_path: Path, timeout_s: float, logger: Any = None) -> tuple:
+    """把 URL 下载到 ``.part`` 临时文件，返回 (ok, error_chinese)。"""
+    try:
+        with open_url(url, timeout_s=timeout_s) as response:
+            with part_path.open("wb") as handle:
+                while True:
+                    chunk = response.read(DOWNLOAD_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    handle.write(chunk)
+    except urllib.error.HTTPError as exc:
+        return False, "HTTP 错误 %s（%s）" % (exc.code, url)
+    except urllib.error.URLError as exc:
+        return False, "网络不可用：%s（%s）" % (getattr(exc, "reason", exc), url)
+    except ValueError as exc:
+        return False, "下载地址无效：%s（%s）" % (url, exc)
+    except (TimeoutError, OSError) as exc:
+        return False, "下载超时或写盘失败：%s（%s）" % (exc, url)
+    _log(logger, "info", "[plugin_install] 已下载：%s" % url)
+    return True, ""
+
+
+def _cleanup_part(path: Optional[Path]) -> None:
+    """删除残留 ``.part`` 临时文件（失败静默）。"""
+    if path is None:
+        return
+    try:
+        if path.exists():
+            path.unlink()
+    except OSError:
+        pass
+
+
+def _ensure_failure(message: str, source: str = "none") -> dict:
+    """构造 ensure_plugin_file 失败返回值。"""
+    return {"ok": False, "path": None, "message": message, "source": source}
+
+
+def ensure_plugin_file(game_version: Any, project_root: Any = None, dist_dir: Any = None,
+                       index_url: Any = None, base_url: Any = None,
+                       timeout_s: float = DEFAULT_TIMEOUT_S, logger: Any = None) -> dict:
+    """确保 ``plugin_dist`` 里有适配指定游戏版本的插件文件，返回结果 dict。
+
+    返回
+    ----
+    ``{"ok": bool, "path": str|None, "message": 中文, "source": "local"|"remote"|"none"}``
+
+    流程：本地 ``plugin_dist`` 命中（index 有记录则校验 sha256/size）-> 本地无/校验失败时
+    拉远端 ``index.json`` -> 下载匹配条目 -> sha256 校验 -> ``os.replace`` 原子落盘。
+    所有失败都返回 ``ok=False`` 的中文 message，不抛异常。
+    """
+    try:
+        return _ensure_plugin_file(
+            game_version, project_root=project_root, dist_dir=dist_dir,
+            index_url=index_url, base_url=base_url, timeout_s=timeout_s, logger=logger,
+        )
+    except Exception as exc:  # noqa: BLE001 - 后台线程调用不能崩
+        return _ensure_failure("获取实时对局插件文件失败：%s" % exc)
+
+
+def _ensure_plugin_file(game_version: Any, project_root: Any, dist_dir: Any,
+                        index_url: Any, base_url: Any, timeout_s: float,
+                        logger: Any) -> dict:
+    """ensure_plugin_file 的实现（外层兜底异常）。"""
+    version = str(game_version or "").strip()
+    if not version or not _MODS_VERSION_NAME_RE.match(version):
+        return _ensure_failure("游戏版本号无效：%r（应为 X.Y.Z.W）" % (game_version,))
+
+    if dist_dir is not None:
+        target_dir = _safe_path(dist_dir)
+    elif project_root is not None:
+        root = _safe_path(project_root) or MODULE_PROJECT_ROOT
+        target_dir = root / PLUGIN_DIST_DIR_NAME
+    else:
+        root, _ignored = _resolve_environment(cfg=None, project_root=None)
+        target_dir = root / PLUGIN_DIST_DIR_NAME
+    if target_dir is None:
+        return _ensure_failure("插件发行目录无效：%r" % (dist_dir,))
+
+    index_path = target_dir / PLUGIN_INDEX_FILE_NAME
+    index_exists = _is_file(index_path)
+    index = load_plugin_index(target_dir)
+    index_warning = ""
+    if index_exists and index is None:
+        index_warning = "（本地 index.json 无法解析，已跳过哈希校验）"
+
+    # ---------- 1) 本地 plugin_dist 优先 ----------
+    local_names = [path.name for path in iter_release_wotmods(target_dir)]
+    local_error = ""
+    for candidate in sorted(
+        [name for name in local_names if _filename_game_version(name) == version],
+        key=lambda name: version_key(parse_wotmod_filename(name)[0]),
+        reverse=True,
+    ):
+        candidate_path = target_dir / candidate
+        ok, detail = _verify_local_candidate(candidate_path, index)
+        if ok:
+            message = "已找到本地插件文件：%s%s" % (candidate, index_warning)
+            _log(logger, "info", "[plugin_install] " + message)
+            return {"ok": True, "path": str(candidate_path), "message": message,
+                    "source": "local"}
+        local_error = "本地插件文件校验失败：%s %s" % (candidate, detail)
+        _log(logger, "warning", "[plugin_install] " + local_error)
+
+    # ---------- 2) 本地没有 -> 远端 index.json + wotmod ----------
+    remote_index_url = str(index_url or PLUGIN_REMOTE_INDEX_URL)
+    remote_base_url = str(base_url or PLUGIN_REMOTE_BASE_URL)
+    remote_index, fetch_error = _fetch_remote_index(remote_index_url, timeout_s, logger)
+    if remote_index is None:
+        message = "本地没有适配游戏版本 %s 的插件文件，且无法获取远端索引：%s" % (
+            version, fetch_error)
+        if local_error:
+            message = "%s；%s" % (local_error, message)
+        return _ensure_failure(message)
+
+    entry = _pick_remote_entry(remote_index, version)
+    if entry is None:
+        message = "远端索引中没有适配游戏版本 %s 的插件条目（请等待插件适配后重试）" % version
+        if local_error:
+            message = "%s；%s" % (local_error, message)
+        return _ensure_failure(message)
+
+    file_name = str(entry.get("file") or "").strip()
+    parsed = parse_wotmod_filename(file_name)
+    if parsed is None or Path(file_name).name != file_name:
+        return _ensure_failure("远端索引条目文件名不合法：%r" % (file_name,))
+    if parsed[1] != version:
+        return _ensure_failure("远端索引条目游戏版本不匹配：%s（期望 %s）" % (
+            parsed[1], version))
+
+    expected_sha = _entry_sha256(entry)
+    expected_size = _entry_size(entry)
+    download_url = _join_url(remote_base_url, file_name)
+    target_path = target_dir / file_name
+    part_path = target_path.with_name(target_path.name + ".part")
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return _ensure_failure("无法创建插件发行目录：%s（%s）" % (target_dir, exc))
+
+    with _DOWNLOAD_LOCK:
+        _cleanup_part(part_path)
+        ok, download_error = _download_to_part(download_url, part_path, timeout_s, logger)
+        if not ok:
+            _cleanup_part(part_path)
+            return _ensure_failure("从远端下载插件文件失败：%s" % download_error)
+
+        actual_size = _file_size(part_path)
+        if expected_size >= 0 and actual_size != expected_size:
+            _cleanup_part(part_path)
+            return _ensure_failure(
+                "插件文件大小校验失败（期望 %d 字节，实际 %d 字节），已删除下载文件"
+                % (expected_size, actual_size))
+        actual_sha = sha256_file(part_path)
+        if expected_sha and actual_sha != expected_sha:
+            _cleanup_part(part_path)
+            return _ensure_failure(
+                "插件文件 sha256 校验失败（期望 %s，实际 %s），已删除下载文件"
+                % (expected_sha, actual_sha or "无法读取"))
+        if not expected_sha:
+            index_warning = "（远端索引未提供 sha256，已跳过完整性校验）"
+        try:
+            os.replace(str(part_path), str(target_path))
+        except OSError as exc:
+            _cleanup_part(part_path)
+            return _ensure_failure("保存插件文件失败：%s（%s）" % (target_path, exc))
+
+    message = "已从远端获取插件文件并校验通过：%s%s" % (file_name, index_warning)
+    _log(logger, "info", "[plugin_install] " + message)
+    return {"ok": True, "path": str(target_path), "message": message, "source": "remote"}
+
+
+# ============================================================ 复制安装
+def _copy_file_atomic(source: Path, target: Path) -> tuple:
+    """复制文件（先写 ``.part`` 再 os.replace 原子落盘），返回 (ok, error_chinese)。"""
+    part_path = target.with_name(target.name + ".part")
+    try:
+        shutil.copy2(str(source), str(part_path))
+        os.replace(str(part_path), str(target))
+    except OSError as exc:
+        _cleanup_part(part_path)
+        return False, "复制插件文件失败：%s" % exc
+    return True, ""
+
+
+def _install_failure(message: str, game_version: Any = "", installed: bool = False,
+                     source: str = "none") -> dict:
+    """构造 install_plugin 失败返回值。"""
+    return {
+        "ok": False,
+        "message": message,
+        "game_version": str(game_version or ""),
+        "target": "",
+        "installed": bool(installed),
+        "source": source,
+    }
+
+
+def install_plugin(cfg: Any = None, project_root: Any = None, logger: Any = None,
+                   timeout_s: float = DEFAULT_TIMEOUT_S) -> dict:
+    """安装对局中插件到 ``<游戏目录>/mods/<游戏版本>/``，返回结果 dict。
+
+    返回
+    ----
+    ``{"ok": bool, "message": 中文, "game_version": str, "target": str,
+    "installed": bool, "source": "local"|"remote"|"none"}``
+
+    流程：detect_plugin_state -> ensure_plugin_file（本地优先，缺则远端）
+    -> 复制到游戏 mods 版本目录。**幂等**：目标已存在且内容一致时直接返回已安装；
+    只复制目标插件文件，不删除任何文件、不覆盖无关文件。
+    """
+    try:
+        return _install_plugin(cfg, project_root, logger, timeout_s)
+    except Exception as exc:  # noqa: BLE001 - 后台线程调用不能崩
+        return _install_failure("安装实时对局插件失败：%s（详细信息见日志）" % exc)
+
+
+def _install_plugin(cfg: Any, project_root: Any, logger: Any, timeout_s: float) -> dict:
+    """install_plugin 的实现（外层兜底异常）。"""
+    state = detect_plugin_state(cfg=cfg, project_root=project_root)
+    if state.reason == REASON_ERROR:
+        return _install_failure(state.message)
+    if not state.can_install:
+        return _install_failure(state.message, game_version=state.game_version,
+                                installed=state.installed)
+    game_dir = _safe_path(state.game_dir)
+    version = state.game_version
+    if game_dir is None or not _is_dir(game_dir):
+        return _install_failure(
+            state.message or "未检测到游戏目录：请先「手动选择游戏目录」",
+            game_version=version, installed=state.installed)
+    if not version:
+        return _install_failure("无法确认游戏版本，无法安装实时对局插件",
+                                installed=state.installed)
+
+    ensure_result = ensure_plugin_file(
+        version, dist_dir=state.dist_dir or None,
+        timeout_s=timeout_s, logger=logger,
+    )
+    source = str(ensure_result.get("source") or "none")
+    if not ensure_result.get("ok"):
+        return _install_failure(
+            str(ensure_result.get("message") or "获取实时对局插件文件失败"),
+            game_version=version, installed=state.installed, source=source)
+
+    source_path = _safe_path(ensure_result.get("path"))
+    if source_path is None or not _is_file(source_path):
+        return _install_failure("插件文件不存在或不可读：%s" % (ensure_result.get("path"),),
+                                game_version=version, installed=state.installed,
+                                source=source)
+
+    target_dir = game_dir / "mods" / version
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return _install_failure(
+            "无法创建游戏 mods 目录：%s（%s；游戏目录是否只读/被占用？）" % (target_dir, exc),
+            game_version=version, installed=state.installed, source=source)
+    target_path = target_dir / source_path.name
+
+    # 幂等：目标已存在且内容一致 -> 已安装（不重复写盘）。
+    source_sha = sha256_file(source_path)
+    if _is_file(target_path):
+        target_sha = sha256_file(target_path)
+        if source_sha and target_sha and source_sha == target_sha:
+            message = "实时对局插件已安装：%s（无需重复安装）" % target_path.name
+            _log(logger, "info", "[plugin_install] " + message)
+            return {
+                "ok": True,
+                "message": message,
+                "game_version": version,
+                "target": str(target_path),
+                "installed": True,
+                "source": source,
+            }
+
+    existed_before = _is_file(target_path)
+    ok, copy_error = _copy_file_atomic(source_path, target_path)
+    if not ok:
+        return _install_failure(
+            "%s（目标：%s；游戏目录是否只读/被占用？）" % (copy_error, target_dir),
+            game_version=version, installed=state.installed, source=source)
+
+    if existed_before:
+        message = "已更新实时对局插件：%s -> %s" % (target_path.name, target_dir)
+    else:
+        message = "实时对局插件安装完成：%s -> %s" % (target_path.name, target_dir)
+    _log(logger, "info", "[plugin_install] " + message)
+    return {
+        "ok": True,
+        "message": message,
+        "game_version": version,
+        "target": str(target_path),
+        "installed": True,
+        "source": source,
+    }
+
+
+# ============================================================ 命令行自检
+def setup_console() -> None:
+    """把 stdout/stderr 切到 UTF-8（GBK 控制台输出中文不炸；pythonw 下为 None 时跳过）。"""
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (ValueError, OSError):
+                pass
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """构造命令行参数解析器（--help / --json / --dry-run 为工具规范）。"""
+    parser = argparse.ArgumentParser(
+        prog="plugin_install.py",
+        description="实时对局插件安装核心自检：探测游戏版本与安装状态，可拉取/安装插件",
+        epilog=(
+            "示例：python src/plugin_install.py --json；"
+            "python src/plugin_install.py --install --dry-run；"
+            "python src/plugin_install.py --ensure --game-version 2.4.2.0"
+        ),
+    )
+    parser.add_argument("--game-dir", default="", help="显式指定游戏目录（默认从配置/自动探测获取）")
+    parser.add_argument("--project-root", default="", help="项目根 / 便携包根（plugin_dist 所在目录）")
+    parser.add_argument("--install", action="store_true", help="执行「安装插件」动作（复制到游戏 mods 目录）")
+    parser.add_argument("--ensure", action="store_true", help="只获取插件文件到 plugin_dist（不复制进游戏）")
+    parser.add_argument("--game-version", default="", help="显式指定游戏版本（--ensure 时使用）")
+    parser.add_argument("--index-url", default="", help="覆盖远端 index.json 地址（测试可用 file://）")
+    parser.add_argument("--base-url", default="", help="覆盖远端插件文件基址（测试可用 file://）")
+    parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="网络超时秒数，默认 30")
+    parser.add_argument("--json", action="store_true", help="stdout 只输出 JSON（机器可读）")
+    parser.add_argument("--dry-run", action="store_true", help="只预览将要做的事，不下载/不复制/不写盘")
+    return parser
+
+
+def _build_cli_config(args: argparse.Namespace) -> Any:
+    """按命令行参数构造最小 Config；未显式给目录时返回 None（走默认配置+自动探测）。"""
+    if not args.game_dir and not args.project_root:
+        return None
+    config_module = _import_config_module()
+    kwargs: dict = {}
+    if args.project_root:
+        kwargs["project_root"] = args.project_root
+    if args.game_dir:
+        kwargs["game_dir"] = args.game_dir
+    try:
+        return config_module.Config(**kwargs)
+    except Exception:  # noqa: BLE001 - 参数不合法时降级为无 cfg
+        return None
+
+
+def _cli_detect_version(cfg: Any, project_root: Any, args: argparse.Namespace) -> Optional[str]:
+    """CLI 用：显式 --game-version 优先，否则探测游戏目录版本。"""
+    explicit = str(args.game_version or "").strip()
+    if explicit:
+        return explicit
+    state = detect_plugin_state(cfg=cfg, project_root=project_root or None)
+    return state.game_version or None
+
+
+def _cmd_state(args: argparse.Namespace, cfg: Any) -> dict:
+    """CLI 默认动作：只读检测并返回状态。"""
+    state = detect_plugin_state(cfg=cfg, project_root=args.project_root or None)
+    payload = state.to_dict()
+    payload["ok"] = state.reason not in (REASON_ERROR,)
+    return payload
+
+
+def _cmd_ensure(args: argparse.Namespace, cfg: Any) -> dict:
+    """CLI --ensure：只获取插件文件到 plugin_dist（--dry-run 只预览，不联网）。"""
+    version = _cli_detect_version(cfg, args.project_root or None, args)
+    if not version:
+        return _ensure_failure("无法确认游戏版本：请用 --game-version 显式指定，或选择游戏目录")
+    project_root = args.project_root or None
+    if project_root:
+        dist_dir = str(_safe_path(project_root) or MODULE_PROJECT_ROOT) + os.sep \
+            + PLUGIN_DIST_DIR_NAME
+    else:
+        dist_dir = None
+        project_root = str(MODULE_PROJECT_ROOT)
+    if args.dry_run:
+        index_url = args.index_url or PLUGIN_REMOTE_INDEX_URL
+        return {
+            "ok": True,
+            "path": None,
+            "source": "none",
+            "game_version": version,
+            "message": "dry-run：将确保游戏版本 %s 的插件文件落在 %s（远端索引：%s），不下载不写盘"
+                       % (version, dist_dir or (Path(project_root) / PLUGIN_DIST_DIR_NAME),
+                          index_url),
+        }
+    result = ensure_plugin_file(
+        version, project_root=project_root, dist_dir=dist_dir,
+        index_url=args.index_url or None, base_url=args.base_url or None,
+        timeout_s=args.timeout,
+    )
+    result["game_version"] = version
+    return result
+
+
+def _planned_install_target(cfg: Any, project_root: Any, args: argparse.Namespace) -> dict:
+    """--install --dry-run：只计算将安装的目标路径，不做任何写操作。"""
+    state = detect_plugin_state(cfg=cfg, project_root=project_root or None)
+    if not state.can_install:
+        return {"ok": False, "message": state.message, "state": state.to_dict()}
+    version = state.game_version
+    dist_paths = [_safe_path(state.dist_dir) / name for name in state.dist_files]
+    candidates = sorted(
+        [path for path in dist_paths if path is not None and _is_file(path)
+         and _filename_game_version(path.name) == version],
+        key=lambda path: version_key(parse_wotmod_filename(path.name)[0]),
+        reverse=True,
+    )
+    game_dir = _safe_path(state.game_dir)
+    installed_target = ""
+    if state.reason == REASON_OK and state.installed_files:
+        installed_target = str(game_dir / "mods" / version / state.installed_files[0])
+    if candidates:
+        target = game_dir / "mods" / version / candidates[0].name
+        message = "dry-run：将安装 %s -> %s" % (candidates[0].name, target.parent)
+    else:
+        target = None
+        message = ("dry-run：本地发行目录无适配 %s 的文件，实际执行时将尝试从远端获取后安装到 "
+                   "%s" % (version, game_dir / "mods" / version))
+    if installed_target:
+        message = ("dry-run：实时对局插件已安装（%s），无需重复安装"
+                   % "、".join(state.installed_files))
+        target = _safe_path(installed_target)
+    return {
+        "ok": True,
+        "message": message,
+        "target": str(target) if target is not None else "",
+        "game_version": version,
+        "installed": state.installed,
+        "source": "local" if candidates else "remote",
+        "state": state.to_dict(),
+    }
+
+
+def _cmd_install(args: argparse.Namespace, cfg: Any) -> dict:
+    """CLI --install：dry-run 只预览，否则真正复制安装。"""
+    if args.dry_run:
+        return _planned_install_target(cfg, args.project_root or None, args)
+    return install_plugin(cfg=cfg, project_root=args.project_root or None, timeout_s=args.timeout)
+
+
+def _print_human(payload: dict) -> None:
+    """人类可读输出（非 --json 模式）。"""
+    if "state" in payload and isinstance(payload["state"], dict):
+        state = payload["state"]
+        print("游戏目录   : %s" % (state.get("game_dir") or "未检测到"))
+        print("游戏版本   : %s" % (state.get("game_version") or "无法确认"))
+        print("安装状态   : %s" % ("已安装" if state.get("installed") else "未安装"))
+        print("原因码     : %s" % state.get("reason", ""))
+        print("插件文件   : %s" % ("、".join(state.get("installed_files") or []) or "无"))
+        print("发行目录   : %s" % (state.get("dist_dir") or "无"))
+        print("发行文件   : %s" % ("、".join(state.get("dist_files") or []) or "无"))
+    if payload.get("message"):
+        print("结果       : %s" % payload["message"])
+    if payload.get("game_version") and "state" in payload:
+        print("目标版本   : %s" % payload["game_version"])
+    if payload.get("target"):
+        print("目标文件   : %s" % payload["target"])
+    if "source" in payload and "state" in payload:
+        print("文件来源   : %s" % payload["source"])
+    print("状态       : %s" % ("成功" if payload.get("ok") else "失败"))
+
+
+def main(argv: Optional[list] = None) -> int:
+    """命令行入口：默认只读检测；--ensure 拉取；--install 安装；--dry-run 只预览。"""
+    setup_console()
+    parser = build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else sys.argv[1:])
+    cfg = _build_cli_config(args)
+    project_root = args.project_root or None
+    try:
+        if args.ensure:
+            payload = _cmd_ensure(args, cfg)
+        elif args.install:
+            payload = _cmd_install(args, cfg)
+        else:
+            payload = _cmd_state(args, cfg)
+    except Exception as exc:  # noqa: BLE001 - CLI 顶层兜底：中文提示 + 非 0 退出码
+        payload = {"ok": False, "message": "插件自检失败：%s" % exc}
+    if args.json:
+        sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        sys.stdout.flush()
+    else:
+        _print_human(payload)
+    return 0 if payload.get("ok") else 2
+
+
+if __name__ == "__main__":
+    # 直接以脚本方式运行（python src/plugin_install.py）时，把项目根加入 sys.path。
+    if __package__ in (None, ""):
+        _ROOT = str(Path(__file__).resolve().parent.parent)
+        if _ROOT not in sys.path:
+            sys.path.insert(0, _ROOT)
+    sys.exit(main(sys.argv[1:]))

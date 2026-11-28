@@ -26,7 +26,7 @@
   14) auto_start 自动扫描改为「全部录像」（mode="all"，不再仅最近 7 天窗口的 latest），
       扫描完成后选中最新一局（index 0）；其他触发仍保持 latest。版本号 1.0.1。
 - **2026-11-28 顶栏改版（本页反馈第 1–6 项）**：
-  15) 顶栏 = 刷新录像 / 手动选择… / 对局中 / 查昵称 / 主题[跟随系统] / 手动选择游戏目录 /
+  15) 顶栏 = 刷新录像 / 手动选择 / 实时对局 / 查昵称 / 主题[跟随系统] / 手动选择游戏目录 /
       更新名单；「全部录像」「重新检测」按钮与结果表底部汇总行、底部状态栏移除；
       蓝底徽标改「完整 · N 人」；右侧明细面板顶部与结果表顶部对齐。
 """
@@ -1329,19 +1329,24 @@ def test_round3_final_ui_trim(qapp):
         assert "重新检测" not in all_button_texts, all_button_texts
         assert "最新完整录像" not in all_button_texts, all_button_texts
 
-        # 4) 顶栏按钮（2026-11-28 改版）：
-        #    刷新录像 / 手动选择… / 对局中 / 查昵称 / 手动选择游戏目录 / 更新名单
+        # 4) 顶栏按钮（2026-11-28 改版 + 第五轮改名）：
+        #    刷新录像 / 手动选择 / 实时对局 / 查昵称 / 手动选择游戏目录 / 更新名单
         #    （主题标签 + 下拉框不是 QPushButton，位于「手动选择游戏目录」左边）
         header = window.manual_game_button.parentWidget()
         header_texts = [button.text() for button in header.findChildren(QPushButton)]
-        assert header_texts == ["刷新录像", "手动选择…", "对局中", "查昵称",
+        assert header_texts == ["刷新录像", "手动选择", "实时对局", "查昵称",
                                 "手动选择游戏目录", "更新名单"], header_texts
         assert window.theme_label.parentWidget() is header and window.theme_combo.parentWidget() is header
         header_widgets = [header.layout().itemAt(index).widget()
                           for index in range(header.layout().count())]
         assert header_widgets.index(window.theme_label) < header_widgets.index(window.manual_game_button)
-        # 对局中 / 查昵称 不再使用 Ghost 链接样式（与顶栏其他按钮一致）
-        assert window.live_battle_button.objectName() != "Ghost"
+        # 第五轮：「实时对局」与「刷新录像」同为 Primary 主按钮（主题蓝底）；
+        # 「手动选择」去掉省略号改名；「查昵称」保持常规按钮（不再 Ghost 链接样式）
+        assert window.live_battle_button.objectName() == "Primary"
+        assert window.live_battle_button.objectName() == window.scan_latest_button.objectName()
+        assert window.live_battle_button.text() == "实时对局"
+        assert "实时对局" in window.live_battle_button.toolTip()
+        assert window.manual_button.text() == "手动选择"
         assert window.ban_search_button.objectName() != "Ghost"
 
         # 5) 录像区不再有扫描入口（全部移到顶栏）；取消按钮仅扫描中显示
@@ -1357,6 +1362,7 @@ def test_round3_final_ui_trim(qapp):
         assert "最近 7 天" not in SCAN_MODE_LABELS.values()
         hint = window.empty_hint.text()
         assert "刷新录像" in hint and "手动选择" in hint
+        assert "手动选择…" not in hint, hint  # 第五轮：去掉省略号
         assert "最近 7 天" not in hint, hint
 
         # 7) 保留项：DataStatusDialog / open_data_status() / get_data_status() 仍可用
