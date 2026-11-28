@@ -20,7 +20,11 @@
 对外属性（与原主窗口 ``_build_table_area`` 完全同名，保证既有代码/测试兼容）：
 ``model`` / ``table`` / ``stack`` / ``empty_title`` / ``empty_hint`` /
 ``result_title`` / ``id_only_check`` / ``hits_only_check`` / ``level_combo`` /
-``count_label`` / ``summary_label``。
+``count_label``。
+
+2026-11-28：用户截图打叉结果表底部「本局 N 人 · 命中 …」汇总行 ⇒ 本面板不再渲染
+``summary_label``（文案改由主窗口 ``_refresh_summary`` 存入 ``_summary_text``，
+供 QA 脚本 / 测试读取）。
 """
 from __future__ import annotations
 
@@ -82,7 +86,7 @@ RESULT_HEADER_HEIGHT = 26
 
 # 录像页空态默认文案（实时页传入自己的中性空态文案）。
 RESULT_EMPTY_TITLE = "暂无对局数据"
-RESULT_EMPTY_HINT = "请先点击「最新完整录像」扫描录像；也可以「手动选择…」单个 .wotreplay 文件。"
+RESULT_EMPTY_HINT = "请先点击顶栏「刷新录像」扫描录像；也可以「手动选择…」单个 .wotreplay 文件。"
 
 # 标色筛选：索引 -> 模型 level 值。
 LEVEL_FILTER_LABELS = ["全部", "红标（≥2 次）", "黄标（1 次）"]
@@ -159,7 +163,7 @@ class ResultTablePanel(QFrame):
 
     # ------------------------------------------------------------ 构建界面
     def _build_ui(self, empty_title: str, empty_hint: str) -> None:
-        """构建卡片：筛选行 / 空态与结果表页 / 底部汇总（与录像页原布局逐项一致）。"""
+        """构建卡片：筛选行 / 空态与结果表页（2026-11-28 起不再有底部汇总行）。"""
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 8, 10, 6)
         layout.setSpacing(6)
@@ -253,11 +257,6 @@ class ResultTablePanel(QFrame):
         self.stack.addWidget(self.table)
         layout.addWidget(self.stack, 1)
 
-        self.summary_label = QLabel("—")
-        self.summary_label.setObjectName("MetaHint")
-        self.summary_label.setWordWrap(True)
-        layout.addWidget(self.summary_label)
-
     # ------------------------------------------------------------ 通用视图操作
     def apply_filters(self) -> int:
         """按当前筛选控件应用过滤，刷新人数标签并返回可见玩家数。"""
@@ -285,10 +284,6 @@ class ResultTablePanel(QFrame):
     def show_table(self) -> None:
         """切换到结果表页。"""
         self.stack.setCurrentIndex(1)
-
-    def set_summary(self, text: str) -> None:
-        """设置底部人数汇总文案。"""
-        self.summary_label.setText(str(text or "—"))
 
     def set_outcome_title(self, label: str, score: str = "", kind: str = "") -> None:
         """更新「查询结果」标题行：胜利绿 / 平局橙 / 失败红；加载中灰色占位。"""

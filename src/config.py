@@ -286,7 +286,7 @@ _AUTO_DETECT_CACHE = {"environment": None}
 
 
 def _reset_auto_detect_cache() -> None:
-    """清空探测缓存（测试 / GUI「重新检测」用）。"""
+    """清空探测缓存（测试 / 环境重新探测用）。"""
     _AUTO_DETECT_CACHE["environment"] = None
 
 

@@ -20,11 +20,15 @@
   11) 综合战绩只剩标题行右上角单个「刷新」按钮（force=True），非命中玩家也可点；
   12) 「当前对局」文案与下拉条目补本人本局车名（只显示名称、绝不显示代码）。
 - **第三轮 1.0 定稿 UI 精简**（task-10）：
-  13) 「最近 7 天」「数据状态」按钮移除、录像区扫描入口只剩 3 个、版本号定稿；
+  13) 「最近 7 天」「数据状态」按钮移除、版本号定稿；
       DataStatusDialog / open_data_status() / get_data_status() 保留可用。
 - **1.0.1 启动自动扫描**（task-14）：
   14) auto_start 自动扫描改为「全部录像」（mode="all"，不再仅最近 7 天窗口的 latest），
-      扫描完成后选中最新一局（index 0）；其他触发（重新检测）仍保持 latest。版本号 1.0.1。
+      扫描完成后选中最新一局（index 0）；其他触发仍保持 latest。版本号 1.0.1。
+- **2026-11-28 顶栏改版（本页反馈第 1–6 项）**：
+  15) 顶栏 = 刷新录像 / 手动选择… / 对局中 / 查昵称 / 主题[跟随系统] / 手动选择游戏目录 /
+      更新名单；「全部录像」「重新检测」按钮与结果表底部汇总行、底部状态栏移除；
+      蓝底徽标改「完整 · N 人」；右侧明细面板顶部与结果表顶部对齐。
 """
 import os
 import sys
@@ -850,10 +854,12 @@ def test_query_result_area_has_no_tooltips(qapp):
         assert window.level_combo.toolTip() == ""
         assert window.table.toolTip() == ""
         assert window.count_label.toolTip() == ""
-        assert window.summary_label.toolTip() == ""
-        # 顶栏按钮 tooltip 保留（不在「查询结果」区域内）；1.0 起顶栏只剩 3 个按钮
+        # 2026-11-28：结果表底部汇总行已移除（用户截图打叉），不再有 summary_label。
+        assert not hasattr(window, "summary_label")
+        # 顶栏 / 录像入口按钮 tooltip 保留（不在「查询结果」区域内）
         assert window.update_button.toolTip()
-        assert window.redetect_button.toolTip() and window.manual_game_button.toolTip()
+        assert window.scan_latest_button.toolTip() and window.manual_button.toolTip()
+        assert window.manual_game_button.toolTip()
         assert not hasattr(window, "data_status_button")
         # 明细面板 tooltip 保留
         assert window.detail_panel.player_title.toolTip()
@@ -1095,7 +1101,7 @@ def test_main_window_mock_flow(qapp):
         and window.model.stats_state() in ("ready", "unavailable"),
         timeout_s=20,
     ), "mock 自动扫描/查询未在超时内完成"
-    assert "命中 6" in window.summary_label.text()
+    assert "命中 6" in window.current_summary_text()
     # 红绿分组 + 组头
     groups = rows_grouped_by_team(window.model)
     assert len(groups) == 2
@@ -1245,16 +1251,18 @@ def test_environment_auto_display_with_fake_detect(qapp, monkeypatch, tmp_path):
     from src.ui.main_window import MainWindow
 
     # 1) mock 服务：合成环境（不依赖本机真实路径），启动即探测；v0.3 起路径只出现在按钮 tooltip
+    #    2026-11-28：「重新检测」按钮移除，环境详情（含账号）合并进「手动选择游戏目录」tooltip。
     service = make_mock_service()
     window = MainWindow(service)
     window.show()
     qapp.processEvents()
     window.auto_start()
     assert wait_until(qapp, lambda: window._environment is not None, timeout_s=15)
-    redetect_tip = window.redetect_button.toolTip()
-    assert "游戏目录" in redetect_tip and "wot-ban-demo" in redetect_tip
-    assert "演示玩家" in redetect_tip
-    assert window.redetect_button.isEnabled() and window.manual_game_button.isEnabled()
+    env_tip = window.manual_game_button.toolTip()
+    assert "游戏目录" in env_tip and "wot-ban-demo" in env_tip
+    assert "演示玩家" in env_tip
+    assert window.manual_game_button.isEnabled()
+    assert not hasattr(window, "redetect_button")
     window.close()
     service.dispose()
 
@@ -1291,11 +1299,11 @@ def test_application_version_from_config(qapp):
 
 
 def test_round3_final_ui_trim(qapp):
-    """第三轮 1.0 定稿：「最近 7 天」「数据状态」按钮移除，扫描入口 3 个，版本 1.0.2。"""
+    """第三轮 1.0 定稿 + 2026-11-28 顶栏改版：扫描/环境入口合并，版本 1.1.0。"""
     from src.ui.main_window import SCAN_MODE_LABELS, MainWindow
     from src.ui.widgets import DataStatusDialog
 
-    # 1) 版本号 1.0.2（配置唯一真源；1.0.0 起的定稿版本串）
+    # 1) 版本号（配置唯一真源；1.0.0 起的定稿版本串）
     assert load_config().app_version == "1.1.0"
 
     service = make_mock_service()
@@ -1304,38 +1312,51 @@ def test_round3_final_ui_trim(qapp):
     window.show()
     try:
         settle(qapp)
-        # 2) 窗口标题与顶栏版本标签显示 v1.0.2
+        # 2) 窗口标题与顶栏版本标签
         assert window.windowTitle().endswith("v1.1.0"), window.windowTitle()
         version_labels = [label.text() for label in window.findChildren(QLabel)
                           if label.objectName() == "SubTitle"]
         assert version_labels == ["v1.1.0"], version_labels
 
-        # 3) 两个按钮彻底移除：属性不存在，且全窗口按钮文案里也不存在
-        assert not hasattr(window, "scan_recent_button")
-        assert not hasattr(window, "data_status_button")
+        # 3) 历史按钮彻底移除：属性不存在，且全窗口按钮文案里也不存在
+        for name in ("scan_recent_button", "data_status_button",
+                     "scan_all_button", "redetect_button", "summary_label"):
+            assert not hasattr(window, name), name
         all_button_texts = [button.text() for button in window.findChildren(QPushButton)]
         assert "最近 7 天" not in all_button_texts, all_button_texts
         assert "数据状态" not in all_button_texts, all_button_texts
+        assert "全部录像" not in all_button_texts, all_button_texts
+        assert "重新检测" not in all_button_texts, all_button_texts
+        assert "最新完整录像" not in all_button_texts, all_button_texts
 
-        # 4) 顶栏只剩 3 个按钮：重新检测 / 手动选择游戏目录 / 更新名单
-        header = window.redetect_button.parentWidget()
+        # 4) 顶栏按钮（2026-11-28 改版）：
+        #    刷新录像 / 手动选择… / 对局中 / 查昵称 / 手动选择游戏目录 / 更新名单
+        #    （主题标签 + 下拉框不是 QPushButton，位于「手动选择游戏目录」左边）
+        header = window.manual_game_button.parentWidget()
         header_texts = [button.text() for button in header.findChildren(QPushButton)]
-        assert header_texts == ["对局中", "查昵称", "重新检测", "手动选择游戏目录", "更新名单"], header_texts
+        assert header_texts == ["刷新录像", "手动选择…", "对局中", "查昵称",
+                                "手动选择游戏目录", "更新名单"], header_texts
+        assert window.theme_label.parentWidget() is header and window.theme_combo.parentWidget() is header
+        header_widgets = [header.layout().itemAt(index).widget()
+                          for index in range(header.layout().count())]
+        assert header_widgets.index(window.theme_label) < header_widgets.index(window.manual_game_button)
+        # 对局中 / 查昵称 不再使用 Ghost 链接样式（与顶栏其他按钮一致）
+        assert window.live_battle_button.objectName() != "Ghost"
+        assert window.ban_search_button.objectName() != "Ghost"
 
-        # 5) 录像区扫描入口只剩 3 个（「取消」按钮仅扫描中显示，不是扫描入口）
-        replay_bar = window.scan_latest_button.parentWidget()
+        # 5) 录像区不再有扫描入口（全部移到顶栏）；取消按钮仅扫描中显示
+        replay_bar = window.cancel_button.parentWidget()
         scan_texts = [button.text() for button in replay_bar.findChildren(QPushButton)
                       if button is not window.cancel_button]
-        assert scan_texts == ["最新完整录像", "全部录像", "手动选择…"], scan_texts
+        assert scan_texts == [], scan_texts
         assert window.cancel_button.text() == "取消" and window.cancel_button.isHidden()
-        assert window.scan_latest_button.isEnabled() and window.scan_all_button.isEnabled()
-        assert window.manual_button.isEnabled()
+        assert window.scan_latest_button.isEnabled() and window.manual_button.isEnabled()
 
-        # 6) SCAN_MODE_LABELS 去掉 recent；空态提示文案不再出现「最近 7 天」
+        # 6) SCAN_MODE_LABELS 去掉 recent；空态提示文案改用「刷新录像」
         assert list(SCAN_MODE_LABELS) == ["latest", "all", "file"], SCAN_MODE_LABELS
         assert "最近 7 天" not in SCAN_MODE_LABELS.values()
         hint = window.empty_hint.text()
-        assert "最新完整录像" in hint and "手动选择" in hint
+        assert "刷新录像" in hint and "手动选择" in hint
         assert "最近 7 天" not in hint, hint
 
         # 7) 保留项：DataStatusDialog / open_data_status() / get_data_status() 仍可用
@@ -1355,7 +1376,7 @@ def test_auto_start_scans_all_replays_and_selects_newest(qapp, monkeypatch):
 
     用户反馈：删了「最近 7 天」按钮后界面自动加载的仍是近 7 天窗口内的 latest；
     改为 all 后最新一局（本机 2026-11-15 01:08 partial）会排在列表第 1 个并被自动查询。
-    其他触发（重新检测）保持原 latest 逻辑。
+    其他触发（手动选择游戏目录 / 内部重新探测环境）保持原 latest 逻辑。
     """
     from src.app import mock_data
     from src.ui.main_window import MainWindow
@@ -1374,7 +1395,7 @@ def test_auto_start_scans_all_replays_and_selects_newest(qapp, monkeypatch):
         # 启动自动动作：扫描全部录像
         window.auto_start()
         assert scan_modes == ["all"], scan_modes
-        # 其他触发保持原逻辑：重新检测仍扫描「最新完整录像」（latest）
+        # 其他触发保持原逻辑：内部重新探测环境仍扫描「刷新录像」（latest）
         window._on_redetect_environment_clicked()
         assert scan_modes == ["all", "latest"], scan_modes
         # 模拟 all 扫描完成：target_index=0（最新一局），回填下拉并自动查询该局
@@ -1430,10 +1451,10 @@ def test_auto_start_real_mode_with_fake_scan(qapp, monkeypatch, tmp_path):
     window.auto_start()
     # 正确等待方式：processEvents + sleep（不能用 QTest.qWait 高频轮询）
     assert wait_until(qapp, lambda: window.model.player_row_count() > 0, timeout_s=15), "auto_start 未出结果"
-    redetect_tip = window.redetect_button.toolTip()
-    assert "FakeGame" in redetect_tip and "测试玩家" in redetect_tip
+    env_tip = window.manual_game_button.toolTip()
+    assert "FakeGame" in env_tip and "测试玩家" in env_tip
     rows_first = window.model.player_row_count()
-    # 重新检测后再次扫描仍正常
+    # 重新探测环境（内部入口，2026-11-28 起顶栏无「重新检测」按钮）后再次扫描仍正常
     window._on_redetect_environment_clicked()
     assert wait_until(qapp, lambda: window.model.player_row_count() > 0, timeout_s=15)
     assert window.model.player_row_count() == rows_first
@@ -2127,7 +2148,7 @@ def test_user_visible_wording_uses_efficiency_not_combat_power(qapp):
             is_partial=False,
         )
         window._refresh_summary()
-        summary = window.summary_label.text()
+        summary = window.current_summary_text()
         assert "本局效率降序" in summary, summary
         assert "战力" not in summary, summary
     finally:
@@ -2253,7 +2274,7 @@ def test_first_run_update_success_requeries_current_replay_and_refreshes_hits(
             qapp, lambda: window._query_worker is None and window._query_result is not None,
             timeout_s=15), "扫描结束后的首次查询未完成"
         assert len(query_calls) == 1, query_calls
-        assert "命中 0 人" in window.summary_label.text(), window.summary_label.text()
+        assert "命中 0 人" in window.current_summary_text(), window.current_summary_text()
 
         # 2) 首启流程弹窗②确认 → 名单更新成功 → 自动重跑当前对局查询
         window._first_run_flow_active = True
@@ -2264,7 +2285,7 @@ def test_first_run_update_success_requeries_current_replay_and_refreshes_hits(
         assert wait_until(
             qapp, lambda: len(query_calls) >= 2 and window._query_worker is None,
             timeout_s=20), "首启更新成功后未自动重跑当前对局查询"
-        assert "命中 1 人" in window.summary_label.text(), window.summary_label.text()
+        assert "命中 1 人" in window.current_summary_text(), window.current_summary_text()
         assert window._query_result.summary["hits"] == 1
         assert len(query_calls) == 2, "当前对局应只重跑一次（不重复/递归查询）"
         assert query_calls[1]["bans"] == 1, query_calls

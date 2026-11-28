@@ -7,7 +7,8 @@
    （尚无实时对局数据 / 待插件·桥接接入，中性文案）+ **左右双队 7 列面板**
    （左=我方 / 右=敌方，昵称/车型/军团缩写/封禁次数/最近封禁日期/原因/时长；旧 24 列
    结果表已移除）；全部文本容器只走全局 QSS objectName，不写死颜色 ⇒ 三档主题自动适配；
-2. 顶栏入口：与既有按钮同风格（Ghost）、有 tooltip、位于顶栏；主窗口外层页面栈共 2 页；
+2. 顶栏入口：常规按钮样式（2026-11-28 起不再用 Ghost 链接样式，与顶栏其他按钮一致）、
+   有 tooltip、位于顶栏；主窗口外层页面栈共 2 页；
 3. 切换：点顶栏「对局中」切到页面 1，再点一次返回；页内「返回录像」按钮同样返回；
 4. 哨兵：切页 / 切回不改变当前录像、结果表模型行数、下拉当前对局与选中行（不销毁录像页）；
 5. 既有功能不受影响：切到「对局中」后扫描 / 更新 / 查昵称按钮仍可用，查昵称窗口仍可
@@ -310,19 +311,22 @@ def test_back_button_emits_back_requested(qapp):
 
 # ---------------------------------------------------------------- 2) 顶栏入口
 def test_main_window_header_live_entry_and_page_stack(qapp):
-    """顶栏「对局中」按钮：Ghost 风格、有 tooltip、与既有按钮同一顶栏；页面栈 2 页。"""
+    """顶栏「对局中」按钮：常规按钮样式、有 tooltip、与既有按钮同一顶栏；页面栈 2 页。"""
     window, service = make_window(qapp)
     try:
         button = window.live_battle_button
         assert isinstance(button, QPushButton)
         assert button.text() == "对局中"
-        assert button.objectName() == "Ghost", "应复用既有 Ghost 按钮风格"
+        # 2026-11-28：对局中/查昵称 改成与顶栏其他按钮一致的常规样式（不再 Ghost）
+        assert button.objectName() != "Ghost", "不应再用 Ghost 链接样式"
+        assert button.objectName() == window.manual_game_button.objectName(), \
+            "与顶栏其他常规按钮使用同一 objectName（默认样式）"
         assert button.toolTip(), "顶栏按钮必须保留 tooltip（既有约定）"
-        header = window.redetect_button.parentWidget()
+        header = window.manual_game_button.parentWidget()
         assert button.parentWidget() is header, "「对局中」按钮必须在同一顶栏"
         header_texts = [item.text() for item in header.findChildren(QPushButton)]
-        assert header_texts == ["对局中", "查昵称", "重新检测", "手动选择游戏目录", "更新名单"], \
-            header_texts
+        assert header_texts == ["刷新录像", "手动选择…", "对局中", "查昵称",
+                                "手动选择游戏目录", "更新名单"], header_texts
         # 外层页面栈：0 = 录像页（现 _build_body），1 = 对局中页
         assert window.page_stack.count() == 2
         assert window.page_stack.widget(0) is window.replay_page
@@ -440,7 +444,6 @@ def test_existing_controls_usable_while_live_page_shown(qapp):
         assert window.page_stack.currentIndex() == 1
         # 既有按钮在「对局中」页仍可用（页面切换不禁用任何既有功能）
         assert window.scan_latest_button.isEnabled()
-        assert window.scan_all_button.isEnabled()
         assert window.manual_button.isEnabled()
         assert window.update_button.isEnabled()
         assert window.ban_search_button.isEnabled()

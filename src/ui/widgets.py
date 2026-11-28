@@ -375,7 +375,9 @@ class PlayerDetailPanel(QWidget):
 
         content = QWidget()
         layout = QVBoxLayout(content)
-        layout.setContentsMargins(14, 14, 14, 14)
+        # 2026-11-28：顶部内边距 14 → 0，让右侧明细第一张卡顶部与左侧结果表卡片顶部
+        # 对齐（用户截图标注「主区域右侧顶部没有对齐，留出了一些空间」）。
+        layout.setContentsMargins(14, 0, 14, 14)
         layout.setSpacing(10)
         scroll.setWidget(content)
 

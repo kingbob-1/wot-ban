@@ -536,7 +536,7 @@ def apply_to_config(cfg: Optional[Any] = None, env: Optional[DetectedEnvironment
                     override: bool = False) -> Any:
     """把探测结果写回配置；**显式值优先**：仅当缺失/路径不存在时才填探测值。
 
-    ``override=True`` 时强制覆盖（「重新检测」按钮语义）。返回同一个 cfg 对象。
+    ``override=True`` 时强制覆盖（环境重新探测语义）。返回同一个 cfg 对象。
     """
     if cfg is None:
         return None

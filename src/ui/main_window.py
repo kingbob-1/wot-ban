@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-"""主窗口：1.0 定稿界面骨架（顶栏 / 录像区 / 结果表 / 明细 / 汇总 / 免责声明）。
+"""主窗口：界面骨架（顶栏 / 录像区 / 结果表 / 明细 / 免责声明）。
 
 界面全部代码构建（无 .ui 文件）。窗口 16:9 可缩放，默认 1920×1080（屏幕可用区域
-不足时等比收缩）；字体微软雅黑、高 DPI 由 Qt 处理。1.0 定稿顶栏只保留标题、版本与
-三个操作按钮（重新检测 / 手动选择游戏目录 / 更新名单），不再提供「数据状态」入口；
-录像区只保留「最新完整录像 / 全部录像 / 手动选择…」三个扫描入口。数据状态页仍保留
-``open_data_status()`` 供开发 / QA 脚本直接调用。
+不足时等比收缩）；字体微软雅黑、高 DPI 由 Qt 处理。2026-11-28 顶栏改为：刷新录像 /
+手动选择… / 对局中 / 查昵称 / 主题（标签 + 下拉框）/ 手动选择游戏目录 / 更新名单
+（「全部录像」「重新检测」入口移除；底部状态栏与结果表底部汇总行同时隐藏/移除）。
+录像区只保留「当前对局」下拉与解析进度。数据状态页仍保留 ``open_data_status()``
+供开发 / QA 脚本直接调用。
 
 线程模型
 --------
@@ -128,9 +129,9 @@ except ImportError:  # 直接以脚本方式运行时的兜底
         player_clan_id,
     )
 
-# 1.0 定稿：录像区只保留「最新完整录像 / 全部录像 / 手动选择…」三个入口；
-# service 层 recent 能力与 config.default_scan_days 不变（仅拆掉 UI 入口）。
-SCAN_MODE_LABELS = {"latest": "最新完整录像", "all": "全部录像", "file": "手动选择"}
+# 2026-11-28：扫描入口改为顶栏「刷新录像 / 手动选择…」两个；「全部录像」按钮移除，
+# 但 service 层 all / recent 能力与 config.default_scan_days 不变（启动自动扫描仍走 all）。
+SCAN_MODE_LABELS = {"latest": "刷新录像", "all": "全部录像", "file": "手动选择"}
 
 # 首次使用流程完成标记（持久化在 data/wotban.db 的 meta 表；名单更新成功且 bans>0 后写入）。
 FIRST_RUN_FLOW_META_KEY = "first_run_flow_done"
@@ -274,6 +275,9 @@ class MainWindow(QMainWindow):
         self._current_replays: list = []
         self._current_replay: Any = None
         self._query_result: Any = None
+        # 结果表底部汇总行 2026-11-28 移除（用户截图打叉）：汇总文案仍计算并保存在此，
+        # 供 QA 脚本 ``current_summary_text()`` 读取，不再渲染到界面。
+        self._summary_text = "—"
         self._data_status: Any = None
         self._status_dialog: Any = None
         self._ban_search_dialog: Any = None
@@ -318,7 +322,7 @@ class MainWindow(QMainWindow):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
         root.addWidget(self._build_header())
-        # 录像区（扫描入口 / 当前对局下拉）只属于录像页；切到「对局中」页时隐藏，
+        # 录像区（当前对局下拉 / 进度行）只属于录像页；切到「对局中」页时隐藏，
         # 把纵向空间让给与录像结果页同款的结果表（切页不销毁其状态）。
         self._replay_bar = self._build_replay_bar()
         root.addWidget(self._replay_bar)
@@ -332,18 +336,27 @@ class MainWindow(QMainWindow):
         self.page_stack.addWidget(self.live_battle_page)
         root.addWidget(self.page_stack, 1)
         root.addWidget(self._build_footer())
+        # 2026-11-28 用户改版：底部状态栏整条隐藏（用户截图打叉「已返回录像页」并选择
+        # 删除整个状态栏）。仍保留 QStatusBar 对象承接既有 showMessage 调用（内部状态 /
+        # 测试可直接读 currentMessage），只是不再占据窗口底部空间。
         self.setStatusBar(self.statusBar())
+        self.statusBar().setVisible(False)
         self.statusBar().showMessage("就绪：正在准备界面…")
 
     def _build_header(self) -> Any:
-        """顶栏（单行）：标题 + 版本 + 主题三档 + 三个操作按钮。
+        """顶栏（单行）：标题 + 版本 + 录像入口 + 功能入口 + 主题 + 设置。
 
         v0.3 精简：原先的「数据更新 / 名单规模 / wgid 覆盖 / 缺失批次 / 上次检查」
         元信息行、「本地真实数据」徽标与「本机环境」路径信息行全部移除。
-        1.0 定稿：再移除「数据状态」按钮，顶栏只留「重新检测 / 手动选择游戏目录 /
-        更新名单」；数据状态页保留 ``open_data_status()`` 内部入口。
-        T1：新增主题三档（浅色 / 深色 / 跟随系统，默认跟随系统），运行期即时生效。
-        T5：新增「查昵称」入口；T16：新增「对局中」页面入口（页面骨架，见 ``live_battle``）。
+        1.0 定稿：再移除「数据状态」按钮；数据状态页保留 ``open_data_status()`` 内部入口。
+        T1：主题三档（浅色 / 深色 / 跟随系统，默认跟随系统），运行期即时生效。
+        T5：新增「查昵称」入口；T16：新增「对局中」页面入口（见 ``live_battle``）。
+        2026-11-28 用户改版（本页反馈第 2 / 3 / 4 项）：
+        - 「最新完整录像」改名「刷新录像」并移到顶栏；录像区「手动选择…」同样移入；
+        - 「全部录像」「重新检测」入口移除（启动自动扫描仍走 all；手动选择游戏目录会
+          重新探测环境）；
+        - 「对局中 / 查昵称」不再用 Ghost 链接样式，改成与顶栏其他按钮一致的常规按钮；
+        - 主题（标签 + 下拉框）整体移到「手动选择游戏目录」左边。
         """
         header = QFrame()
         header.setObjectName("Header")
@@ -358,7 +371,30 @@ class MainWindow(QMainWindow):
         layout.addWidget(title)
         layout.addWidget(version)
         layout.addStretch(1)
+        # 录像入口（原录像区扫描按钮，2026-11-28 移入顶栏）：
+        # 「刷新录像」= 扫描录像目录并定位最近一局完整录像；「手动选择…」= 指定单个文件。
+        self.scan_latest_button = QPushButton("刷新录像")
+        self.scan_latest_button.setObjectName("Primary")
+        self.scan_latest_button.setToolTip("重新扫描录像目录，定位最近一局完整录像并查询")
+        self.manual_button = QPushButton("手动选择…")
+        self.manual_button.setToolTip("手动选择一个 .wotreplay 文件进行查询")
+        layout.addWidget(self.scan_latest_button)
+        layout.addWidget(self.manual_button)
+        # T16：「对局中」入口（不依赖录像；切到独立页面，不影响当前录像与查询结果）。
+        self.live_battle_button = QPushButton("对局中")
+        self.live_battle_button.setToolTip(
+            "切换到「对局中」页面（实时查看本局玩家与历史封禁记录；"
+            "再点一次返回录像页，不丢当前录像）"
+        )
+        # T5：「查昵称」入口（不依赖录像，打开非模态查询窗口，不影响当前对局）。
+        self.ban_search_button = QPushButton("查昵称")
+        self.ban_search_button.setToolTip(
+            "不依赖录像，直接按昵称 / 账号 ID 查官方历史封禁名单（非模态窗口，不丢当前录像）"
+        )
+        layout.addWidget(self.live_battle_button)
+        layout.addWidget(self.ban_search_button)
         # 主题三档：浅色 / 深色 / 跟随系统；切换立即生效并写回 config.local.json。
+        # 2026-11-28：主题整体移到「手动选择游戏目录」左边（用户反馈第 3 项）。
         self.theme_label = QLabel("主题")
         self.theme_label.setObjectName("FieldName")
         layout.addWidget(self.theme_label)
@@ -379,33 +415,22 @@ class MainWindow(QMainWindow):
         self.theme_combo.setCurrentIndex(max(0, current_index))
         self.theme_combo.currentIndexChanged.connect(self._on_theme_mode_changed)
         layout.addWidget(self.theme_combo)
-        # T16：「对局中」入口（不依赖录像；切到独立页面，不影响当前录像与查询结果）。
-        self.live_battle_button = QPushButton("对局中")
-        self.live_battle_button.setObjectName("Ghost")
-        self.live_battle_button.setToolTip(
-            "切换到「对局中」页面（实时查看本局玩家与历史封禁记录；"
-            "再点一次返回录像页，不丢当前录像）"
-        )
-        # T5：「查昵称」入口（不依赖录像，打开非模态查询窗口，不影响当前对局）。
-        self.ban_search_button = QPushButton("查昵称")
-        self.ban_search_button.setObjectName("Ghost")
-        self.ban_search_button.setToolTip(
-            "不依赖录像，直接按昵称 / 账号 ID 查官方历史封禁名单（非模态窗口，不丢当前录像）"
-        )
-        self.redetect_button = QPushButton("重新检测")
-        self.redetect_button.setObjectName("Ghost")
-        self.redetect_button.setToolTip("重新探测游戏安装目录与我的账号（注册表卸载项 + 最新录像 meta）")
         self.manual_game_button = QPushButton("手动选择游戏目录")
         self.manual_game_button.setToolTip("手动指定《坦克世界》安装目录，选择后保存到 config.local.json")
         self.update_button = QPushButton("更新名单")
         self.update_button.setObjectName("Primary")
         self.update_button.setToolTip("检查官方名单接口并增量更新（启动时自动检查一次，运行期每 6 小时）")
-        for button in (self.live_battle_button, self.ban_search_button,
-                       self.redetect_button, self.manual_game_button, self.update_button):
-            layout.addWidget(button)
+        layout.addWidget(self.manual_game_button)
+        layout.addWidget(self.update_button)
         return header
 
     def _build_replay_bar(self) -> Any:
+        """录像区（只读信息行）：当前对局下拉 + 完整/partial 徽标 + 解析进度。
+
+        2026-11-28 用户改版：原「最新完整录像 / 全部录像 / 手动选择…」三个扫描入口
+        全部移出（刷新录像 / 手动选择… 移到顶栏，全部录像入口删除）；本区不再有按钮，
+        只保留当前对局选择与进度/取消。
+        """
         card = QFrame()
         card.setObjectName("Card")
         layout = QVBoxLayout(card)
@@ -417,12 +442,6 @@ class MainWindow(QMainWindow):
         title = QLabel("录像区")
         title.setObjectName("SectionTitle")
         row.addWidget(title)
-        self.scan_latest_button = QPushButton("最新完整录像")
-        self.scan_latest_button.setObjectName("Primary")
-        self.scan_all_button = QPushButton("全部录像")
-        self.manual_button = QPushButton("手动选择…")
-        for button in (self.scan_latest_button, self.scan_all_button, self.manual_button):
-            row.addWidget(button)
         row.addSpacing(10)
         row.addWidget(QLabel("当前对局"))
         # 下拉弹窗最多显示 15 局，超出部分用竖向滚动条查看（见 widgets.ScrollableComboBox）
@@ -441,7 +460,7 @@ class MainWindow(QMainWindow):
         self.progress_bar.setValue(0)
         self.progress_bar.setFixedWidth(300)
         self.progress_bar.setTextVisible(True)
-        self.progress_label = QLabel("就绪：点击「最新完整录像」自动定位最近一个完整录像")
+        self.progress_label = QLabel("就绪：点击「刷新录像」定位最近一局完整录像")
         self.progress_label.setObjectName("MetaHint")
         self.cancel_button = QPushButton("取消")
         self.cancel_button.setVisible(False)
@@ -484,7 +503,6 @@ class MainWindow(QMainWindow):
         self.hits_only_check = self.table_panel.hits_only_check
         self.level_combo = self.table_panel.level_combo
         self.count_label = self.table_panel.count_label
-        self.summary_label = self.table_panel.summary_label
         return self.table_panel
 
     def _build_detail_area(self) -> Any:
@@ -596,9 +614,7 @@ class MainWindow(QMainWindow):
             except (RuntimeError, TypeError):
                 pass
         self.scan_latest_button.clicked.connect(partial(self.start_scan, "latest"))
-        self.scan_all_button.clicked.connect(partial(self.start_scan, "all"))
         self.manual_button.clicked.connect(self._on_manual_clicked)
-        self.redetect_button.clicked.connect(self._on_redetect_environment_clicked)
         self.manual_game_button.clicked.connect(self._on_manual_game_dir_clicked)
         self.cancel_button.clicked.connect(self._on_cancel_clicked)
         self.replay_combo.currentIndexChanged.connect(self._on_replay_index_changed)
@@ -829,7 +845,7 @@ class MainWindow(QMainWindow):
         # 页面隐藏期间窗口可能改变过尺寸：回到录像页后按实际宽度重算左右分栏。
         if QTimer is not None:
             QTimer.singleShot(0, self._apply_splitter_sizes)
-        self._show_status_message("已返回录像页", 5000)
+        # 2026-11-28：底部状态栏整条隐藏后不再提示「已返回录像页」（用户截图打叉）。
 
     def is_live_battle_page_active(self) -> bool:
         """当前是否停在「对局中」页面（测试 / 截图脚本用）。"""
@@ -1076,7 +1092,7 @@ class MainWindow(QMainWindow):
             self.progress_label.setText("首次使用：等待确认开始扫描录像…")
             if not self.service.replay_dir_available():
                 self.progress_label.setText(
-                    "首次使用：未找到录像目录，请先点「重新检测」或「手动选择游戏目录」")
+                    "首次使用：未找到录像目录，请先点「手动选择游戏目录」")
                 return
             if self._ask_first_run_scan():
                 self._first_run_flow_active = True
@@ -1205,7 +1221,7 @@ class MainWindow(QMainWindow):
         update_running = self._worker_running(self._update_worker)
         idle = not scan_running and not update_running
         available = self.service.replay_dir_available()
-        for button in (self.scan_latest_button, self.scan_all_button, self.manual_button):
+        for button in (self.scan_latest_button, self.manual_button):
             button.setEnabled(bool(available) and idle)
         self.cancel_button.setVisible(scan_running or update_running)
         self.update_button.setEnabled(idle)
@@ -1446,7 +1462,8 @@ class MainWindow(QMainWindow):
         if replay.is_partial:
             theme.set_badge(self.replay_kind_badge, "partial · 未打完（仅昵称匹配）", "partial")
         else:
-            theme.set_badge(self.replay_kind_badge, "完整 · %d 人（可核对账号 ID）" % int(replay.player_count or 0),
+            # 2026-11-28：徽标去掉「（可核对账号 ID）」括号内容（用户反馈第 5 项）。
+            theme.set_badge(self.replay_kind_badge, "完整 · %d 人" % int(replay.player_count or 0),
                             "complete")
         self._start_query(replay.path)
 
@@ -1773,11 +1790,12 @@ class MainWindow(QMainWindow):
         self._show_player_detail(self.model.row_object(current.row()))
 
     def _refresh_summary(self) -> None:
+        """刷新人数标签并重算汇总文案（汇总行 2026-11-28 已从界面移除，仅内部保留）。"""
         visible = self.model.player_row_count()
         total = self.model.total_player_count()
         self.count_label.setText("显示 %d / %d 人" % (visible, total))
         if self._query_result is None:
-            self.summary_label.setText("—")
+            self._summary_text = "—"
             return
         summary = self._query_result.summary
         text = (
@@ -1790,7 +1808,7 @@ class MainWindow(QMainWindow):
         if visible != summary["total"]:
             text += " · 当前筛选显示 %d 人" % visible
         text += " · 默认按封禁次数降序 → 本局效率降序 → 伤害降序（None 置后）"
-        self.summary_label.setText(text)
+        self._summary_text = text
 
     # ------------------------------------------------------------ 综合战绩点查 / 刷新
     @staticmethod
@@ -1947,7 +1965,7 @@ class MainWindow(QMainWindow):
         self.empty_title.setText(title)
         self.empty_hint.setText(hint)
         self.stack.setCurrentIndex(0)
-        self.summary_label.setText("—")
+        self._summary_text = "—"
         self.count_label.setText("—")
         self._set_outcome_title("", "", kind="")
 
@@ -2000,7 +2018,11 @@ class MainWindow(QMainWindow):
         )
 
     def _apply_environment(self, env: Any) -> None:
-        """刷新本机环境（v0.3：顶栏不再显示路径，仅更新按钮 tooltip 与状态页）。"""
+        """刷新本机环境（v0.3：顶栏不再显示路径，仅更新按钮 tooltip 与状态页）。
+
+        2026-11-28：「重新检测」按钮移除，环境详情（游戏目录 / 我的账号 / 来源）合并进
+        「手动选择游戏目录」按钮 tooltip（选择目录时也会重新探测并刷新这里）。
+        """
         self._environment = env
         game_text = getattr(env, "game_dir_text", "未检测到游戏目录")
         account_text = getattr(env, "account_text", "未检测到账号")
@@ -2013,12 +2035,9 @@ class MainWindow(QMainWindow):
             message,
         ) if line]
         env_detail = "\n".join(env_lines)
-        self.redetect_button.setToolTip(
-            "重新探测游戏安装目录与我的账号（注册表卸载项 + 最新录像 meta）\n" + env_detail
-        )
         self.manual_game_button.setToolTip(
-            "手动指定《坦克世界》安装目录，选择后保存到 config.local.json\n"
-            "当前游戏目录：%s" % game_text
+            "手动指定《坦克世界》安装目录，选择后保存到 config.local.json（同时重新探测账号）\n"
+            + env_detail
         )
         self._apply_replay_dir_state()
         self._refresh_status_dialog()
@@ -2030,7 +2049,7 @@ class MainWindow(QMainWindow):
         replay_dir = getattr(self.service.cfg, "replay_dir", None)
         if not available:
             self.progress_label.setText(
-                "未找到录像目录：请点击「重新检测」或「手动选择游戏目录」（当前：%s）"
+                "未找到录像目录：请点击「手动选择游戏目录」指定（当前：%s）"
                 % (replay_dir or "未设置")
             )
         elif not self._worker_running(self._scan_worker):
@@ -2048,12 +2067,13 @@ class MainWindow(QMainWindow):
     def _on_environment_failed(self, seq: int, message: str) -> None:
         if seq != self._env_seq:
             return
-        self.redetect_button.setToolTip("环境检测失败：%s" % message)
+        self.manual_game_button.setToolTip(
+            "手动指定《坦克世界》安装目录，选择后保存到 config.local.json\n环境检测失败：%s" % message)
         self.statusBar().showMessage(message, 10000)
         self._apply_replay_dir_state()
 
     def _on_redetect_environment_clicked(self) -> None:
-        """「重新检测」：重新探测并刷新录像区（探测成功则自动扫描）。"""
+        """重新探测本机环境并刷新录像区（2026-11-28 起无按钮入口，保留给测试/脚本调用）。"""
         self.statusBar().showMessage("正在重新检测本机环境…", 5000)
         self._env_seq += 1
         env = self.service.detect_environment(apply=True)
@@ -2137,7 +2157,8 @@ class MainWindow(QMainWindow):
             super().closeEvent(event)
 
     def current_summary_text(self) -> str:
-        return self.summary_label.text()
+        """查询结果汇总文案（2026-11-28 起界面不再显示，仅供 QA 脚本 / 测试读取）。"""
+        return self._summary_text
 
     def selected_player(self) -> Any:
         index = self.table.currentIndex()

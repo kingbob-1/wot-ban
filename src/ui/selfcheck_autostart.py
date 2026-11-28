@@ -5,7 +5,8 @@
 --------
 - 启动后结果表出现行（自启动默认扫描「全部录像」，本机 12,851 个录像增量扫描约 9 秒、
   从 auto_start 到结果表出行约 11 秒，见 DEADLINE_SECONDS 余量说明）；
-- 「重新检测」后再次扫描正常（该触发仍按原逻辑扫描「最新完整录像」）；
+- 重新探测环境（内部 `_on_redetect_environment_clicked`，2026-11-28 起顶栏无该按钮）
+  后再次扫描正常（该触发仍按原逻辑扫描「刷新录像」= latest）；
 - 连续第二次启动窗口同样正常；
 - 进程退出码 0（Qt 退出防护）。
 
@@ -83,14 +84,14 @@ def main(argv: list) -> int:
     first_replays = len(window._current_replays)
     print("[3/5] 首次启动：耗时=%.2fs（要求 ≤%.0fs）结果行=%d 录像=%d 环境=%s"
           % (first_elapsed, DEADLINE_SECONDS, first_rows, first_replays,
-             window.redetect_button.toolTip().splitlines()[-2:]))
+             window.manual_game_button.toolTip().splitlines()[-2:]))
     first_ok = 0 <= first_elapsed <= DEADLINE_SECONDS and first_rows > 0
 
-    # 重新检测后再次扫描
+    # 重新探测环境后再次扫描
     window._on_redetect_environment_clicked()
     redetect_elapsed = wait_idle(app, window)
     redetect_rows = window.model.rowCount()
-    print("[4/5] 重新检测后：耗时=%.2fs 结果行=%d" % (redetect_elapsed, redetect_rows))
+    print("[4/5] 重新探测后：耗时=%.2fs 结果行=%d" % (redetect_elapsed, redetect_rows))
     redetect_ok = 0 <= redetect_elapsed <= DEADLINE_SECONDS and redetect_rows > 0
 
     # 连续第二次启动
