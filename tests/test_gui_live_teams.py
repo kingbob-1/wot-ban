@@ -1174,7 +1174,7 @@ def test_detail_auto_hide_threshold_1700_and_no_overflow(qapp):
     2. 1600/1610/1650：明细自动收起、两侧 15 行、无横/纵滚动条（退回 1600 时 1600/1610/1650
        会显示明细并出现横向滚动条 ⇒ 红）；
     3. 1700/1920/2560：明细可见、两侧 15 行、列宽和 ≤ 视口、无横/纵滚动条；
-    4. 1920/2560 行高档位不变（53px/11pt、77px/12.5pt）。
+    4. 1920/2560 行高档位不变（54px/12pt、78px/13.5pt；2026-11-28 字号 +1 档后）。
     """
     assert int(DETAIL_AUTO_HIDE_WIDTH) == EXPECTED_DETAIL_AUTO_HIDE_WIDTH, \
         DETAIL_AUTO_HIDE_WIDTH

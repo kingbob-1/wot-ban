@@ -755,6 +755,11 @@ QTableView#TeamTable {
     gridline-color: %(table_grid)s;
     selection-background-color: transparent;
 }
+/* 2026-11-28：表格正文比表头更吃列宽；压缩单元格内边距（0 2px，与录像结果表同口径），
+   把宽度让给文字，减少字号放大后的省略。 */
+QTableView#TeamTable::item {
+    padding: 0px 2px;
+}
 QTableView#TeamTable QHeaderView::section {
     background: %(header_section_bg)s;
     color: %(header_section_text)s;
@@ -765,31 +770,31 @@ QTableView#TeamTable QHeaderView::section {
     font-weight: 600;
 }
 QTableView#TeamTable[density="compact"] {
-    font-size: 9.5pt;
+    font-size: 10.5pt;
 }
 QTableView#TeamTable[density="normal"] {
-    font-size: 11pt;
+    font-size: 12pt;
 }
 QTableView#TeamTable[density="large"] {
-    font-size: 12.5pt;
+    font-size: 13.5pt;
 }
 QTableView#TeamTable[density="compact"] QHeaderView {
-    font-size: 9.5pt;
+    font-size: 10.5pt;
 }
 QTableView#TeamTable[density="normal"] QHeaderView {
-    font-size: 11pt;
+    font-size: 12pt;
 }
 QTableView#TeamTable[density="large"] QHeaderView {
-    font-size: 12.5pt;
+    font-size: 13.5pt;
 }
 QTableView#TeamTable[density="compact"] QHeaderView::section {
-    font-size: 9.5pt;
+    font-size: 10.5pt;
 }
 QTableView#TeamTable[density="normal"] QHeaderView::section {
-    font-size: 11pt;
+    font-size: 12pt;
 }
 QTableView#TeamTable[density="large"] QHeaderView::section {
-    font-size: 12.5pt;
+    font-size: 13.5pt;
 }
 %(extra_qss)s"""
 

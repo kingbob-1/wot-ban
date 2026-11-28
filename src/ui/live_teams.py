@@ -63,16 +63,18 @@ except ImportError:  # 直接以脚本方式运行时的兜底
 
 # ---------------------------------------------------------------- 7 列契约（顺序冻结）
 # 列宽基准（1920×1080 下每块表格可用宽约 690-693px）：日期列需完整显示 YYYY-MM-DD
-# （11pt 下 QFontMetrics 实测 ~84px + cell padding）、车型列需容纳常见中文车名、昵称列可略缩；
+# （12pt 下 QFontMetrics 实测 ~89px + cell padding）、车型列需容纳常见中文车名、昵称列可略缩；
 # 原因列不吃基准宽（取剩余宽度）。见 recon §2.3 与 QA 报告 §8 偏差 1–2。
+# 2026-11-28：正文字号 11pt→12pt（表格正文更清晰）；为保住「最近封禁日期」表头 / 日期与
+# 「原因」列完整显示，昵称 / 车型 / 时长列略缩，日期列加宽（列宽基准随之重排）。
 TEAM_COLUMNS = [
-    {"key": "nickname", "title": "昵称", "base": 175, "min": 150, "align": "left"},
-    {"key": "vehicle", "title": "车型", "base": 150, "min": 118, "align": "left"},
-    {"key": "clan_abbrev", "title": "军团缩写", "base": 66, "min": 52, "align": "center"},
-    {"key": "ban_count", "title": "封禁次数", "base": 62, "min": 52, "align": "center"},
-    {"key": "latest_ban_day", "title": "最近封禁日期", "base": 108, "min": 88, "align": "center"},
+    {"key": "nickname", "title": "昵称", "base": 169, "min": 150, "align": "left"},
+    {"key": "vehicle", "title": "车型", "base": 139, "min": 118, "align": "left"},
+    {"key": "clan_abbrev", "title": "军团缩写", "base": 62, "min": 52, "align": "center"},
+    {"key": "ban_count", "title": "封禁次数", "base": 60, "min": 52, "align": "center"},
+    {"key": "latest_ban_day", "title": "最近封禁日期", "base": 112, "min": 88, "align": "center"},
     {"key": "reason", "title": "原因", "base": 130, "min": 70, "align": "left"},
-    {"key": "duration", "title": "时长", "base": 58, "min": 46, "align": "center"},
+    {"key": "duration", "title": "时长", "base": 46, "min": 46, "align": "center"},
 ]
 COLUMN_INDEX = {item["key"]: index for index, item in enumerate(TEAM_COLUMNS)}
 COLUMN_TITLES = tuple(item["title"] for item in TEAM_COLUMNS)
@@ -81,9 +83,9 @@ COLUMN_TITLES = tuple(item["title"] for item in TEAM_COLUMNS)
 BLOCK_BASE_WIDTH = 722
 ROW_HEIGHT_MIN = 26
 ROW_HEIGHT_MAX = 84
-FONT_COMPACT_PT = 9.5
-FONT_NORMAL_PT = 11.0
-FONT_LARGE_PT = 12.5
+FONT_COMPACT_PT = 10.5
+FONT_NORMAL_PT = 12.0
+FONT_LARGE_PT = 13.5
 
 # 命中行昵称列竖条：自定义模型角色（绘制在昵称列左缘）。
 BAN_STRIPE_ROLE = int(Qt.ItemDataRole.UserRole) + 10
@@ -710,9 +712,13 @@ def column_widths_for(available: int) -> dict:
 
 
 def row_height_for(viewport_height: int, row_count: int) -> int:
-    """行高 = 视口高 / 最大侧行数，clamp 26..84（15v15 一屏填满且不出现纵向滚动条）。"""
+    """行高 = 视口高 / 最大侧行数（向下取整，clamp 26..84）。
+
+    向下取整而不是四舍五入：保证 ``row_count × row_height ≤ 视口高 - 2``，避免 15 行时
+    「取整后多 1px」触发纵向滚动条（2026-11-28 字号 +1 档后 1920 出现该边界问题）。
+    """
     rows = max(1, int(row_count or 1))
-    value = int(round((max(0, int(viewport_height)) - 2) / float(rows)))
+    value = int(max(0, int(viewport_height)) - 2) // rows
     return max(ROW_HEIGHT_MIN, min(ROW_HEIGHT_MAX, value))
 
 
@@ -838,13 +844,8 @@ class TeamBlock(QFrame):
     # ------------------------------------------------------------ 密度 / 列宽
     def apply_density(self, row_height: int, font_pt: float) -> None:
         self.table.verticalHeader().setDefaultSectionSize(int(row_height))
-        font = QFont(theme.FONT_FAMILY)
-        font.setPointSizeF(float(font_pt))
-        header_font = QFont(font)
-        header_font.setBold(True)
-        self.model.set_base_font(font)
-        self.table.setFont(font)
-        self.table.horizontalHeader().setFont(header_font)
+        # 密度变化会触发 QSS 重抛光（会把控件字体重置回样式表默认字号）：先完成重抛光，
+        # 再设置字号，保证此处设置的字号不被样式表覆盖。
         density = density_name_for(font_pt)
         if str(self.table.property("density") or "") != density:
             self.table.setProperty("density", density)
@@ -852,6 +853,13 @@ class TeamBlock(QFrame):
                 style = widget.style()
                 style.unpolish(widget)
                 style.polish(widget)
+        font = QFont(theme.FONT_FAMILY)
+        font.setPointSizeF(float(font_pt))
+        header_font = QFont(font)
+        header_font.setBold(True)
+        self.model.set_base_font(font)
+        self.table.setFont(font)
+        self.table.horizontalHeader().setFont(header_font)
 
     def apply_column_widths(self, widths: dict) -> None:
         for column in TEAM_COLUMNS:
