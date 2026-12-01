@@ -1,23 +1,23 @@
 {
-  "built_at": "2026-11-27 09:41:16",
-  "mod_version": "0.1.1",
+  "built_at": "2026-12-01 16:04:36",
+  "mod_version": "1.0.0",
   "game_version": "2.4.2.0",
   "py27": "Python 2.7.18",
   "wotmod": {
-    "file": "wotban_bridge_0.1.1_2.4.2.0.wotmod",
-    "sha256": "a9b29dcb84b41b40a6deba3eca634ec4a8d7615476ea81af9cab2c6cb56f321f",
-    "size": 53432,
+    "file": "wotban_bridge_1.0.0_2.4.2.0.wotmod",
+    "sha256": "57673b38f42ea98a718fce2bb74aafcf6be0d9520e1607b4bb1d35e716c5ec00",
+    "size": 63031,
     "entries": 10
   },
   "res_mods_zip": {
-    "file": "res_mods_0.1.1_2.4.2.0.zip",
-    "sha256": "3672a836506eeb0fd1f811bd0ab88eac8b9e81375ec0dd496e960c63fff36b18",
-    "size": 24966,
+    "file": "res_mods_1.0.0_2.4.2.0.zip",
+    "sha256": "aff412853be23d15e1acf35fe1eabb3f7a315557816c9158c0aa18a2d4ffa423",
+    "size": 29754,
     "entries": 9
   },
   "install": {
-    "wotmod": "复制 wotban_bridge_0.1.1_2.4.2.0.wotmod 到 <游戏目录>\\mods\\2.4.2.0\\",
-    "res_mods": "解压 res_mods_0.1.1_2.4.2.0.zip 到游戏根目录（会落到 res_mods/2.4.2.0/scripts/client/）"
+    "wotmod": "复制 wotban_bridge_1.0.0_2.4.2.0.wotmod 到 <游戏目录>\\mods\\2.4.2.0\\",
+    "res_mods": "解压 res_mods_1.0.0_2.4.2.0.zip 到游戏根目录（会落到 res_mods/2.4.2.0/scripts/client/）"
   },
   "smoke": [
     "[py27] entry init/fini OK",
@@ -27,5 +27,5 @@
     "[py27] wotmod OK entries=10 entry=res/scripts/client/gui/mods/mod_wotban_bridge.pyc",
     "PY27_SMOKE_OK"
   ],
-  "elapsed_seconds": 0.38
+  "elapsed_seconds": 0.31
 }

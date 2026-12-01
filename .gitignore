@@ -75,6 +75,7 @@ plugin/**/__pycache__/
 # res_mods 目录、res_mods zip 等）继续忽略。
 !plugin/dist/
 plugin/dist/*
-!plugin/dist/wotban_bridge_0.1.1_2.4.2.0.wotmod
+!plugin/dist/wotban_bridge_1.0.0_2.4.2.0.wotmod
 !plugin/dist/build_manifest.json
-
+# 本机配置备份（改动前的手工留档，不入库）
+config.local.json.bak-*

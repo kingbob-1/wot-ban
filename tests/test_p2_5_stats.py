@@ -1358,7 +1358,7 @@ def test_service_peek_player_stats_cache_unmatched_player(tmp_path):
 
 # ---------------------------------------------------------------- DB 幂等迁移
 def test_db_idempotent_migration_legacy_v1(tmp_path):
-    """旧库（schema_version=1）幂等迁移：补 v2/v3 新表，既有数据一条不丢。"""
+    """旧库（schema_version=1）幂等迁移：补 v2/v3 表与 v4 模式字段列，既有数据一条不丢。"""
     legacy = tmp_path / "legacy-v1.db"
     raw = sqlite3.connect(str(legacy))
     try:
@@ -1378,18 +1378,23 @@ def test_db_idempotent_migration_legacy_v1(tmp_path):
 
     conn = db.connect(legacy)
     try:
-        assert db.SCHEMA_VERSION == 3
-        assert db.get_meta(conn, db.META_SCHEMA_VERSION) == 3
+        assert db.SCHEMA_VERSION == 4
+        assert db.get_meta(conn, db.META_SCHEMA_VERSION) == 4
+        # 老库迁移后 PRAGMA user_version 同样是 4（与 meta.schema_version 同步）
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
         tables = db.list_tables(conn)
         for name in ("replay_arena_map", "battlelog_anchor", "battlelog_cap",
                      "clans", "clan_members"):
             assert name in tables, "迁移后缺少新表: %s" % name
+        # v4：replays 模式字段三列由 PRAGMA table_info 判定补齐（不依赖版本号）
+        for name in ("battle_type", "gameplay_id", "arena_type_id"):
+            assert name in db.replay_columns(conn), "迁移后缺少模式字段列: %s" % name
         assert conn.execute("SELECT COUNT(*) AS n FROM bans").fetchone()["n"] == 2
         # 重复迁移幂等：不重复建表、不丢数据
         db.init_schema(conn)
         db.init_schema(conn)
         assert conn.execute("SELECT COUNT(*) AS n FROM bans").fetchone()["n"] == 2
-        assert db.get_meta(conn, db.META_SCHEMA_VERSION) == 3
+        assert db.get_meta(conn, db.META_SCHEMA_VERSION) == 4
         # 映射 upsert 幂等（同一录像路径只一行）
         for _ in range(2):
             db.set_replay_arena(conn, "F:/replays/a.wotreplay", PARTIAL_ARENA_ID, arena_win=2,

@@ -173,9 +173,14 @@ def _no_rate_limit(monkeypatch, service: AppService) -> None:
 
 # ---------------------------------------------------------------- 1. config
 def test_config_clan_defaults():
-    """军团 API 配置项默认值 + app_version=1.1.0（保留 ui_theme 主题改动）。"""
+    """军团 API 配置项默认值 + app_version=1.2.0（保留 ui_theme 主题改动）。
+
+    ``app_version`` 断言**等价迁移**：发版成员把 ``Config.app_version`` 从 1.1.0 提到
+    1.2.0（``src/config.py`` 是唯一真源），断言强度不变（仍是「配置版本号 == 定稿版本」），
+    只是跟随真源值。弄红法不变：把 ``Config.app_version`` 改成别的值即红。
+    """
     cfg = Config()
-    assert cfg.app_version == "1.1.0"
+    assert cfg.app_version == "1.2.0"
     assert cfg.ui_theme == "system"                      # theme-dev 的默认值未被覆盖
     assert cfg.wg_clan_application_id == "demo"
     assert cfg.wg_clan_timeout_s == 10.0
@@ -208,32 +213,38 @@ def test_config_clan_file_override_keeps_ui_theme(tmp_path):
     assert cfg.wg_clan_application_id == "my-app"
 
 
-# ---------------------------------------------------------------- 2. schema v3 迁移
+# ---------------------------------------------------------------- 2. schema 迁移
 def test_schema_v3_tables_and_idempotent(tmp_path):
-    """v3 新增 clans/clan_members；重复 init_schema 幂等且不丢既有数据。"""
+    """v3 新增 clans/clan_members；重复 init_schema 幂等且不丢既有数据。
+
+    现行 ``SCHEMA_VERSION = 4``（v4 = replays 模式字段三列，见 src/store/db.py）。
+    新建库的版本落点：``meta.schema_version`` 与 ``PRAGMA user_version`` 都必须是 4。
+    """
     path = tmp_path / "schema-v3.db"
     connection = db.connect(path)
     try:
-        assert db.SCHEMA_VERSION == 3
+        assert db.SCHEMA_VERSION == 4
         assert len(db.EXPECTED_TABLES) == 14
         tables = db.list_tables(connection)
         for name in ("clans", "clan_members"):
             assert name in tables
         for name in ("bans", "replays", "battle_players", "battle_stats", "player_stats"):
             assert name in tables
-        assert db.get_meta(connection, db.META_SCHEMA_VERSION) == 3
+        assert db.get_meta(connection, db.META_SCHEMA_VERSION) == 4
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 4
         _insert_bans(connection, BANS_ROWS)
         before = connection.execute("SELECT COUNT(*) AS n FROM bans").fetchone()["n"]
         for _ in range(3):
             db.init_schema(connection)
         assert connection.execute("SELECT COUNT(*) AS n FROM bans").fetchone()["n"] == before
-        assert db.get_meta(connection, db.META_SCHEMA_VERSION) == 3
+        assert db.get_meta(connection, db.META_SCHEMA_VERSION) == 4
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 4
     finally:
         connection.close()
 
 
 def test_migration_from_v2_legacy_preserves_bans(tmp_path):
-    """模拟 schema_version=2 旧库：迁移到 v3 只增表，既有名单一条不丢。"""
+    """模拟 schema_version=2 旧库：迁移到现行版本（4）只增表/补列，既有名单一条不丢。"""
     legacy = tmp_path / "legacy-v2.db"
     raw = sqlite3.connect(str(legacy))
     try:
@@ -258,8 +269,10 @@ def test_migration_from_v2_legacy_preserves_bans(tmp_path):
         raw.close()
     connection = db.connect(legacy)
     try:
-        assert db.SCHEMA_VERSION == 3
-        assert db.get_meta(connection, db.META_SCHEMA_VERSION) == 3
+        assert db.SCHEMA_VERSION == 4
+        assert db.get_meta(connection, db.META_SCHEMA_VERSION) == 4
+        # 老库迁移后版本落点同样是 4（与新建库一致，程序才能靠版本判断结构是否匹配）
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 4
         tables = db.list_tables(connection)
         for name in ("clans", "clan_members", "replay_arena_map", "battlelog_anchor", "battlelog_cap"):
             assert name in tables, "迁移后缺少表: %s" % name
@@ -267,7 +280,7 @@ def test_migration_from_v2_legacy_preserves_bans(tmp_path):
         for _ in range(2):
             db.init_schema(connection)
         assert connection.execute("SELECT COUNT(*) AS n FROM bans").fetchone()["n"] == 2
-        assert db.get_meta(connection, db.META_SCHEMA_VERSION) == 3
+        assert db.get_meta(connection, db.META_SCHEMA_VERSION) == 4
     finally:
         connection.close()
 

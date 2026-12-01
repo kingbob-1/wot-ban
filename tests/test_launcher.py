@@ -19,7 +19,7 @@ from ctypes import wintypes
 import pytest
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-EXE_PATH = PROJECT_ROOT / "坦克世界封号查询.exe"
+EXE_PATH = PROJECT_ROOT / "坦克世界国服案底簿.exe"
 ICON_PATH = PROJECT_ROOT / "assets" / "app.ico"
 BUILD_SCRIPT = PROJECT_ROOT / "scripts" / "build_launcher.py"
 BUILD_BAT = PROJECT_ROOT / "bat" / "build_launcher.bat"
@@ -116,7 +116,7 @@ def test_build_bat_ascii_crlf() -> None:
 def test_exe_size_and_version() -> None:
     """exe 体积 ≤100 KB，且 --version 输出 vX.Y.Z 并退出码 0。"""
     if not EXE_PATH.is_file():
-        pytest.skip("坦克世界封号查询.exe 尚未构建，请先运行 scripts/build_launcher.py")
+        pytest.skip("坦克世界国服案底簿.exe 尚未构建，请先运行 scripts/build_launcher.py")
     size = EXE_PATH.stat().st_size
     assert size <= EXE_SIZE_LIMIT, "exe 体积 %d 字节超过 100 KB 预算" % size
     result = subprocess.run(
@@ -138,7 +138,7 @@ def test_exe_resource_version() -> None:
     if sys.platform != "win32":
         pytest.skip("仅 Windows 有 PE 资源版本信息")
     if not EXE_PATH.is_file():
-        pytest.skip("坦克世界封号查询.exe 尚未构建，请先运行 scripts/build_launcher.py")
+        pytest.skip("坦克世界国服案底簿.exe 尚未构建，请先运行 scripts/build_launcher.py")
     parts = [part for part in read_expected_version().split(".") if part.isdigit()]
     while len(parts) < 4:
         parts.append("0")

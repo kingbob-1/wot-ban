@@ -9,7 +9,8 @@
   1) 列顺序 / 标题逐字（24 列，删「命中率」「阵营」）；
   2) 本局效率四舍五入取整（half-up）；
   3) 红绿方上下分组（绿方 = 录像者本人所在队，不写死 team==1）、组头行跨列合并且不参与排序；
-  4) 组内默认排序：封禁次数降序 -> 本局效率降序 -> 伤害降序（None 置后），表头点击只在组内改排序；
+  4) 组内默认排序：封禁次数降序 -> 本局效率降序（None 置后；伤害列已随 24→11 列精简
+     删除，第三级排序键同步去掉），表头点击只在组内改排序；
   5) 「查询结果」标题行胜负平 + 比分（含 partial 局异步到达）；
   6) 1920×1080 下 30 人（+2 组头）无垂直滚动条；60 人保留滚动条、视口约 30 名玩家；
   7) 明细面板当局战绩新字段（坦克车名 / 阵营按本人队）+ 综合战绩缓存展示；
@@ -29,6 +30,17 @@
   15) 顶栏 = 刷新录像 / 手动选择 / 实时对局 / 查昵称 / 主题[跟随系统] / 手动选择游戏目录 /
       更新名单；「全部录像」「重新检测」按钮与结果表底部汇总行、底部状态栏移除；
       蓝底徽标改「完整 · N 人」；右侧明细面板顶部与结果表顶部对齐。
+- **2026-12-01 界面外壳改造（左侧导航 + 右侧内容区）**：
+  16) 侧栏固定 200–220px、导航顺序 实时对局 → 录像回放 → 对局分析 → 查昵称、
+      页面栈 4 页；点菜单项切页并同步选中态、录像区只在录像页显示、切页不丢状态；
+  17) 原顶栏按钮移到录像回放页右上角工具条；「实时对局」「查昵称」改成菜单项；
+  18) 查昵称从弹窗改成页面（检索界面与复制功能原样保留，不再创建窗口）；
+  19) 常驻灰色小字删除、但操作结果提示在录像页可见提示条上显示；
+  20) 对局分析页软依赖（模块缺失时菜单常显 + 占位页）；
+  21) 插件安装必须先过知情 / 同意弹窗（取消 ⇒ 不起 worker、游戏目录零写入；
+      未安装与版本不匹配两条路径都要弹）；
+  22) 插件状态行三态**固定值**断言（ok / not_installed / mismatch 各一句中文文案 +
+      安装按钮显隐；monkeypatch 掉真探测，不依赖本机真实游戏目录）。
 """
 import os
 import sys
@@ -52,11 +64,13 @@ from src.config import Config, load_config  # noqa: E402
 from src.store import db  # noqa: E402
 
 # 列契约（顺序固定、标题逐字；task-3 / 需求 2）。
+# 2026-12-01 列精简（用户反馈）：24 列 → 11 列，逐局战斗明细列全删；车型移到昵称紧右边。
+# 2026-12-01 追加「备注」列：显示盒子逐人对位说明（改名 / 无法唯一确定的原因）。
+# 2026-12-01 第二批（用户原话）：①「把'造成伤害 协助盟友造成伤害 击毁敌方战车'这几列
+# 加回去」⇒ 11 + 3 = 14 列；②「同意，省一列」⇒ 删「备注」列（信息并进「匹配方式」）。
 EXPECTED_COLUMN_TITLES = [
-    "昵称", "账号 ID", "军团缩写", "封禁次数", "最近封禁日期", "原因", "时长", "匹配方式",
-    "车型", "本局效率", "经验值", "射击", "击穿", "造成伤害", "被击中", "受到的潜在伤害",
-    "装甲抵消伤害", "发现敌人", "击伤敌方战车", "击毁敌方战车", "协助盟友造成伤害",
-    "占领敌方基地点数", "保卫基地防御点数", "行驶里程",
+    "昵称", "车型", "账号 ID", "军团缩写", "封禁次数", "最近封禁日期", "原因", "时长",
+    "匹配方式", "本局效率", "经验值", "造成伤害", "协助盟友造成伤害", "击毁敌方战车",
 ]
 
 # 1920×1080 默认窗口（offscreen 下显式 resize，模拟用户默认窗口）。
@@ -329,22 +343,36 @@ def test_real_data_status_with_temp_db(tmp_path):
 
 # ---------------------------------------------------------------- 列契约 / 取整
 def test_result_columns_contract(qapp):
-    """列顺序与标题逐字契约：24 列、删「命中率」「阵营」、车型在本局效率前。"""
+    """列顺序与标题逐字契约：11 列 + 用户点名加回的 3 列（共 14 列，备注列已删）、
+    删「命中率」「阵营」、车型紧跟昵称（第 2 列）、其余逐局战斗明细列仍不在。"""
     from src.ui.table_model import COLUMNS, COLUMN_INDEX
 
     titles = [column["title"] for column in COLUMNS]
     assert titles == EXPECTED_COLUMN_TITLES
-    assert len(COLUMNS) == 24
+    assert len(COLUMNS) == 14
+    assert "备注" not in titles          # 已并进「匹配方式」，不再单独占列
     assert "命中率" not in titles
     assert "阵营" not in titles
-    # 车型列紧跟匹配方式、在本局效率之前（需求 3）。
-    assert titles.index("车型") + 1 == titles.index("本局效率")
+    # 车型列紧跟昵称（第 2 列，需求：车型移到昵称紧右边）。
+    assert titles[0] == "昵称" and titles[1] == "车型"
+    # 其它逐局战斗明细列（24 列时代、用户**没有**点名要回的那些）仍然缺席。
+    for removed in ("射击", "击穿", "被击中", "受到的潜在伤害", "装甲抵消伤害",
+                    "发现敌人", "击伤敌方战车",
+                    "占领敌方基地点数", "保卫基地防御点数", "行驶里程"):
+        assert removed not in titles, removed
+    # 用户点名的三列必须回来，且紧跟「经验值」后面。
+    assert COLUMN_INDEX["xp"] + 1 == COLUMN_INDEX["damage"]
+    assert COLUMN_INDEX["damage"] + 1 == COLUMN_INDEX["assisted_damage"]
+    assert COLUMN_INDEX["assisted_damage"] + 1 == COLUMN_INDEX["kills"]
+    assert [titles[COLUMN_INDEX["damage"]], titles[COLUMN_INDEX["assisted_damage"]],
+            titles[COLUMN_INDEX["kills"]]] == ["造成伤害", "协助盟友造成伤害", "击毁敌方战车"]
     # 表头取模型 headerData（视图展示值）。
     model = _make_model()
     headers = [model.headerData(index, Qt.Orientation.Horizontal, Qt.ItemDataRole.DisplayRole)
                for index in range(model.columnCount())]
     assert headers == EXPECTED_COLUMN_TITLES
-    assert COLUMN_INDEX["vehicle"] == 8
+    assert COLUMN_INDEX["vehicle"] == 1
+    assert COLUMN_INDEX["nickname"] == 0
 
 
 def _make_model():
@@ -456,17 +484,22 @@ def test_group_headers_span_all_columns(qapp):
 
 
 def test_default_sort_ban_combat_damage(qapp):
-    """组内默认排序：封禁次数降序 -> 本局效率降序 -> 伤害降序（None 置后）。"""
+    """组内默认排序：封禁次数降序 -> 本局效率降序（None 置后）。
+
+    2026-12-01：「造成伤害」列随逐局战斗明细删除，默认排序链的第三级（伤害）随之
+    去掉 ⇒ 本用例的期望顺序改为**只靠次数 + 效率**区分（02 效率 250 > 01 效率 200），
+    断言强度不变（仍是「次数降序 → 效率降序 → None 置后」的完整顺序 + 组内排序隔离）。
+    """
     from src.ui.table_model import STATS_STATE_READY
 
     detail, matches = make_synthetic_replay(player_count=30, recorder_index=0)  # 绿方 = team 1
     # 绿方组（team 1）内构造排序用例；其余玩家 ban=0 且无战绩，排在后面。
     spec = {
-        "测试玩家00": (2, 100.0, 500),   # 次数 2 / 效率 100 / 伤害 500
-        "测试玩家01": (2, 200.0, 100),   # 次数 2 / 效率 200 / 伤害 100
-        "测试玩家02": (2, 200.0, 300),   # 次数 2 / 效率 200 / 伤害 300 -> 应排第一
-        "测试玩家03": (1, 999.0, 999),   # 次数 1 -> 排 2 次之后
-        "测试玩家04": (0, None, None),   # 无战绩 -> None 置后
+        "测试玩家00": (2, 100.0),   # 次数 2 / 效率 100
+        "测试玩家01": (2, 200.0),   # 次数 2 / 效率 200
+        "测试玩家02": (2, 250.0),   # 次数 2 / 效率 250 -> 应排第一
+        "测试玩家03": (1, 999.0),   # 次数 1 -> 排 2 次之后
+        "测试玩家04": (0, None),    # 无战绩 -> None 置后
     }
     for player in matches:
         if player.nickname in spec:
@@ -480,7 +513,7 @@ def test_default_sort_ban_combat_damage(qapp):
                 for _ in range(count)
             ]
     stats_map = make_stats_map(matches, {
-        name: {"combat": value[1], "damage": value[2]}
+        name: {"combat": value[1]}
         for name, value in spec.items()
     })
     model = _make_model()
@@ -488,7 +521,7 @@ def test_default_sort_ban_combat_damage(qapp):
     model.set_stats(STATS_STATE_READY, stats_map)
     groups = rows_grouped_by_team(model)
     green = [player.nickname for player in groups[0]["players"]]
-    # 前 5 名 = 构造用例的期望顺序（次数降序 -> 效率降序 -> 伤害降序）。
+    # 前 5 名 = 构造用例的期望顺序（次数降序 -> 效率降序）。
     assert green[:5] == ["测试玩家02", "测试玩家01", "测试玩家00", "测试玩家03", "测试玩家04"]
     # 表头点击只在组内改排序：按昵称升序后组顺序 / 组头不动。
     from src.ui.table_model import COLUMN_INDEX
@@ -520,7 +553,19 @@ def test_30_players_no_vertical_scrollbar_at_1920x1080(qapp):
         assert window.model.rowCount() == 32  # 30 玩家 + 2 组头
         assert window.model.player_row_count() == 30
         assert window.table.verticalScrollBar().maximum() == 0, "30 人应一屏完整显示"
-        assert window.table.horizontalScrollBar().maximum() == 0, "24 列在 1920 宽下应横向放下"
+        # 2026-12-01 外壳改造曾让 24 列（合计 1334px）在 208px 侧栏下放不下，出现横向
+        # 滚动条；本批次按用户反馈把结果表精简到 11 列（合计约 606px，余宽由「原因」列
+        # 拉伸吃掉）⇒ 1920 逻辑宽下一屏横向放得下，断言按当时留言改回 == 0。
+        # 2026-12-01 第二批：11 列 + 加回 3 列 = 14 列（删备注列、缩窄原因列、余宽给昵称 /
+        # 车型），**同一口径必须继续成立**：14 列在 1920 宽下仍不许出横向滚动条。
+        assert window.table.horizontalScrollBar().maximum() == 0, \
+            "14 列结果表在 1920 宽下不应出现横向滚动条"
+        # 原因列不再吃满余宽（用户「原因这列太宽了」）：仍须 ≤ 150px 且 > 0。
+        from src.ui.result_table import REASON_MAX_WIDTH
+        from src.ui.table_model import COLUMN_INDEX as _COLUMN_INDEX
+
+        reason_width = window.table.columnWidth(_COLUMN_INDEX["reason"])
+        assert 0 < reason_width <= REASON_MAX_WIDTH, reason_width
         assert window.table.verticalHeader().defaultSectionSize() <= 26
     finally:
         window.close()
@@ -841,7 +886,7 @@ def test_query_result_area_has_no_tooltips(qapp):
             tooltip = model.data(model.index(row, column), Qt.ItemDataRole.ToolTipRole)
             assert tooltip in (None, ""), "第 %d 行第 %d 列仍有悬停提示：%r" % (
                 row, column, tooltip)
-    # 主窗口「查询结果」卡片内控件同样无 tooltip；顶栏按钮 / 明细面板 tooltip 保留。
+    # 主窗口「查询结果」卡片内控件同样无 tooltip；录像回放页工具条按钮 / 明细面板 tooltip 保留。
     service = make_mock_service()
     window = MainWindow(service)
     window.resize(TARGET_WINDOW_WIDTH, TARGET_WINDOW_HEIGHT)
@@ -856,7 +901,7 @@ def test_query_result_area_has_no_tooltips(qapp):
         assert window.count_label.toolTip() == ""
         # 2026-11-28：结果表底部汇总行已移除（用户截图打叉），不再有 summary_label。
         assert not hasattr(window, "summary_label")
-        # 顶栏 / 录像入口按钮 tooltip 保留（不在「查询结果」区域内）
+        # 录像回放页工具条 / 录像入口按钮 tooltip 保留（不在「查询结果」区域内）
         assert window.update_button.toolTip()
         assert window.scan_latest_button.toolTip() and window.manual_button.toolTip()
         assert window.manual_game_button.toolTip()
@@ -1299,12 +1344,15 @@ def test_application_version_from_config(qapp):
 
 
 def test_round3_final_ui_trim(qapp):
-    """第三轮 1.0 定稿 + 2026-11-28 顶栏改版：扫描/环境入口合并，版本 1.1.0。"""
+    """第三轮 1.0 定稿 + 2026-11-28 顶栏改版 + 2026-12-01 外壳改造：版本 1.2.0。"""
     from src.ui.main_window import SCAN_MODE_LABELS, MainWindow
     from src.ui.widgets import DataStatusDialog
 
     # 1) 版本号（配置唯一真源；1.0.0 起的定稿版本串）
-    assert load_config().app_version == "1.1.0"
+    # 2026-12-01 引擎批次同步：改名/发版成员把 ``Config.app_version`` 从 1.1.0 提到
+    # 1.2.0（``src/config.py`` 是唯一真源），本用例三处版本断言**等价迁移**到新真源值
+    # （不删断言，只跟随真源；弄红法不变：把标题 / 侧栏版本号写死成别的值即红）。
+    assert load_config().app_version == "1.2.0"
 
     service = make_mock_service()
     window = MainWindow(service)
@@ -1312,11 +1360,10 @@ def test_round3_final_ui_trim(qapp):
     window.show()
     try:
         settle(qapp)
-        # 2) 窗口标题与顶栏版本标签
-        assert window.windowTitle().endswith("v1.1.0"), window.windowTitle()
-        version_labels = [label.text() for label in window.findChildren(QLabel)
-                          if label.objectName() == "SubTitle"]
-        assert version_labels == ["v1.1.0"], version_labels
+        # 2) 窗口标题与侧栏版本标签（2026-12-01：版本号从顶栏移到左侧导航栏顶部）
+        assert window.windowTitle().endswith("v1.2.0"), window.windowTitle()
+        assert window.sidebar.version_label.text() == "v1.2.0"
+        assert window.sidebar.title_label.text() == load_config().app_name
 
         # 3) 历史按钮彻底移除：属性不存在，且全窗口按钮文案里也不存在
         for name in ("scan_recent_button", "data_status_button",
@@ -1329,27 +1376,27 @@ def test_round3_final_ui_trim(qapp):
         assert "重新检测" not in all_button_texts, all_button_texts
         assert "最新完整录像" not in all_button_texts, all_button_texts
 
-        # 4) 顶栏按钮（2026-11-28 改版 + 第五轮改名）：
-        #    刷新录像 / 手动选择 / 实时对局 / 查昵称 / 手动选择游戏目录 / 更新名单
-        #    （主题标签 + 下拉框不是 QPushButton，位于「手动选择游戏目录」左边）
-        header = window.manual_game_button.parentWidget()
-        header_texts = [button.text() for button in header.findChildren(QPushButton)]
-        assert header_texts == ["刷新录像", "手动选择", "实时对局", "查昵称",
-                                "手动选择游戏目录", "更新名单"], header_texts
-        assert window.theme_label.parentWidget() is header and window.theme_combo.parentWidget() is header
-        header_widgets = [header.layout().itemAt(index).widget()
-                          for index in range(header.layout().count())]
-        assert header_widgets.index(window.theme_label) < header_widgets.index(window.manual_game_button)
-        # 第五轮：「实时对局」与「刷新录像」同为 Primary 主按钮（主题蓝底）；
-        # 「手动选择」去掉省略号改名；「查昵称」保持常规按钮（不再 Ghost 链接样式）
-        assert window.live_battle_button.objectName() == "Primary"
-        assert window.live_battle_button.objectName() == window.scan_latest_button.objectName()
-        assert window.live_battle_button.text() == "实时对局"
-        assert "实时对局" in window.live_battle_button.toolTip()
+        # 4) 录像回放页工具条（2026-12-01：原顶栏按钮移入本页右上角）：
+        #    刷新录像 / 手动选择 / 主题（标签 + 下拉）/ 手动选择游戏目录 / 更新名单；
+        #    「实时对局」「查昵称」已改为左侧菜单项（不再是顶栏按钮）。
+        toolbar = window.manual_game_button.parentWidget()
+        toolbar_texts = [button.text() for button in toolbar.findChildren(QPushButton)]
+        assert toolbar_texts == ["刷新录像", "手动选择", "手动选择游戏目录", "更新名单"], toolbar_texts
+        assert window.theme_label.parentWidget() is toolbar
+        assert window.theme_combo.parentWidget() is toolbar
+        toolbar_widgets = [toolbar.layout().itemAt(index).widget()
+                           for index in range(toolbar.layout().count())]
+        assert toolbar_widgets.index(window.theme_label) < toolbar_widgets.index(window.manual_game_button)
+        assert toolbar_widgets.index(window.theme_combo) < toolbar_widgets.index(window.manual_game_button)
+        assert window.scan_latest_button.objectName() == "Primary"
         assert window.manual_button.text() == "手动选择"
-        assert window.ban_search_button.objectName() != "Ghost"
+        # 「实时对局」「查昵称」现在是左侧菜单项（兼容别名指向同一控件）
+        assert window.live_battle_button.text() == "实时对局"
+        assert window.live_battle_button is window.sidebar.button("live")
+        assert window.ban_search_button.text() == "查昵称"
+        assert window.ban_search_button is window.sidebar.button("search")
 
-        # 5) 录像区不再有扫描入口（全部移到顶栏）；取消按钮仅扫描中显示
+        # 5) 录像区不再有扫描入口（全部在本页工具条）；取消按钮仅扫描中显示
         replay_bar = window.cancel_button.parentWidget()
         scan_texts = [button.text() for button in replay_bar.findChildren(QPushButton)
                       if button is not window.cancel_button]
@@ -2125,7 +2172,7 @@ def test_user_visible_wording_uses_efficiency_not_combat_power(qapp):
     from src.ui.table_model import COLUMN_INDEX, COLUMNS, DEFAULT_SORT_CHAIN
     from src.ui.widgets import BATTLE_FIELDS, PlayerDetailPanel
 
-    # 1) 24 列表头逐字：本局效率在、本局战力不在；内部 key 仍是 combat
+    # 1) 11 列表头逐字：本局效率在、本局战力不在；内部 key 仍是 combat
     titles = [column["title"] for column in COLUMNS]
     assert titles[COLUMN_INDEX["combat"]] == "本局效率"
     assert "本局战力" not in titles
@@ -2308,3 +2355,442 @@ def test_first_run_update_success_requeries_current_replay_and_refreshes_hits(
     finally:
         window.close()
         service.dispose()
+
+
+# ---------------------------------------------------------------- 2026-12-01 外壳改造
+def test_shell_sidebar_layout_and_nav_order(qapp):
+    """左侧导航 + 右侧内容区：侧栏 200–220px、导航顺序、4 页页面栈、品牌区取 config。"""
+    from src.ui.sidebar import PAGE_ANALYSIS, PAGE_LIVE, PAGE_REPLAY, PAGE_SEARCH
+
+    service = make_mock_service()
+    window = make_window(service)
+    try:
+        settle(qapp)
+        sidebar = window.sidebar
+        # 侧栏固定宽度约 200–220px（用户要求）
+        assert 200 <= sidebar.width() <= 220, sidebar.width()
+        # 导航项顺序：实时对局 → 录像回放 → 对局分析 → 查昵称
+        labels = [button.text() for button in sidebar.buttons().values()]
+        assert labels == ["实时对局", "录像回放", "对局分析", "查昵称"], labels
+        assert list(sidebar.buttons()) == [PAGE_LIVE, PAGE_REPLAY, PAGE_ANALYSIS, PAGE_SEARCH]
+        # 页面栈 4 页（索引保持 0 录像 / 1 实时对局 的既有顺序）
+        assert window.page_stack.count() == 4
+        assert window.page_stack.widget(0) is window.replay_page
+        assert window.page_stack.widget(1) is window.live_battle_page
+        assert window.page_stack.widget(2) is window.analysis_page
+        assert window.page_stack.widget(3) is window.ban_search_page
+        # 启动停在录像回放页，且侧栏选中态与页面栈一致
+        # （弄红：侧栏默认选中第一项「实时对局」⇒ 本条断言红）
+        assert window.page_stack.currentIndex() == 0
+        assert sidebar.current_key() == PAGE_REPLAY
+        assert window.is_live_battle_page_active() is False
+        # 品牌区取 config（改名只改 config.py，界面不写死产品名）
+        cfg = load_config()
+        assert sidebar.title_label.text() == cfg.app_name
+        assert sidebar.version_label.text() == "v%s" % cfg.app_version
+    finally:
+        window.close()
+        service.dispose()
+
+
+def test_shell_nav_switches_pages_and_syncs_state(qapp):
+    """点菜单项切页 + 选中态同步 + 录像区显隐 + 切回后录像页状态不丢。"""
+    from src.ui.sidebar import PAGE_ANALYSIS, PAGE_LIVE, PAGE_REPLAY, PAGE_SEARCH
+
+    detail, matches = make_synthetic_replay(player_count=30)
+    window = make_window()
+    try:
+        settle(qapp)
+        window.stack.setCurrentIndex(1)
+        window.model.set_rows(matches, detail)
+        settle(qapp)
+        window.table.selectRow(1)  # 行 0 是组头，行 1 是第一个玩家
+        settle(qapp)
+        selected = window.selected_player()
+        assert selected is not None
+        rows_before = window.model.rowCount()
+
+        # 弄红：侧栏信号没接 stack.setCurrentIndex ⇒ 点查昵称仍停在录像页
+        for key, index in ((PAGE_LIVE, 1), (PAGE_ANALYSIS, 2), (PAGE_SEARCH, 3),
+                           (PAGE_REPLAY, 0)):
+            window.sidebar.button(key).click()
+            settle(qapp)
+            assert window.page_stack.currentIndex() == index, key
+            assert window.sidebar.current_key() == key, key
+            # 录像区（当前对局 / 进度行）只属于录像回放页
+            assert window._replay_bar.isVisible() is (key == PAGE_REPLAY), key
+
+        # 切回录像页：结果表 / 选中行原样保留（切页不重建）
+        assert window.model.rowCount() == rows_before
+        assert window.selected_player() is selected
+
+        # 既有入口保持可用：show_live_battle_page / show_replay_page 只切栈索引
+        window.show_live_battle_page()
+        settle(qapp)
+        assert window.is_live_battle_page_active() is True
+        assert "已切换到「实时对局」页面" in window.statusBar().currentMessage()
+        window.show_replay_page()
+        settle(qapp)
+        assert window.is_live_battle_page_active() is False
+        assert window.statusBar().isVisible() is False, "底部状态栏仍保持隐藏"
+    finally:
+        window.close()
+
+
+def test_shell_ban_search_is_page_not_dialog(qapp):
+    """查昵称从弹窗改成页面：页面常驻、菜单项可切、检索可用、不再创建窗口。"""
+    from src.ui.ban_search import BanSearchPage
+
+    window = make_window()
+    try:
+        settle(qapp)
+        assert isinstance(window.ban_search_page, BanSearchPage)
+        # 旧的非模态窗口属性已移除（弄红：仍保留 _ban_search_dialog ⇒ 本条红）
+        assert not hasattr(window, "_ban_search_dialog")
+        window.sidebar.button("search").click()
+        settle(qapp)
+        assert window.page_stack.currentWidget() is window.ban_search_page
+        assert window.ban_search_page.isVisible() is True
+        # 检索界面原样可用（输入框 / 查询按钮 / 结果表 / 同名不同人提示）
+        page = window.ban_search_page
+        assert page.input_edit.isEnabled() and page.query_button.isEnabled()
+        assert "同名不同人" in page.notice_label.text()
+        assert page.table.columnCount() == 6
+        # 页面没有「关闭」语义：窗口版遗留的关闭按钮不显示（否则会把页面自己藏掉）
+        assert page.close_button.isHidden() is True
+        page.input_edit.setText("测试")
+        assert page.start_search() is True
+        assert wait_until(qapp, lambda: not page.is_searching(), timeout_s=20), \
+            "查昵称页面检索未结束"
+        settle(qapp)
+        assert page.stack.currentIndex() in (0, 1)
+        # open_ban_search() 旧入口改为「切到该页」并返回页面实例
+        window.show_replay_page()
+        settle(qapp)
+        assert window.open_ban_search() is window.ban_search_page
+        assert window.page_stack.currentIndex() == 3
+    finally:
+        window.close()
+
+
+def test_shell_gray_lines_removed_and_operation_result_visible(qapp, monkeypatch):
+    """常驻灰色小字已删，但操作结果提示必须可见（不能跟着灰字一起消失）。"""
+    import src.plugin_install as plugin_install
+
+    # 插件状态三态固定值：monkeypatch 掉真探测，**绝不读本机真实游戏目录**。
+    # 理由：本机 F:\World_of_Tanks_CN\mods 里仍是 0.1.1、发行目录已是 0.2.0 ⇒ 真实状态
+    # 是 mismatch；拿环境当断言基线等于把测试焊死在某台机器上。
+    state_box = {"state": plugin_install.PluginState(
+        game_version="2.4.2.0",
+        installed=False,
+        can_install=True,
+        reason=plugin_install.REASON_NOT_INSTALLED,
+        message="实时对局插件未安装：点击「安装插件」将复制 0.2.0 到 <游戏目录>\\mods\\2.4.2.0\\",
+    )}
+    monkeypatch.setattr(plugin_install, "detect_plugin_state",
+                        lambda cfg=None: state_box["state"])
+
+    window = make_window()
+    page = window.live_battle_page
+    try:
+        settle(qapp)
+        # ① 实时对局页：「返回录像」按钮与顶部口径小字已删除
+        assert not hasattr(page, "back_button"), "「返回录像」按钮应已删除"
+        assert not hasattr(page, "scope_label"), "顶部口径小字应已删除"
+        # ② 插件状态行与安装入口必须保留：三种状态各显示**固定中文文案** + 按钮显隐
+        #    （弄红：删掉状态行 / 把三态都塞同一句话 / 按钮显隐写反 ⇒ 本条红）
+        assert hasattr(page, "plugin_label")
+        assert hasattr(page, "install_plugin_button")
+        cases = (
+            (
+                "ok",
+                plugin_install.PluginState(
+                    game_version="2.4.2.0", installed=True, can_install=False,
+                    reason=plugin_install.REASON_OK,
+                    message="实时对局插件已安装（0.2.0），无需重复安装"),
+                "插件：已安装 · 游戏版本 2.4.2.0",
+                True,   # 已安装 ⇒ 安装按钮隐藏
+            ),
+            (
+                "not_installed",
+                plugin_install.PluginState(
+                    game_version="2.4.2.0", installed=False, can_install=True,
+                    reason=plugin_install.REASON_NOT_INSTALLED,
+                    message="实时对局插件未安装：点击「安装插件」将复制 0.2.0 到 "
+                            "<游戏目录>\\mods\\2.4.2.0\\"),
+                "实时对局插件未安装：点击「安装插件」将复制 0.2.0 到 "
+                "<游戏目录>\\mods\\2.4.2.0\\",
+                False,  # 可一键安装 ⇒ 安装按钮显示
+            ),
+            (
+                "mismatch",
+                plugin_install.PluginState(
+                    game_version="2.4.2.0", installed=True, can_install=True,
+                    reason=plugin_install.REASON_MISMATCH,
+                    message="已安装的实时对局插件版本较旧（已装 0.1.1，可更新为 0.2.0）："
+                            "点击「安装插件」更新"),
+                "已安装的实时对局插件版本较旧（已装 0.1.1，可更新为 0.2.0）："
+                "点击「安装插件」更新",
+                False,  # 版本不匹配同样允许一键修复 ⇒ 按钮显示
+            ),
+        )
+        seen_texts = set()
+        for name, state, expected, hidden in cases:
+            state_box["state"] = state
+            page.refresh_plugin_state(force=True)
+            settle(qapp)
+            assert page.plugin_label.text() == expected, (name, page.plugin_label.text())
+            assert page.install_plugin_button.isHidden() is hidden, name
+            seen_texts.add(page.plugin_label.text())
+        assert len(seen_texts) == 3, "ok / not_installed / mismatch 必须是三句不同文案"
+        # ③ 录像页常驻灰字：初始提示存在（兼容旧断言）但**不显示**，不占视觉空间
+        assert "刷新录像" in window.progress_label.text()
+        assert window.progress_label.isHidden() is True
+        # ④ 操作结果可见：状态栏消息同步到录像页提示条并真正显示
+        #    （弄红：把 status_hint 也藏起来 ⇒ 本条红）
+        window.statusBar().showMessage("更新名单：检查完成（示例）", 15000)
+        settle(qapp)
+        assert window.status_hint.isVisible() is True
+        assert "更新名单：检查完成" in window.status_hint.text()
+        # ⑤ 消息清除 → 提示条一并隐藏（不留空条）
+        window.statusBar().clearMessage()
+        settle(qapp)
+        assert window.status_hint.isHidden() is True
+    finally:
+        window.close()
+
+
+def test_shell_analysis_page_placeholder_when_module_missing(qapp, monkeypatch):
+    """对局分析软依赖：模块缺失时不影响启动，菜单项常显、页面显示占位说明。"""
+    import src.ui.main_window as main_window_module
+
+    monkeypatch.setattr(main_window_module, "AnalysisPage", None)
+    service = make_mock_service()
+    window = main_window_module.MainWindow(service)
+    window.resize(TARGET_WINDOW_WIDTH, TARGET_WINDOW_HEIGHT)
+    window.show()
+    try:
+        settle(qapp)
+        # 菜单项永远显示
+        button = window.sidebar.button("analysis")
+        assert button is not None and button.isEnabled()
+        assert button.text() == "对局分析"
+        # 页面显示占位（弄红：AnalysisPage 缺失时直接崩 / 页面空白无文案 ⇒ 本条红）
+        labels = [label.text() for label in window.analysis_page.findChildren(QLabel)]
+        assert main_window_module.ANALYSIS_PLACEHOLDER_TITLE in labels, labels
+        button.click()
+        settle(qapp)
+        assert window.page_stack.currentWidget() is window.analysis_page
+    finally:
+        window.close()
+        service.dispose()
+
+
+def test_status_feedback_always_has_visible_target(qapp):
+    """状态反馈必须有可见落点（底部状态栏仍隐藏，但每条消息都同步到可见提示条）。"""
+    window = make_window()
+    try:
+        settle(qapp)
+        assert window.statusBar().isVisible() is False, "底部状态栏仍保持隐藏"
+        # 逐条验证典型反馈（更新失败 / 取消 / 切页 / 扫描完成）用户都能看到
+        for text in ("更新名单失败：官方接口请求超时", "操作已取消",
+                     "已切换到「实时对局」页面（实时数据来自本机桥接，不影响当前录像）",
+                     "扫描完成：30 个录像（完整 15 / partial 15）"):
+            window._show_status_message(text, 15000)
+            settle(qapp)
+            assert window.status_hint.isVisible() is True, text
+            assert text.split("（")[0] in window.status_hint.text(), \
+                (text, window.status_hint.text())
+        # 直接写状态栏的调用点（未走 _show_status_message）同样可见
+        window.statusBar().showMessage("已打开数据目录：D:\\demo\\data", 15000)
+        settle(qapp)
+        assert "已打开数据目录" in window.status_hint.text()
+        # 换到其它页面也可见（提示条在右侧内容区底部，四页共用）
+        window.sidebar.button("search").click()
+        settle(qapp)
+        window._show_status_message("查昵称页提示也可见", 15000)
+        settle(qapp)
+        assert window.status_hint.isVisible() is True
+        assert "查昵称页提示也可见" in window.status_hint.text()
+    finally:
+        window.close()
+
+
+def test_close_window_stops_background_and_closes_service(qapp):
+    """关闭窗口 = 退出：停监听 / 停 worker / 停定时器 / 关数据库，不留后台。"""
+    window = make_window()
+    settle(qapp)
+    timer = window._update_timer
+    disposed = []
+    original_dispose = window.service.dispose
+
+    def spy_dispose():
+        disposed.append(True)
+        original_dispose()
+
+    window.service.dispose = spy_dispose
+    window.start_live_listener()
+    settle(qapp)
+    window.close()
+    settle(qapp)
+    assert window.isHidden() is True
+    assert window._workers == {}, "关闭后不得留有后台 worker"
+    assert timer is None or timer.isActive() is False, "关闭后 6h 定时器必须停"
+    assert window.live_battle_page.is_listening() is False, "关闭后实时监听必须停"
+    assert window.live_battle_page._controller is None, "关闭后必须释放桥接 controller"
+    assert disposed, "关闭窗口必须关闭数据库连接（service.dispose）"
+
+
+def test_closing_main_window_exits_process_even_with_other_windows(tmp_path):
+    """真实进程级判据：关窗后进程必须退出（即使还有其它顶层窗口在）。
+
+    弄红：把 closeEvent 改回「只 hide / 不 quit」⇒ 下面 subprocess 会等到超时 ⇒ 用例红。
+    """
+    import subprocess
+
+    data_dir = tmp_path / "run"
+    script = tmp_path / "close_probe.py"
+    script.write_text(
+        "# -*- coding: utf-8 -*-\n"
+        "import os, sys, time\n"
+        "from pathlib import Path\n"
+        "sys.path.insert(0, %r)\n"
+        "from PySide6.QtCore import QTimer\n"
+        "from PySide6.QtWidgets import QApplication, QWidget\n"
+        "from src.app.service import AppService\n"
+        "from src.config import load_config\n"
+        "from src.ui.main_window import MainWindow\n"
+        "app = QApplication([])\n"
+        "cfg = load_config(auto_detect=False, verbose=False)\n"
+        "cfg.data_dir = Path(%r) / 'data'\n"
+        "cfg.log_dir = Path(%r) / 'log'\n"
+        "Path(cfg.data_dir).mkdir(parents=True, exist_ok=True)\n"
+        "Path(cfg.log_dir).mkdir(parents=True, exist_ok=True)\n"
+        "service = AppService(cfg=cfg, mock=True)\n"
+        "keep = QWidget()\n"
+        "keep.setWindowTitle('other-window')\n"
+        "keep.show()\n"
+        "window = MainWindow(service)\n"
+        "window.show()\n"
+        "QTimer.singleShot(400, window.close)\n"
+        "started = time.time()\n"
+        "app.exec()\n"
+        "print('ELAPSED %%.3f' %% (time.time() - started), flush=True)\n"
+        "sys.stdout.flush()\n"
+        "os._exit(0)\n"
+        % (str(PROJECT_ROOT), str(data_dir), str(data_dir)),
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    env["QT_QPA_PLATFORM"] = "offscreen"
+    env["PYTHONIOENCODING"] = "utf-8"
+    proc = subprocess.run(
+        [sys.executable, "-X", "utf8", str(script)],
+        cwd=str(PROJECT_ROOT), env=env, capture_output=True, text=True, timeout=45,
+    )
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    assert "ELAPSED" in proc.stdout, proc.stdout[-1000:]
+    elapsed = float(proc.stdout.split("ELAPSED")[-1].split()[0])
+    assert elapsed < 20, "关窗后进程应立即退出（实际 %.1fs）" % elapsed
+
+
+def test_plugin_consent_dialog_wording_and_safe_default(qapp):
+    """插件安装同意弹窗：四块风险说明齐全、默认按钮是「取消」、版本不匹配同样弹。"""
+    from src.ui.live_battle import (
+        PLUGIN_REASON_MISMATCH,
+        PLUGIN_REASON_NOT_INSTALLED,
+        PluginConsentDialog,
+    )
+
+    dialog = PluginConsentDialog(reason=PLUGIN_REASON_NOT_INSTALLED, game_version="2.4.2.0")
+    try:
+        body = dialog.body_text()
+        # 弄红：删掉任意一句 ⇒ 本条红
+        for token in ("不写内存", "不注入", "不承诺零风险", "127.0.0.1:39301",
+                      "怎么卸载", "wotban_bridge"):
+            assert token in body, (token, body)
+        # 安全默认：默认焦点 / 默认按钮都在「取消」上，回车不会误装
+        assert dialog.default_button() is dialog.cancel_button
+        assert dialog.cancel_button.isDefault() is True
+        assert dialog.install_button.isDefault() is False
+        # 点取消 ⇒ Rejected（不安装）
+        dialog.cancel_button.click()
+        assert int(dialog.result()) == 0
+    finally:
+        dialog.deleteLater()
+    # 版本不匹配：文案变短但仍必须先弹窗，且风险三要素照旧
+    mismatch = PluginConsentDialog(reason=PLUGIN_REASON_MISMATCH, game_version="2.4.3.0")
+    try:
+        text = mismatch.body_text()
+        assert "游戏版本已更新到 2.4.3.0" in text, text
+        for token in ("不写内存", "不注入", "不承诺零风险"):
+            assert token in text, (token, text)
+    finally:
+        mismatch.deleteLater()
+
+
+def test_plugin_install_requires_consent_and_cancel_writes_nothing(qapp, tmp_path, monkeypatch):
+    """插件安装必须先过同意闸门：取消 ⇒ 不起 worker、游戏目录零写入、状态行有反馈。"""
+    from types import SimpleNamespace
+
+    import src.ui.live_battle as live_battle_module
+
+    window = make_window()
+    page = window.live_battle_page
+    try:
+        settle(qapp)
+        game_dir = tmp_path / "game"
+        (game_dir / "mods").mkdir(parents=True)
+        page._plugin_state = SimpleNamespace(
+            reason=live_battle_module.PLUGIN_REASON_NOT_INSTALLED,
+            game_version="2.4.2.0", installed=False, can_install=True,
+            message="插件：未安装")
+        install_calls = []
+        stub = SimpleNamespace(
+            install_plugin=lambda cfg=None, logger=None: install_calls.append(cfg) or {},
+            detect_plugin_state=lambda cfg=None: page._plugin_state,
+        )
+        monkeypatch.setattr(live_battle_module, "_plugin_install_module", lambda: stub)
+        page.install_plugin_button.setEnabled(True)
+        before = sorted(str(item.relative_to(game_dir)) for item in game_dir.rglob("*"))
+
+        # 1) 点「安装插件」⇒ 先弹同意窗，一个字都不写、也不起 worker
+        #    弄红：忽略弹窗、无条件起 worker ⇒ 下面两条断言红
+        page.install_plugin_button.click()
+        settle(qapp)
+        dialog = page._consent_dialog
+        assert dialog is not None, "点安装后必须先弹知情同意窗"
+        assert page._plugin_install_worker is None, "未同意前不得启动安装 worker"
+        assert install_calls == [], "未同意前不得调用安装函数"
+        assert "不写内存" in dialog.body_text() and "不注入" in dialog.body_text()
+
+        # 2) 点「取消」⇒ 仍然零写入，状态行给出可见反馈
+        dialog.cancel_button.click()
+        settle(qapp)
+        assert page._consent_dialog is None
+        assert page._plugin_install_worker is None
+        assert install_calls == []
+        assert sorted(str(item.relative_to(game_dir)) for item in game_dir.rglob("*")) == before
+        assert "取消安装" in page.plugin_label.text()
+
+        # 3) 版本不匹配（游戏更新后重装）同样必须先弹窗，且文案切到重装口径
+        #    弄红：mismatch 分支跳过弹窗 ⇒ 本条红
+        page._plugin_state = SimpleNamespace(
+            reason=live_battle_module.PLUGIN_REASON_MISMATCH,
+            game_version="2.4.3.0", installed=False, can_install=True,
+            message="插件：游戏版本已更新，需要重新安装")
+        page.install_plugin_button.click()
+        settle(qapp)
+        mismatch_dialog = page._consent_dialog
+        assert mismatch_dialog is not None, "版本不匹配也必须先弹同意窗"
+        assert "游戏版本已更新到 2.4.3.0" in mismatch_dialog.body_text()
+        assert page._plugin_install_worker is None
+
+        # 4) 点「我了解，继续安装」⇒ 才真正启动安装 worker
+        mismatch_dialog.install_button.click()
+        assert page._consent_dialog is None
+        assert page._plugin_install_worker is not None, "同意后才应启动安装 worker"
+        assert wait_until(qapp, lambda: len(install_calls) == 1, timeout_s=20), "未调用安装函数"
+        assert wait_until(qapp, lambda: page._plugin_install_worker is None, timeout_s=20)
+    finally:
+        window.close()

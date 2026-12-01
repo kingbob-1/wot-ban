@@ -47,9 +47,18 @@ from src import models  # noqa: E402
 from src.app.service import AppService  # noqa: E402
 from src.config import load_config  # noqa: E402
 from src.ui import theme  # noqa: E402
-from src.ui.live_battle import LiveBattlePage  # noqa: E402
+from src.ui.live_battle import (  # noqa: E402
+    DETAIL_SCOPE_NOTE,
+    LiveBattlePage,
+    PluginConsentDialog,
+)
 from src.ui.live_teams import COLUMN_INDEX  # noqa: E402
-from src.ui.main_window import MainWindow  # noqa: E402
+from src.ui.main_window import (  # noqa: E402
+    PAGE_INDEX,
+    PAGE_LIVE,
+    PAGE_REPLAY,
+    MainWindow,
+)
 from src.ui.result_table import ResultTablePanel  # noqa: E402
 from src.ui.table_model import COLUMNS  # noqa: E402
 
@@ -421,7 +430,7 @@ def test_battle_started_renders_dual_sides_colors_and_summary(qapp):
 
 def test_no_combat_columns_and_detail_live_mode(qapp):
     """不抓实时伤害：7 列契约固定（无战斗列/匹配方式列）；车型列来自名册；
-    明细 live 模式隐藏「当局战绩 / 综合战绩 / 军团档案」三卡。"""
+    明细 live 模式只隐藏「当局战绩」，「军团档案 / 综合战绩」保留（与录像页同一份卡片）。"""
     page, _controller, _service = load_30_page(qapp)
     try:
         panel = page.teams_panel
@@ -439,8 +448,10 @@ def test_no_combat_columns_and_detail_live_mode(qapp):
         detail = page.detail_panel
         assert detail._live_mode is True
         assert detail.battle_card.isHidden() is True
-        assert detail.player_stats_card.isHidden() is True
-        assert detail.clan_card.isHidden() is True
+        # 2026-12-01：实时页补上「军团档案 / 综合战绩」两块（用户截图红框要求），
+        # 只隐藏没有数据的「当局战绩」；弄红法：把两张卡也 setVisible(False) ⇒ 本条红。
+        assert detail.clan_card.isHidden() is False
+        assert detail.player_stats_card.isHidden() is False
     finally:
         close_page(page)
 
@@ -499,11 +510,19 @@ def _make_query_result(matches: list):
 
 def test_replay_page_24_column_contract_unchanged(qapp):
     """原「实时页与录像页逐项一致」测试替换：改版后两页刻意不同款，
-    录像页 24 列 / result_title / ResultTablePanel 必须零回归。"""
+    录像页结果表 / result_title / ResultTablePanel 必须零回归。
+
+    2026-12-01 迁移（``04-shell-report`` §10 第 16 条）：外壳改为左侧导航四页后
+    ``page_stack.count()`` 由 2 变 4，并额外锁住四页对象与索引（``PAGE_INDEX``）。
+    2026-12-01「表格列改造」批次：结果表 24 列 → 11 列（逐局战斗明细列删除、车型
+    移到昵称右边），列数期望随结构变更同步为 11（断言强度不变）。
+    2026-12-01 第二批：用户点名加回「造成伤害 / 协助盟友造成伤害 / 击毁敌方战车」三列、
+    删「备注」列（并进「匹配方式」）⇒ 12 → 14 列，断言强度同样不变。
+    """
     window, service = make_window(qapp)
     try:
         assert isinstance(window.table_panel, ResultTablePanel)
-        assert window.model.columnCount() == 24
+        assert window.model.columnCount() == 14
         titles = [window.model.headerData(index, Qt.Orientation.Horizontal)
                   for index in range(window.model.columnCount())]
         assert titles == [column["title"] for column in COLUMNS], titles
@@ -511,7 +530,9 @@ def test_replay_page_24_column_contract_unchanged(qapp):
         assert window.result_title.text()
         assert window.table.objectName() == "ResultTable"
         # 实时页不再共享录像页的 24 列表格
-        assert window.page_stack.count() == 2
+        assert window.page_stack.count() == 4
+        assert window.page_stack.widget(PAGE_INDEX[PAGE_REPLAY]) is window.replay_page
+        assert window.page_stack.widget(PAGE_INDEX[PAGE_LIVE]) is window.live_battle_page
         assert not hasattr(window.live_battle_page, "model")
         assert window.live_battle_page.teams_panel is not None
     finally:
@@ -592,7 +613,11 @@ def test_battle_ended_keeps_rows_and_marks_ended(qapp):
 
 # ---------------------------------------------------------------- 5) 切页互不影响
 def test_switch_pages_keeps_live_and_replay_state_independent(qapp):
-    """录像页结果（哨兵 + 模型行）与实时页本局结果各自保留，切页不互相清空。"""
+    """录像页结果（哨兵 + 模型行）与实时页本局结果各自保留，切页不互相清空。
+
+    2026-12-01 迁移（``04-shell-report`` §10 第 17 条）：切页入口由顶栏 toggle 改为
+    左侧导航（实时对局 / 录像回放）；哨兵与「录像区显隐」断言原样保留。
+    """
     matches = make_matches(RAW_PLAYERS)
     controller = FakeController()
     window, service = make_window(qapp, controller=controller)
@@ -608,7 +633,7 @@ def test_switch_pages_keeps_live_and_replay_state_independent(qapp):
         replay_rows = window.model.rowCount()
         settle(qapp)
         # 实时页一局数据（4 人小名册：左 2 / 右 2）
-        window.live_battle_button.click()
+        window.sidebar.button(PAGE_LIVE).click()
         settle(qapp)
         assert window.start_live_listener() is True
         controller.push_battle_started()
@@ -623,15 +648,15 @@ def test_switch_pages_keeps_live_and_replay_state_independent(qapp):
         assert window._replay_bar.isVisible() is False
         # 来回切页
         for _ in range(3):
-            window.live_battle_button.click()   # -> 录像页
+            window.sidebar.button(PAGE_REPLAY).click()   # -> 录像回放页
             settle(qapp)
-            assert window.page_stack.currentIndex() == 0
+            assert window.page_stack.currentIndex() == PAGE_INDEX[PAGE_REPLAY]
             assert window._replay_bar.isVisible() is True
             assert window._current_replay is sentinel
             assert window.model.rowCount() == replay_rows
-            window.live_battle_button.click()   # -> 对局中
+            window.sidebar.button(PAGE_LIVE).click()     # -> 实时对局页
             settle(qapp)
-            assert window.page_stack.currentIndex() == 1
+            assert window.page_stack.currentIndex() == PAGE_INDEX[PAGE_LIVE]
             assert window._replay_bar.isVisible() is False
             assert window.live_battle_page.teams_panel.total_count() == live_total
             assert window.live_battle_page.teams_panel.own_block.model.rowCount() == live_own_rows
@@ -643,11 +668,15 @@ def test_switch_pages_keeps_live_and_replay_state_independent(qapp):
 
 # ---------------------------------------------------------------- 5.5) 上一局持久化（需求5）
 def test_switch_pages_back_keeps_last_battle_in_memory(qapp):
-    """场景A：实时页显示一局 → 返回录像 → 再切回，仍显示上一局（内存保留、不重载清空）。"""
+    """场景A：实时页显示一局 → 返回录像 → 再切回，仍显示上一局（内存保留、不重载清空）。
+
+    2026-12-01 迁移（``04-shell-report`` §10 第 18 条）：切页入口由顶栏 toggle 改为
+    左侧导航；「内存已有本局 ⇒ 走保留而不是恢复缓存」的断言原样保留。
+    """
     controller = FakeController()
     window, service = make_window(qapp, controller=controller)
     try:
-        window.live_battle_button.click()
+        window.sidebar.button(PAGE_LIVE).click()
         settle(qapp)
         assert window.start_live_listener() is True
         controller.push_battle_started()
@@ -658,12 +687,12 @@ def test_switch_pages_back_keeps_last_battle_in_memory(qapp):
         rows_before = page.teams_panel.total_count()
         assert rows_before == 4 and matches_before == [raw["name"] for raw in RAW_PLAYERS]
         for _ in range(3):
-            window.live_battle_button.click()   # -> 录像页
+            window.sidebar.button(PAGE_REPLAY).click()   # -> 录像回放页
             settle(qapp)
-            assert window.page_stack.currentIndex() == 0
-            window.live_battle_button.click()   # -> 实时对局页
+            assert window.page_stack.currentIndex() == PAGE_INDEX[PAGE_REPLAY]
+            window.sidebar.button(PAGE_LIVE).click()     # -> 实时对局页
             settle(qapp, 6)
-            assert window.page_stack.currentIndex() == 1
+            assert window.page_stack.currentIndex() == PAGE_INDEX[PAGE_LIVE]
             assert page.get_battle()["battle_id"] == BATTLE_ID
             assert [item.nickname for item in page.get_matches()] == matches_before
             assert page.teams_panel.total_count() == rows_before
@@ -968,15 +997,35 @@ def test_real_controller_end_to_end(qapp):
 
 
 # ---------------------------------------------------------------- 9) 二次核对：主题文案
-def test_page_scope_note_is_neutral(qapp):
-    """口径文案：只读本机名册 / 展示官方公开历史记录 / 不做 overlay，不承诺实时伤害。"""
+def test_page_scope_note_moved_to_footer_and_consent(qapp):
+    """口径文案：只读本机名册 / 展示官方公开历史记录 / 不做 overlay，不承诺实时伤害。
+
+    2026-12-01 迁移（``04-shell-report`` §10 第 19 条）：
+    - 旧断言：页内常驻口径小字 ``page.scope_label.text()`` 逐条含「只读 / 历史封禁 /
+      overlay / 伤害」；
+    - 新断言：页内那条常驻灰字已删除（``scope_label`` 不存在），同一批口径**没有一个字消失**，
+      只是换了三个可见落点，逐条锁死：
+      ① 明细面板说明 ``DETAIL_SCOPE_NOTE``（不抓战斗数据 / 只展示官方公开历史封禁记录）；
+      ② 安装知情同意弹窗「它不做什么」（只读 / 不写内存 / 不注入 / 无 overlay / 不发外网）；
+      ③ 窗口页脚免责声明 ``theme.DISCLAIMER_TEXT``（官方公开历史封禁 / 不代表当前违规 /
+         非官方整理 / 不得用于挂人或处罚依据）。
+      强度不降：删任何一句口径，或把常驻灰字加回来，任一条都会红。
+    """
     page = make_page(qapp)
     try:
-        scope = page.scope_label.text()
-        assert "只读" in scope
-        assert "历史封禁" in scope
-        assert "overlay" in scope
-        assert "伤害" in scope
+        assert not hasattr(page, "scope_label"), "页内常驻口径小字应已删除"
+        # ① 明细面板的新中立说明（实时对局不抓战斗数据 / 只展示官方公开历史封禁记录）
+        assert "不抓" in DETAIL_SCOPE_NOTE, DETAIL_SCOPE_NOTE
+        assert "历史封禁" in DETAIL_SCOPE_NOTE, DETAIL_SCOPE_NOTE
+        assert "只展示" in DETAIL_SCOPE_NOTE, DETAIL_SCOPE_NOTE
+        # ② 安装同意弹窗：不承诺零风险 + 不做 overlay（安装前的知情说明）
+        body = PluginConsentDialog(page).body_text()
+        for claim in ("只读", "不写内存", "不注入", "overlay", "不发外网", "不承诺零风险"):
+            assert claim in body, (claim, body)
+        # ③ 窗口页脚免责声明：历史封禁 / 不代表当前违规 / 非官方口径
+        for claim in ("历史封禁记录", "不代表当前违规", "非官方", "不得用于挂人"):
+            assert claim in theme.DISCLAIMER_TEXT, (claim, theme.DISCLAIMER_TEXT)
+        # 空态提示文案（未变）
         assert "待插件" in page.empty_hint.text()  # 初始空态提示（字面量片段，替代恒真 or True 死断言）
         assert "同款" in page.empty_hint.text() or "封禁记录" in page.empty_hint.text()
     finally:

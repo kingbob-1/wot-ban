@@ -16,8 +16,8 @@ __pycache__/
 *.pyc
 .pytest_cache/
 
-# 例外（T28 发布可复现）：0.1.1 安装包 + 构建清单随源码仓库分发；其余 dist 产物仍忽略。
+# 例外（T28 发布可复现）：插件 1.0.0 安装包 + 构建清单随源码仓库分发；其余 dist 产物仍忽略。
 !dist/
 dist/*
-!dist/wotban_bridge_0.1.1_2.4.2.0.wotmod
+!dist/wotban_bridge_1.0.0_2.4.2.0.wotmod
 !dist/build_manifest.json

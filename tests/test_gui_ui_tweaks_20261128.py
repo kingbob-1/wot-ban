@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import os
 import time
+from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -31,9 +32,9 @@ from PySide6.QtWidgets import QApplication, QLabel, QPushButton  # noqa: E402
 from src.app.service import AppService  # noqa: E402
 from src.config import load_config  # noqa: E402
 
-# 顶栏按钮顺序（2026-11-28 用户确认的 1 号方案，去掉「重新检测」）。
-HEADER_BUTTONS = ["刷新录像", "手动选择", "实时对局", "查昵称",
-                  "手动选择游戏目录", "更新名单"]
+# 录像回放页工具条按钮顺序（2026-12-01 外壳改造：原顶栏按钮移到本页右上角；
+# 「实时对局」「查昵称」改为左侧导航项，不再是工具条按钮）。
+TOOLBAR_BUTTONS = ["刷新录像", "手动选择", "手动选择游戏目录", "更新名单"]
 
 
 @pytest.fixture(scope="session")
@@ -46,10 +47,22 @@ def qapp():
     yield app
 
 
-def _make_window():
+def _make_window(data_dir=None):
+    """构造并显示主窗口。
+
+    ``data_dir`` 非空时把业务配置的 ``data_dir`` 指到该目录 —— 用于**去环境依赖**：
+    默认 ``load_config()`` 读的是本机真实数据目录，里面可能有真实使用留下的
+    ``live_last_battle.json``，切到实时对局页时会异步触发「恢复上一局」并覆盖状态栏文案
+    （见 ``test_statusbar_hidden_20261128`` 的说明）。
+    """
     from src.ui.main_window import MainWindow
 
-    service = AppService(cfg=load_config(), mock=True)
+    cfg = load_config()
+    if data_dir is not None:
+        cfg.data_dir = Path(data_dir)
+        cfg.data_dir.mkdir(parents=True, exist_ok=True)
+        cfg.db_path = cfg.data_dir / "wotban.db"
+    service = AppService(cfg=cfg, mock=True)
     window = MainWindow(service)
     window.resize(1920, 1080)
     window.show()
@@ -82,19 +95,31 @@ def _close(window, service) -> None:
     service.dispose()
 
 
-# ---------------------------------------------------------------- 1/3/4 顶栏
-def test_header_buttons_order_and_removals_20261128(qapp):
-    """T1：顶栏顺序 / 两个入口移入顶栏 / 全部录像·重新检测移除 / 不再 Ghost。"""
+# ---------------------------------------------------------------- 1/3/4 工具条 + 左侧导航
+def test_toolbar_buttons_order_and_removals_20261128(qapp):
+    """T1（2026-12-01 迁移）：原顶栏 → 录像回放页右上角工具条；两个入口改左侧导航。
+
+    旧断言 → 新断言（同一意图换新结构表达，``04-shell-report`` §10 第 24 条）：
+    - 顶栏 6 个按钮按序 ⇒ 工具条 4 个按钮按序（刷新录像 / 手动选择 / 手动选择游戏目录 /
+      更新名单），「实时对局」「查昵称」转移到左侧导航 NAV_ORDER；
+    - scan_latest / manual 的父控件是顶栏 ⇒ 父控件是工具条（断言原样保留）；
+    - 「全部录像」「重新检测」「最新完整录像」不存在 ⇒ 原样保留；
+    - 实时对局是 Primary 主按钮、查昵称与「手动选择游戏目录」同 objectName ⇒
+      两者都是左侧导航项（``SidebarNav`` + checkable + tooltip），且都不是旧 Ghost 样式；
+    - 主题（标签 + 下拉）在「手动选择游戏目录」左边 ⇒ 原样保留（父控件换成工具条）。
+    """
+    from src.ui.sidebar import NAV_LABELS, NAV_ORDER, PAGE_LIVE, PAGE_SEARCH
+
     window, service = _make_window()
     try:
         _settle(qapp)
-        header = window.manual_game_button.parentWidget()
-        header_texts = [button.text() for button in header.findChildren(QPushButton)]
-        assert header_texts == HEADER_BUTTONS, header_texts
+        toolbar = window.manual_game_button.parentWidget()
+        toolbar_texts = [button.text() for button in toolbar.findChildren(QPushButton)]
+        assert toolbar_texts == TOOLBAR_BUTTONS, toolbar_texts
 
-        # 移入顶栏的两个入口：刷新录像（主按钮）/ 手动选择（常规按钮，第五轮去省略号）
-        assert window.scan_latest_button.parentWidget() is header
-        assert window.manual_button.parentWidget() is header
+        # 移入工具条的两个入口：刷新录像（主按钮）/ 手动选择（常规按钮，第五轮去省略号）
+        assert window.scan_latest_button.parentWidget() is toolbar
+        assert window.manual_button.parentWidget() is toolbar
         assert window.scan_latest_button.text() == "刷新录像"
         assert window.scan_latest_button.objectName() == "Primary"
         assert window.scan_latest_button.toolTip()
@@ -108,22 +133,33 @@ def test_header_buttons_order_and_removals_20261128(qapp):
         for text in ("全部录像", "重新检测", "最新完整录像"):
             assert text not in all_texts, (text, all_texts)
 
-        # 第五轮：「实时对局」改为主按钮 Primary（蓝底，与「刷新录像」一致）；
-        # 「查昵称」保持常规按钮（两者均不再 Ghost 链接样式）
-        assert window.live_battle_button.text() == "实时对局"
-        assert window.live_battle_button.objectName() == "Primary"
-        assert window.live_battle_button.objectName() == window.scan_latest_button.objectName()
-        assert window.live_battle_button.objectName() != "Ghost", window.live_battle_button.text()
-        assert window.live_battle_button.toolTip()
-        assert window.ban_search_button.objectName() != "Ghost"
-        assert window.ban_search_button.objectName() == window.manual_game_button.objectName()
-        assert window.ban_search_button.toolTip()
+        # 第五轮 + 2026-12-01：「实时对局」「查昵称」是左侧导航项（不再占工具条位置），
+        # 样式契约从「顶栏 Primary / 常规按钮」改为统一导航项 + 可选中（选中态见 sidebar 用例）
+        sidebar = window.sidebar
+        # 读侧栏**实际构建顺序**（不从源码常量推导，避免「对调常量仍绿」的死断言）
+        nav_keys = list(sidebar.buttons())
+        assert nav_keys == ["live", "replay", "analysis", "search"], nav_keys
+        assert [sidebar.buttons()[key].text() for key in nav_keys] == [
+            "实时对局", "录像回放", "对局分析", "查昵称"]
+        assert tuple(nav_keys) == tuple(NAV_ORDER), (nav_keys, NAV_ORDER)
+        assert sidebar.button(PAGE_LIVE).text() == NAV_LABELS[PAGE_LIVE] == "实时对局"
+        assert sidebar.button(PAGE_SEARCH).text() == NAV_LABELS[PAGE_SEARCH] == "查昵称"
+        for key in (PAGE_LIVE, PAGE_SEARCH):
+            nav_button = sidebar.button(key)
+            assert nav_button.objectName() == "SidebarNav", nav_button.text()
+            assert nav_button.objectName() != "Ghost", nav_button.text()
+            assert nav_button.objectName() != "Primary", nav_button.text()
+            assert nav_button.isCheckable() is True
+            assert nav_button.toolTip(), nav_button.text()
+        # 已不在录像回放页工具条里
+        for key in (PAGE_LIVE, PAGE_SEARCH):
+            assert sidebar.button(key) not in toolbar.findChildren(QPushButton)
 
         # 主题（标签 + 下拉框）位于「手动选择游戏目录」左边
-        layout = header.layout()
+        layout = toolbar.layout()
         widgets = [layout.itemAt(index).widget() for index in range(layout.count())]
-        assert window.theme_label.parentWidget() is header
-        assert window.theme_combo.parentWidget() is header
+        assert window.theme_label.parentWidget() is toolbar
+        assert window.theme_combo.parentWidget() is toolbar
         assert widgets.index(window.theme_label) < widgets.index(window.manual_game_button)
         assert widgets.index(window.theme_combo) < widgets.index(window.manual_game_button)
         assert widgets.index(window.theme_label) < widgets.index(window.theme_combo)
@@ -149,9 +185,19 @@ def test_replay_bar_has_no_scan_entries_20261128(qapp):
 
 
 # ---------------------------------------------------------------- 1 底部状态栏
-def test_statusbar_hidden_20261128(qapp):
-    """T3：底部状态栏整条隐藏；从「实时对局」返回不再提示「已返回录像页」。"""
-    window, service = _make_window()
+def test_statusbar_hidden_20261128(qapp, tmp_path):
+    """T3：底部状态栏整条隐藏；从「实时对局」返回不再提示「已返回录像页」。
+
+    **去环境依赖（本批次任务 ③ 同类问题，本用例在外壳改造前就因此变红）**：
+    旧写法直接用 ``load_config()`` 的真实 ``data_dir``；本机真实数据目录里存着
+    ``live_last_battle.json`` ⇒ 切到实时对局页时 ``showEvent`` 会**异步**跑「恢复上一局」
+    并把状态栏文案改写成「实时对局数据已就绪（0 人 · 命中 0 人）」，
+    于是「已切换到「实时对局」页面」这条切页提示被覆盖 ⇒ 用例随机红（与本机装了什么数据有关）。
+    修法：把 ``data_dir`` 指到用例自己的 tmp 空目录（没有任何上一局缓存），
+    切页提示就不会被恢复链覆盖 —— 断言强度不变（仍是逐字锁切页提示 + 状态栏隐藏），
+    但结果不再依赖本机数据目录里有什么。
+    """
+    window, service = _make_window(data_dir=tmp_path / "data")
     try:
         _settle(qapp)
         assert window.statusBar().isVisible() is False

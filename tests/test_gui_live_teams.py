@@ -13,7 +13,7 @@
 - T7  筛选对左右两侧同时生效（只看命中 / 仅看 ID / 标色红黄）、计数、空侧仍留队头；
 - T8  对局结束保留 + 徽标/状态/汇总/两侧队头全标注；
 - T9  深/浅主题昵称列与封禁列取当前主题色（新增 8 个 theme key 双套齐备且对比度达标）；
-- T10 明细面板 live 模式隐藏「当局战绩/综合战绩/军团档案」三卡；录像页默认三卡可见；
+- T10 明细面板 live 模式只隐藏「当局战绩」；「军团档案 / 综合战绩」保留（2026-12-01 补全）；录像页默认各卡可见；
 - T11 1280×720 窄窗明细自动收起、双块仍 15 行、无滚动条（行高 ≥26）；
 - T12 降级态中文文案逐字（桥接未就绪 / 端口占用 / 匹配服务未就绪 / 空名册）；
 - T13 录像页 24 列零回归；实时页源码不再引用 24 列旧组件（L0 静态判据）。
@@ -585,7 +585,11 @@ def test_all_team_fields_missing_degrades_safely(qapp):
 
 # ---------------------------------------------------------------- T6 布局一屏
 def test_1920_one_screen_layout_without_scrollbars(qapp):
-    """T6：1920×1080 一屏 15v15，行高 40–84、字号 ≥10、横纵滚动条均不可见。"""
+    """T6：1920×1080 一屏 15v15，行高 40–84、字号 ≥10、横纵滚动条均不可见。
+
+    2026-12-01 第二批（用户微信截图红框）：表头改「居左 + 双行」后「昵称」列按用户要求
+    从 150 缩到 138（判据随之从 ``>= 150`` 改成 ``>= 130``，仍然锁「没把昵称列缩塌」）。
+    """
     page, _controller, _service = load_page(qapp)
     try:
         panel = page.teams_panel
@@ -599,12 +603,80 @@ def test_1920_one_screen_layout_without_scrollbars(qapp):
             assert horizontal is False, "7 列不应出现横向滚动条"
             widths = [block.table.columnWidth(index) for index in range(7)]
             assert sum(widths) <= block.table.viewport().width() + 1
-            assert widths[COLUMN_INDEX["nickname"]] >= 150
+            assert widths[COLUMN_INDEX["nickname"]] >= 130
             assert widths[COLUMN_INDEX["reason"]] >= 70
         # 明细面板在 1920 下可见且无横向滚动条
         detail = page.detail_panel
         assert detail.isVisible() is True
         assert detail._live_mode is True
+    finally:
+        lf.close_page(page)
+
+
+# ---------------------------------------------------------------- T6b 表头居左 + 双行
+def test_header_text_is_left_aligned_and_wraps_in_two_lines(qapp):
+    """判据（用户原话）：「实时对局表头字体居左，每行允许换行（双行），把被压缩的表头
+    显示齐全」⇒ ① 表头是 ``WrappingHeader``；② 文字居左绘制；③ 被压窄的列折成 2 行且
+    **文字完整**（不是「军团编…」）；④ 左右两块表头完全一致（共用一份列配置并镜像同步）。
+
+    弄红法：把 ``TeamBlock`` 的 ``setHorizontalHeader(WrappingHeader(...))`` 换回原生表头
+    ⇒ ①红；把 ``_paint_title`` 的 AlignLeft 改成 AlignHCenter ⇒ ②红；把
+    ``wrap_header_lines`` 的折行关掉（只返回单行）⇒ ③红；只给一块表装 WrappingHeader ⇒ ④红。
+    """
+    from src.ui import columns_config
+
+    page, _controller, _service = load_page(qapp)
+    try:
+        panel = page.teams_panel
+        for block in (panel.own_block, panel.enemy_block):
+            header = block.table.horizontalHeader()
+            # ① 表头是我们接管排版的子类
+            assert isinstance(header, columns_config.WrappingHeader)
+            # ② 文字居左（不是默认的水平居中）
+            assert _header_text_flags(header) & int(Qt.AlignmentFlag.AlignLeft)
+            assert not (_header_text_flags(header) & int(Qt.AlignmentFlag.AlignHCenter))
+            # ③ 军团缩写 / 封禁次数 在 60px 列宽下折成 2 行且完整
+            for key in ("clan_abbrev", "ban_count", "latest_ban_day"):
+                index = COLUMN_INDEX[key]
+                title = block.table.model().headerData(index, Qt.Orientation.Horizontal)
+                lines = header.lines_for(index)
+                assert lines, key
+                assert "".join(line.strip() for line in lines) == title, (key, lines)
+                assert header.is_fully_shown(index) is True, (key, title, lines)
+                if len(lines) > 1:
+                    assert len(lines) == 2, (key, lines)
+            # 表头高度 = 双行所需高度（单行时会被裁）
+            assert header.height() >= QFontMetrics(header.font()).height() * 2
+        # ④ 左右两个表头折行结果一致（镜像同步）
+        own = panel.own_block.table.horizontalHeader()
+        enemy = panel.enemy_block.table.horizontalHeader()
+        for index in range(len(COLUMN_INDEX)):
+            assert own.lines_for(index) == enemy.lines_for(index), index
+    finally:
+        lf.close_page(page)
+
+
+def _header_text_flags(header) -> int:
+    """表头文字用的对齐标志（复用绘制端同一份判定，避免测试自己另写一套）。"""
+    return header.title_flags()
+
+
+def test_wide_headers_are_not_elided_at_1920(qapp):
+    """判据：1920×1080 下「军团缩写 / 封禁次数 / 最近封禁日期」表头**完整显示**，
+    且不再出现省略号（用户截图里被压成「军团编…」「封禁次…」的两列）。
+
+    弄红法：把 ``HEADER_MAX_LINES`` 改成 1（不许折行）⇒ 60px 列宽下这四字标题必然放不下
+    ⇒ ``is_fully_shown`` 断言红；把列宽改回 52 ⇒ 同上。
+    """
+    page, _controller, _service = load_page(qapp)
+    try:
+        panel = page.teams_panel
+        block = panel.own_block
+        header = block.table.horizontalHeader()
+        for key in ("clan_abbrev", "ban_count", "latest_ban_day"):
+            index = COLUMN_INDEX[key]
+            assert header.is_fully_shown(index) is True, (
+                key, block.table.columnWidth(index), header.lines_for(index))
     finally:
         lf.close_page(page)
 
@@ -819,15 +891,17 @@ def test_dark_theme_uses_dark_team_and_ban_colors(qapp):
 
 
 # ---------------------------------------------------------------- T10 明细 live 模式
-def test_detail_panel_live_mode_hides_cards(qapp):
-    """T10：实时页明细 live 模式隐藏三张无关卡片；封禁记录/来源可见；选中命中者联动。"""
+def test_detail_panel_live_mode_keeps_clan_and_stats_cards(qapp):
+    """T10（2026-12-01 改版）：实时页明细只隐藏「当局战绩」；「军团档案 / 综合战绩」
+    与录像页共用同一份卡片并保留展示 —— 有账号 ID 时军团卡可反查、无账号 ID 时才给
+    「无账号 ID」中文说明；综合战绩可按昵称点「刷新」；封禁记录/来源仍可见。"""
     page, _controller, _service = load_page(qapp)
     try:
         detail = page.detail_panel
         assert detail._live_mode is True
         assert detail.battle_card.isHidden() is True
-        assert detail.player_stats_card.isHidden() is True
-        assert detail.clan_card.isHidden() is True
+        assert detail.player_stats_card.isHidden() is False
+        assert detail.clan_card.isHidden() is False
         panel = page.teams_panel
         red_player = next(item for item in page.get_matches() if item.nickname == "PVP_老六")
         panel.select_player(red_player)
@@ -838,6 +912,23 @@ def test_detail_panel_live_mode_hides_cards(qapp):
         assert detail.record_table.rowCount() == 2
         assert detail.source_values["batch"].text() == "2026-11-06"
         assert "http" in detail.source_values["url"].text()
+        # 实时名册带账号 ID（dbid）：军团卡按账号 ID 反查（按钮可用），不再误报「无账号 ID」
+        assert "无账号 ID" not in detail.clan_status_label.text(), detail.clan_status_label.text()
+        assert "按账号 ID 反查" in detail.clan_status_label.text()
+        assert detail.clan_query_button.isEnabled() is True
+        # 真正没有账号 ID 的玩家（匿名 / 名册无 dbid、封禁记录也无 wgid）才禁用 + 中文说明
+        from src.ui.player_panels import player_account_id
+        no_id_player = next(item for item in page.get_matches()
+                            if player_account_id(item) is None)
+        panel.select_player(no_id_player)
+        wait_settle(qapp, 6)
+        assert "无账号 ID" in detail.clan_status_label.text(), detail.clan_status_label.text()
+        assert "无法查询军团" in detail.clan_status_label.text()
+        assert detail.clan_query_button.isEnabled() is False
+        panel.select_player(red_player)
+        wait_settle(qapp, 6)
+        # 综合战绩：任意选中玩家都可点「刷新」（按昵称查询，口径与录像页一致）
+        assert detail.refresh_player_stats_button.isEnabled() is True
         # 说明：明细「无横向滚动条」的像素级验收在 qa/shot_live.py（加载微软雅黑后 500px
         # 恰好无横滚）；pytest 进程不加载 msyh，离屏回退字体度量更宽，故此处只断言最小宽
         # 与固定宽度下限，避免把字体环境差异当成实现回归。
@@ -847,7 +938,8 @@ def test_detail_panel_live_mode_hides_cards(qapp):
 
 
 def test_replay_detail_panel_default_shows_cards():
-    """T10：录像页 PlayerDetailPanel 默认（非 live）三卡未隐藏，行为与改版前一致。"""
+    """T10：录像页 PlayerDetailPanel 默认（非 live）各卡未隐藏，行为与改版前一致；
+    live 模式只隐藏「当局战绩」，两张联网卡片保留（2026-12-01 实时页补全）。"""
     panel = PlayerDetailPanel()
     assert panel._live_mode is False
     assert panel.battle_card.isHidden() is False
@@ -855,11 +947,12 @@ def test_replay_detail_panel_default_shows_cards():
     assert panel.clan_card.isHidden() is False
     panel.set_live_mode(True)
     assert panel.battle_card.isHidden() is True
-    assert panel.player_stats_card.isHidden() is True
-    assert panel.clan_card.isHidden() is True
+    assert panel.player_stats_card.isHidden() is False
+    assert panel.clan_card.isHidden() is False
     panel.set_live_mode(False)
     assert panel.battle_card.isHidden() is False
     assert panel.clan_card.isHidden() is False
+    assert panel.player_stats_card.isHidden() is False
     panel.deleteLater()
 
 
@@ -938,22 +1031,34 @@ def test_degraded_texts_exact(qapp):
 
 # ---------------------------------------------------------------- T13 录像页零回归 / L0
 def test_replay_page_24_columns_unchanged(qapp):
-    """T13：录像页仍是 24 列结果表 + result_title + ResultTablePanel，实时页不共享。"""
+    """T13：录像页仍是结果表 + result_title + ResultTablePanel，实时页不共享。
+
+    2026-12-01 迁移（``04-shell-report`` §10 第 20 条）：外壳四页后
+    ``page_stack.count()`` 由 2 变 4，并额外锁住四页对象与索引。
+    2026-12-01「表格列改造」批次：结果表按用户反馈 24 列 → 11 列（逐局战斗明细列
+    删除、车型移到昵称右边），本用例的列数期望随结构变更同步为 11（断言强度不变：
+    仍锁「列数 + 表头逐字 == 模型 COLUMNS」）。
+    2026-12-01 第二批：用户点名加回「造成伤害 / 协助盟友造成伤害 / 击毁敌方战车」三列、
+    删「备注」列 ⇒ 12 → 14 列（断言强度同样不变）。
+    """
     from src.ui.main_window import MainWindow  # noqa: F401  （导入自证模块仍在）
+    from src.ui.main_window import PAGE_INDEX, PAGE_LIVE, PAGE_REPLAY
     from src.ui.result_table import ResultTablePanel
     from src.ui.table_model import COLUMNS
 
     window, service = lf.make_window(qapp)
     try:
         assert isinstance(window.table_panel, ResultTablePanel)
-        assert window.model.columnCount() == 24
+        assert window.model.columnCount() == 14
         titles = [window.model.headerData(index, Qt.Orientation.Horizontal)
                   for index in range(window.model.columnCount())]
         assert titles == [column["title"] for column in COLUMNS]
         assert window.result_title is not None
         assert window.result_title.text()
         assert window.table.objectName() == "ResultTable"
-        assert window.page_stack.count() == 2
+        assert window.page_stack.count() == 4
+        assert window.page_stack.widget(PAGE_INDEX[PAGE_REPLAY]) is window.replay_page
+        assert window.page_stack.widget(PAGE_INDEX[PAGE_LIVE]) is window.live_battle_page
         assert not hasattr(window.live_battle_page, "model")
         assert isinstance(window.live_battle_page.teams_panel, LiveTeamsPanel)
     finally:
@@ -1244,7 +1349,17 @@ def test_stale_copy_removed_empty_hint_and_detail_note(qapp):
 # ---------------------------------------------------------------- 用户原话合并核对
 def test_user_requirements_combined_smoke(qapp):
     """用户原话逐条：左=我方（own_team=2 亦如此）、7 列顺序、昵称列队伍色、本人加粗、
-    封禁黄/红仍可辨、录像页 24 列零改动。"""
+    封禁黄/红仍可辨、录像页 24 列零改动。
+
+    2026-12-01 迁移（``04-shell-report`` §10 第 21 条）：
+    - 旧断言：``page.scope_label.text()`` **逐字等于**页内口径小字
+      （「只读本机桥接名册 · 展示官方公开历史封禁记录 · 不抓实时伤害/战绩 ·
+      不读游戏内存 · 不做 overlay」）；
+    - 新断言：页内那条常驻灰字已删除，同一批承诺换到三个可见落点并**逐条锁字面量**
+      （明细面板 ``DETAIL_SCOPE_NOTE`` / 安装同意弹窗「它不做什么」/ 窗口页脚
+      ``theme.DISCLAIMER_TEXT``）；「不读游戏内存」「不做 overlay」「不抓实时伤害」
+      三个关键词一条不少，强度与旧断言等同。
+    """
     page, _controller, _service = load_page(qapp)
     try:
         panel = page.teams_panel
@@ -1266,11 +1381,18 @@ def test_user_requirements_combined_smoke(qapp):
         assert hex_of(cell_bg(panel.own_block, red_row, 2)) == theme_hex("red_bg")
         assert hex_of(cell_bg(panel.own_block, self_row, 2)) == theme_hex("yellow_bg")
         assert cell_bg(panel.own_block, clean_row, 2) is None
-        # 6) 页面口径说明保留（不抓实时伤害 / 不做 overlay）——字面量期望
-        assert page.scope_label.text() == (
-            "只读本机桥接名册 · 展示官方公开历史封禁记录 · "
-            "不抓实时伤害/战绩 · 不读游戏内存 · 不做 overlay")
-        assert "overlay" in page.scope_label.text()
+        # 6) 页面口径说明：页内常驻灰字已删，承诺换落点后逐条仍在
+        assert not hasattr(page, "scope_label"), "页内常驻口径小字应已删除"
+        consent = live_battle_module.PluginConsentDialog(page).body_text()
+        for claim in ("只读", "不写内存", "不注入游戏进程", "无 overlay", "不发外网",
+                      "不承诺零风险"):
+            assert claim in consent, (claim, consent)
+        # 实时对局不抓实时伤害 / 战绩（明细面板新落点）
+        assert "不抓" in live_battle_module.DETAIL_SCOPE_NOTE
+        assert "历史封禁" in live_battle_module.DETAIL_SCOPE_NOTE
+        # 窗口页脚免责声明承担「只呈现官方公开历史记录 / 不是官方口径」
+        for claim in ("历史封禁记录", "不代表当前违规", "非官方"):
+            assert claim in theme.DISCLAIMER_TEXT, (claim, theme.DISCLAIMER_TEXT)
     finally:
         lf.close_page(page)
 

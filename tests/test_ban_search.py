@@ -559,6 +559,10 @@ def test_service_thread_safety(tmp_path):
 
 
 # ---------------------------------------------------------------- 7. 真实库只读冒烟
+# 真实库只读验证：显式 opt-out 测试隔离（conftest 的 _isolate_real_user_data 会给默认
+# 用例把 data_dir / db_path 改到 tmp；这两条要的正是**真实**库里那 32 万条数据）。
+# 只读保障：连接走 URI ``mode=ro``，任何写入都会被 SQLite 拒绝；本文件的 REAL_DB_PATH
+# 在 import（收集期）时从真实配置取路径，只读不写，不建库。
 # T15 防抖：322k 全表 LIKE 在并行全量大套件 + 冷页缓存下首次可能 >1s（实测偶发 1714ms）；
 # 性能口径是「热态单次 ≤1s」，因此计时断言一律先预热一次、只量第二次热态结果。
 REAL_DB_PATH = Path(load_config(auto_detect=False, verbose=False).db_path)
@@ -584,6 +588,7 @@ def _search_bans_warm(connection, keyword, limit=10):
     return bans.search_bans(connection, keyword, limit=limit)
 
 
+@pytest.mark.real_user_data  # 显式 opt-out 隔离：要读真实库（只读 URI，绝不写）
 @pytest.mark.skipif(_REAL_DB_MISSING, reason="本机没有 data/wotban.db，跳过真实库只读冒烟")
 def test_real_db_readonly_store_smoke():
     """真实库（322,806 条）只读：宽关键词检索热态 ≤1s、合成账号 ID 检索分支、绝不写入。
@@ -613,6 +618,7 @@ def test_real_db_readonly_store_smoke():
         connection.close()
 
 
+@pytest.mark.real_user_data  # 显式 opt-out 隔离：用真实库只读连接做 service 层冒烟
 @pytest.mark.skipif(_REAL_DB_MISSING, reason="本机没有 data/wotban.db，跳过真实库只读冒烟")
 def test_real_db_readonly_service_smoke():
     """真实库只读 + service 层：注入只读连接后检索（不写库；T15 预热后量热态 ≤1s）。"""

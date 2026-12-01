@@ -213,14 +213,20 @@ def test_clan_card_shows_fixed_scope_and_same_name_notice(qapp):
         close_panel(panel)
 
 
-# ---------------------------------------------------------------- 2) partial 无 ID 禁用
+# ---------------------------------------------------------------- 2) 无账号 ID 禁用
 def test_clan_card_without_clan_id_disabled_and_no_guess(qapp):
-    """partial 录像 / 无军团玩家没有 clan_id：禁用查询、不按军团缩写猜测。"""
+    """partial 录像 / 匿名玩家**没有任何账号 ID**：禁用查询、不按军团缩写猜测。
+
+    2026-12-01 口径统一（Lead 要求）：只有「账号 ID 与军团 ID 都拿不到」才是本用例；
+    有账号 ID（名册 dbid 或封禁记录 wgid）时按钮可用（见 ``tests/test_player_panels.py``
+    的 ``test_clan_card_uses_roster_dbid_when_no_clan_id`` /
+    ``test_clan_card_uses_ban_record_wgid_when_roster_lacks_id``）。
+    """
     panel = make_panel(qapp)
     try:
         emitted = []
         panel.clan_profile_requested.connect(lambda player, force: emitted.append((player, force)))
-        player = make_clan_player(clan_id=None, clan_abbrev=CLAN_TAG)
+        player = make_clan_player(clan_id=None, clan_abbrev=CLAN_TAG, dbid=None)
         assert player_clan_id(player) is None
         set_player(panel, player)
         assert panel.clan_status_label.text() == CLAN_NO_ID_HINT
@@ -232,7 +238,7 @@ def test_clan_card_without_clan_id_disabled_and_no_guess(qapp):
         assert selected_texts(panel)["tag"] == "—"
         panel.clan_query_button.click()
         qapp.processEvents()
-        assert emitted == [], "无军团 ID 时不得发起查询（更不得按缩写猜）"
+        assert emitted == [], "无账号 ID 时不得发起查询（更不得按缩写猜）"
         # 清空后同样禁用
         panel.clear()
         assert not panel.clan_query_button.isEnabled()

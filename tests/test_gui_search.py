@@ -460,15 +460,24 @@ def make_mock_service() -> AppService:
     return AppService(cfg=load_config(), mock=True)
 
 
-def test_header_entry_opens_non_modal_and_keeps_main_state(qapp):
-    """顶栏「查昵称」：非模态、单实例；开关窗口不改变当前录像 / 结果表 / 选中行状态。"""
-    from src.ui.main_window import MainWindow
+def test_header_entry_opens_search_page_and_keeps_main_state(qapp):
+    """「查昵称」入口：切到主窗口内的查询页（单实例常驻）；切走不改变当前录像 / 结果表 / 选中行。
+
+    2026-12-01 迁移（``04-shell-report`` §10 第 22 条）：
+    - 旧断言：点入口 ⇒ ``window._ban_search_dialog`` 是非模态 ``BanSearchDialog`` 窗口、
+      父窗口是主窗口、关掉它主界面状态不变；
+    - 新断言：``window._ban_search_dialog`` **不存在**（弹窗已经被页面取代），点入口 ⇒
+      ``page_stack`` 切到第 4 页 ``window.ban_search_page``（``BanSearchPage``），
+      该页常驻主窗口内部（``window() is window``，不是独立顶层窗口 ⇒ 等价于「非模态」）、
+      再点一次仍是同一实例（不重复创建）；切回录像回放页后主界面状态一字不变。
+    """
+    from src.ui.ban_search import BanSearchPage
+    from src.ui.main_window import PAGE_INDEX, PAGE_REPLAY, PAGE_SEARCH, MainWindow
 
     service = make_mock_service()
     window = MainWindow(service)
     window.resize(TARGET_WINDOW_WIDTH, TARGET_WINDOW_HEIGHT)
     window.show()
-    dialog = None
     try:
         settle(qapp)
         # 造一个「当前录像 + 结果 + 选中行」的既有状态（哨兵对象，不触发业务）。
@@ -477,40 +486,44 @@ def test_header_entry_opens_non_modal_and_keeps_main_state(qapp):
         window.stack.setCurrentIndex(1)
         before = (window._current_replay, window.stack.currentIndex(),
                   window.model.rowCount(), window.table.currentIndex().row())
-        # 顶栏入口存在且文案正确
+        # 入口存在且文案正确（左侧导航第 4 项，兼容别名仍指向同一控件）
         assert window.ban_search_button.text() == "查昵称"
+        assert window.ban_search_button is window.sidebar.button(PAGE_SEARCH)
+        assert not hasattr(window, "_ban_search_dialog"), "查昵称弹窗应已被页面取代"
         window.ban_search_button.click()
         qapp.processEvents()
-        dialog = window._ban_search_dialog
-        assert dialog is not None, "点击顶栏「查昵称」应打开查询窗口"
-        assert isinstance(dialog, BanSearchDialog)
-        assert dialog.parentWidget() is window
-        assert dialog.isVisible()
-        assert dialog.isModal() is False, "查询窗口必须非模态（不阻塞主界面）"
-        # 再点一次：复用同一实例（不重复创建）
+        page = window.ban_search_page
+        assert isinstance(page, BanSearchPage)
+        assert window.page_stack.currentWidget() is page
+        assert window.page_stack.currentIndex() == PAGE_INDEX[PAGE_SEARCH]
+        assert page.isVisible(), "点击「查昵称」应切到查询页并显示"
+        assert page.window() is window, "查询页是主窗口内的一页，不是独立顶层窗口（等价「非模态」）"
+        # 再点一次：同一个页面实例（常驻，不重复创建）
         window.ban_search_button.click()
         qapp.processEvents()
-        assert window._ban_search_dialog is dialog
-        # 关闭查询窗口：主界面状态不变
-        dialog.close()
+        assert window.ban_search_page is page
+        assert window.page_stack.currentWidget() is page
+        # 切回录像回放页：主界面状态不变
+        window.sidebar.button(PAGE_REPLAY).click()
         settle(qapp)
+        assert window.page_stack.currentIndex() == PAGE_INDEX[PAGE_REPLAY]
         after = (window._current_replay, window.stack.currentIndex(),
                  window.model.rowCount(), window.table.currentIndex().row())
-        assert after == before, "关闭查询窗口不得改变主界面当前录像 / 结果 / 选中行"
+        assert after == before, "切走查询页不得改变主界面当前录像 / 结果 / 选中行"
         assert window._current_replay is recorder_sentinel
         assert window.isVisible()
     finally:
-        if dialog is not None:
-            try:
-                dialog.shutdown()
-            except Exception:  # noqa: BLE001
-                pass
         window.close()
         service.dispose()
 
 
-def test_main_window_shutdown_stops_search_dialog_workers(qapp):
-    """主窗口 shutdown 会停掉查询窗口的后台线程（防 QThread 析构崩溃）。"""
+def test_main_window_shutdown_stops_search_page_workers(qapp):
+    """主窗口 shutdown 会停掉查询页的后台线程（防 QThread 析构崩溃）。
+
+    2026-12-01 迁移（``04-shell-report`` §10 第 23 条）：断言对象由
+    ``window._ban_search_dialog`` 改为常驻的 ``window.ban_search_page``；
+    「shutdown 后查询 / 名单库状态 worker 都为 None」的判据原样保留。
+    """
     from src.ui.main_window import MainWindow
 
     service = make_mock_service()
@@ -521,11 +534,13 @@ def test_main_window_shutdown_stops_search_dialog_workers(qapp):
         settle(qapp)
         window.ban_search_button.click()
         qapp.processEvents()
-        dialog = window._ban_search_dialog
-        assert dialog is not None
-        wait_dialog_idle(dialog, qapp, timeout_s=10.0)
+        page = window.ban_search_page
+        assert page is not None
+        assert not hasattr(window, "_ban_search_dialog")
+        assert window.page_stack.currentWidget() is page
+        wait_dialog_idle(page, qapp, timeout_s=10.0)
         window.shutdown()
-        assert dialog._search_worker is None and dialog._status_worker is None
+        assert page._search_worker is None and page._status_worker is None
     finally:
         window.close()
         service.dispose()

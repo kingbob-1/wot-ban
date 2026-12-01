@@ -1,13 +1,13 @@
 {
   "schema": 1,
-  "updated_at": "2026-11-28",
+  "updated_at": "2026-12-01",
   "plugins": [
     {
-      "file": "wotban_bridge_0.1.1_2.4.2.0.wotmod",
-      "mod_version": "0.1.1",
+      "file": "wotban_bridge_1.0.0_2.4.2.0.wotmod",
+      "mod_version": "1.0.0",
       "game_version": "2.4.2.0",
-      "sha256": "a9b29dcb84b41b40a6deba3eca634ec4a8d7615476ea81af9cab2c6cb56f321f",
-      "size": 53432
+      "sha256": "57673b38f42ea98a718fce2bb74aafcf6be0d9520e1607b4bb1d35e716c5ec00",
+      "size": 63031
     }
   ]
 }

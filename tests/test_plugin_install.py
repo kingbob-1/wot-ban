@@ -34,7 +34,7 @@ SYNC_MODULE_NAME = "wot_ban_sync_plugin_dist"
 # 本机真实游戏目录：只读探测用例（Lead 已实测当前版本 2.4.2.0）
 REAL_GAME_DIR = Path(r"F:\World_of_Tanks_CN")
 REAL_GAME_VERSION = "2.4.2.0"
-PLUGIN_FILE_NAME = "wotban_bridge_0.1.1_2.4.2.0.wotmod"
+PLUGIN_FILE_NAME = "wotban_bridge_1.0.0_2.4.2.0.wotmod"
 OLD_PLUGIN_FILE_NAME = "wotban_bridge_0.1.0_2.4.2.0.wotmod"
 PAYLOAD = b"fake wotmod payload for tests"
 VERSION_XML_TEMPLATE = """<?xml version="1.0" encoding="utf-8"?>
@@ -71,10 +71,14 @@ def _sha256(payload: bytes) -> str:
 
 def _make_entry(file_name: str, payload: bytes, sha256: str = "",
                 size: int = -1, game_version: str = "", mod_version: str = "") -> dict:
-    """构造一条 index 条目（默认 sha/size 与 payload 一致）。"""
+    """构造一条 index 条目（默认 sha/size 与 payload 一致）。
+
+    ``file_name`` 不合 ``wotban_bridge_<mod>_<game>.wotmod`` 命名时的兜底版本号
+    跟着真源 ``plugin_dist/index.json`` 的 ``mod_version`` 走（当前 0.2.0）。
+    """
     match = re.match(
         r"^wotban_bridge_(\d+\.\d+\.\d+)_(\d+\.\d+\.\d+\.\d+)\.wotmod$", file_name)
-    default_mod = match.group(1) if match else "0.1.1"
+    default_mod = match.group(1) if match else "0.2.0"
     default_game = match.group(2) if match else REAL_GAME_VERSION
     return {
         "file": file_name,
@@ -353,7 +357,7 @@ def test_state_mismatch_older_installed_version(tmp_path):
 
     project_root = _make_project(tmp_path)
     game_dir = _make_game_dir(tmp_path)
-    _make_local_dist(project_root)  # 发行 0.1.1
+    _make_local_dist(project_root)  # 发行 0.2.0
     mods_dir = game_dir / "mods" / REAL_GAME_VERSION
     mods_dir.mkdir(parents=True)
     (mods_dir / OLD_PLUGIN_FILE_NAME).write_bytes(PAYLOAD)  # 已装 0.1.0
@@ -691,13 +695,19 @@ def test_build_and_load_plugin_index_roundtrip(tmp_path):
 
 
 def test_sync_plugin_dist_selects_latest_and_rebuilds_index(tmp_path):
-    """sync 工具：每个游戏版本取最新插件版本、复制进 plugin_dist、重建 index（幂等）。"""
+    """sync 工具：每个游戏版本取最新插件版本、复制进 plugin_dist、重建 index（幂等）。
+
+    插件版本跟真源升到 0.2.0 后（``plugin/dist/`` 与 ``plugin_dist/`` 里都只有 0.2.0），
+    假源目录同步补一份 0.2.0，仍保持「同一游戏版本只取最新那一个」的原判据，
+    并额外断言被淘汰的两个旧版本都没有被复制进来。
+    """
     sync = _load_sync_module()
     project_root = tmp_path / "fake_project"
     source = project_root / "plugin" / "dist"
     source.mkdir(parents=True)
     (source / "wotban_bridge_0.1.0_2.4.2.0.wotmod").write_bytes(b"old")
-    (source / "wotban_bridge_0.1.1_2.4.2.0.wotmod").write_bytes(PAYLOAD)
+    (source / "wotban_bridge_0.1.1_2.4.2.0.wotmod").write_bytes(b"older")
+    (source / PLUGIN_FILE_NAME).write_bytes(PAYLOAD)
     (source / "wotban_bridge_0.1.1_2.3.0.0.wotmod").write_bytes(b"other game")
     (source / "res_mods_0.1.1_2.4.2.0.zip").write_bytes(b"ignored zip")
     dist = project_root / "plugin_dist"
@@ -707,6 +717,7 @@ def test_sync_plugin_dist_selects_latest_and_rebuilds_index(tmp_path):
     assert first["index_action"] == "written"
     assert (dist / PLUGIN_FILE_NAME).read_bytes() == PAYLOAD
     assert not (dist / OLD_PLUGIN_FILE_NAME).exists(), "同游戏版本旧插件不复制"
+    assert not (dist / "wotban_bridge_0.1.1_2.4.2.0.wotmod").exists(), "同游戏版本旧插件不复制"
     assert (dist / "wotban_bridge_0.1.1_2.3.0.0.wotmod").is_file()
     assert not (dist / "res_mods_0.1.1_2.4.2.0.zip").exists()
 
@@ -745,3 +756,294 @@ def test_sync_check_detects_sha_mismatch(tmp_path):
     report = sync.check_plugin_dist(source_dir=source, dist_dir=dist)
     assert report["ok"] is False
     assert any("索引缺失" in problem for problem in report["problems"])
+
+# ============================================================ 版本目录口径（实机观测加固）
+def _make_game_dir_with_mods(root: Path, xml_version, mods_dirs) -> Path:
+    """构造假游戏目录：可指定 version.xml 版本（None=不写）与 mods 下实际版本目录。"""
+    game_dir = root / "game"
+    (game_dir / "mods").mkdir(parents=True, exist_ok=True)
+    if xml_version is not None:
+        (game_dir / "version.xml").write_bytes((VERSION_XML_TEMPLATE % xml_version).encode("utf-8"))
+    for name in mods_dirs:
+        (game_dir / "mods" / name).mkdir(parents=True, exist_ok=True)
+    return game_dir
+
+
+def test_version_prefers_actual_mods_dir_over_version_xml(tmp_path):
+    """**同行踩坑复刻**：version.xml 写 2.4.1.1，mods 实际只有 2.4.1.0 ⇒ 必须选 2.4.1.0。
+
+    实机观测（见 plugin_install 模块 docstring）：客户端只认 mods/ 实际目录，
+    按 version.xml 装进 mods/2.4.1.1 会让插件永远不被加载。
+
+    弄红：把 ``detect_game_version`` 改回「version.xml 优先」（或让 detail 的 mods 分支失效）
+    ⇒ 本条返回 2.4.1.1，断言必红。
+    """
+    from src import plugin_install as pi
+
+    game_dir = _make_game_dir_with_mods(tmp_path, "2.4.1.1", ["2.4.1.0"])
+    assert pi.detect_game_version(game_dir) == "2.4.1.0"
+    detail = pi.detect_game_version_detail(game_dir)
+    assert detail["source"] == pi.VERSION_SOURCE_MODS_DIR
+    assert detail["mods_version"] == "2.4.1.0"
+    assert detail["xml_version"] == "2.4.1.1"
+    assert "2.4.1.0" in detail["warning"] and "2.4.1.1" in detail["warning"]
+    assert "实机观测" in detail["warning"]
+
+
+def test_version_prefers_newest_actual_mods_dir_even_if_xml_stale(tmp_path):
+    """mods 有 2.4.1.0 + 2.4.2.0 而 version.xml 落后写 2.4.1.0 ⇒ 取 2.4.2.0（最新实际目录）。
+
+    弄红：把 ``list_mods_version_dirs`` 的排序改成取第一个 ⇒ 本条必红。
+    """
+    from src import plugin_install as pi
+
+    game_dir = _make_game_dir_with_mods(tmp_path, "2.4.1.0", ["2.4.1.0", "2.4.2.0"])
+    assert pi.detect_game_version(game_dir) == "2.4.2.0"
+    assert pi.list_mods_version_dirs(game_dir) == ["2.4.1.0", "2.4.2.0"]
+
+
+def test_version_ignores_non_version_dirs(tmp_path):
+    """mods 下非 4 段数字目录（configs/temp/1.2.3）一律不算版本目录。"""
+    from src import plugin_install as pi
+
+    game_dir = _make_game_dir_with_mods(
+        tmp_path, None, ["configs", "temp", "2.4.0.9", "1.2.3"]
+    )
+    assert pi.list_mods_version_dirs(game_dir) == ["2.4.0.9"]
+    assert pi.detect_game_version(game_dir) == "2.4.0.9"
+
+
+def test_version_falls_back_to_version_xml_when_mods_empty(tmp_path):
+    """**分支一**：mods 为空 + version.xml 有值 ⇒ 用 XML 兜底，并标明来源与「安装时建目录」。"""
+    from src import plugin_install as pi
+
+    game_dir = _make_game_dir_with_mods(tmp_path, "2.4.2.0", [])
+    assert pi.detect_game_version(game_dir) == "2.4.2.0"
+    detail = pi.detect_game_version_detail(game_dir)
+    assert detail["source"] == pi.VERSION_SOURCE_VERSION_XML
+    assert detail["mods_version"] == ""
+    assert "兜底" in detail["warning"]
+
+
+def test_version_none_when_both_missing(tmp_path):
+    """**分支二**：mods 无版本目录 + 无 version.xml ⇒ None（不猜版本）。"""
+    from src import plugin_install as pi
+
+    game_dir = _make_game_dir_with_mods(tmp_path, None, [])
+    assert pi.detect_game_version(game_dir) is None
+    detail = pi.detect_game_version_detail(game_dir)
+    assert detail == {"version": "", "source": "", "mods_version": "", "xml_version": "",
+                      "warning": ""}
+    state = pi.detect_plugin_state(cfg=_make_cfg(_make_project(tmp_path), game_dir))
+    assert state.reason == pi.REASON_NO_VERSION
+    assert state.can_install is False
+    assert "mods" in state.message and "version.xml" in state.message
+
+
+def test_state_surfaces_version_mismatch_warning(tmp_path):
+    """版本不一致必须出现在界面可见的 message 里（不能被"版本已确认"掩盖）。"""
+    from src import plugin_install as pi
+
+    project_root = _make_project(tmp_path)
+    game_dir = _make_game_dir_with_mods(tmp_path, "2.4.1.1", ["2.4.1.0"])
+    _make_local_dist(project_root, file_name="wotban_bridge_0.2.0_2.4.1.0.wotmod")
+    state = pi.detect_plugin_state(cfg=_make_cfg(project_root, game_dir))
+    assert state.game_version == "2.4.1.0"
+    assert state.game_version_source == pi.VERSION_SOURCE_MODS_DIR
+    assert "version.xml" in state.message
+    assert "2.4.1.1" in state.message
+
+
+def test_wotmod_name_regex_accepts_new_mod_version():
+    """0.2.0 的新产物名必须能被解析（版本段仍是 3 段数字 ⇒ 正则无需改）。
+
+    弄红：把 ``_WOTMOD_NAME_RE`` 的插件版本段改成 ``{3}``（必须 4 段）⇒ 本条必红。
+    """
+    from src import plugin_install as pi
+
+    parsed = pi.parse_wotmod_filename("wotban_bridge_0.2.0_2.4.2.0.wotmod")
+    assert parsed == ("0.2.0", "2.4.2.0")
+    # 反例：段数不对 / 非数字 / 前缀不对，都不该被认成发布文件
+    assert pi.parse_wotmod_filename("wotban_bridge_0.2_2.4.2.0.wotmod") is None
+    assert pi.parse_wotmod_filename("wotban_bridge_0.2.0.1_2.4.2.0.wotmod") is None
+    assert pi.parse_wotmod_filename("wotban_bridge_0.2.0_2.4.2.wotmod") is None
+    assert pi.parse_wotmod_filename("other_mod_0.2.0_2.4.2.0.wotmod") is None
+
+
+def test_mod_source_version_matches_meta_xml():
+    """插件源码 MOD_VERSION 必须与 meta.xml 一致（同行工具的版本号漂移反面教材）。
+
+    弄红：只改 ``meta.xml`` 的 <version>（或只改 config.MOD_VERSION）⇒ 本条必红。
+    """
+    import re as _re
+
+    client_config = (PROJECT_ROOT / "plugin" / "mod" / "wotban_bridge" / "src" / "res"
+                     / "scripts" / "client" / "wotban_bridge" / "config.py")
+    meta_xml = PROJECT_ROOT / "plugin" / "mod" / "wotban_bridge" / "meta.xml"
+    source_version = _re.search(r'MOD_VERSION\s*=\s*"([^"]+)"',
+                                client_config.read_text(encoding="utf-8")).group(1)
+    meta_version = _re.search(r"<version>([^<]+)</version>",
+                              meta_xml.read_text(encoding="utf-8")).group(1)
+    assert source_version == meta_version == "1.0.0"
+
+
+# ============================================================ 回环鉴权 token
+def test_generate_bridge_token_format():
+    """token = 32 位十六进制（``secrets.token_hex(16)``），每次不同。弄红：把长度改成 8 ⇒ 必红。"""
+    from src import plugin_install as pi
+
+    first = pi.generate_bridge_token()
+    second = pi.generate_bridge_token()
+    assert len(first) == pi.BRIDGE_TOKEN_HEX_LENGTH == 32
+    assert re.fullmatch(r"[0-9a-f]{32}", first)
+    assert first != second, "token 必须是随机值（固定值等于没有鉴权）"
+    assert pi.normalize_bridge_token(first.upper()) == first
+
+
+def test_bridge_token_path_and_roundtrip(tmp_path):
+    """``<游戏目录>/mods/<版本>/wotban_bridge.token`` 写入后能读回；大写/带 BOM 也认。"""
+    from src import plugin_install as pi
+
+    game_dir = _make_game_dir_with_mods(tmp_path, None, ["2.4.2.0"])
+    path = pi.bridge_token_path(game_dir, "2.4.2.0")
+    assert path == game_dir / "mods" / "2.4.2.0" / pi.BRIDGE_TOKEN_FILE_NAME
+    assert pi.read_bridge_token(path) == "", "文件不存在应返回空串"
+
+    written = pi.write_bridge_token(path, "ABCDEF0123456789ABCDEF0123456789")
+    assert written["ok"] is True, written
+    assert pi.read_bridge_token(path) == "abcdef0123456789abcdef0123456789"
+    assert not list(path.parent.glob("*.part")), "写入不得残留 .part"
+
+    path.write_bytes(b"\xef\xbb\xbf" + b"0123456789abcdef0123456789abcdef\r\n")
+    assert pi.read_bridge_token(path) == "0123456789abcdef0123456789abcdef"
+
+    path.write_text("garbage\n", encoding="utf-8")
+    assert pi.read_bridge_token(path) == "", "内容非法应视为无 token"
+
+
+def test_ensure_bridge_token_is_idempotent(tmp_path):
+    """已存在合法 token ⇒ 沿用不轮换（轮换会让正在跑的插件立刻被拒）。"""
+    from src import plugin_install as pi
+
+    game_dir = _make_game_dir_with_mods(tmp_path, None, ["2.4.2.0"])
+    first = pi.ensure_bridge_token(game_dir, "2.4.2.0")
+    assert first["ok"] is True and first["created"] is True
+    second = pi.ensure_bridge_token(game_dir, "2.4.2.0")
+    assert second["ok"] is True
+    assert second["created"] is False and second["rotated"] is False
+    assert second["token"] == first["token"]
+
+
+def test_ensure_bridge_token_rotates_broken_file(tmp_path):
+    """token 文件被改坏 ⇒ 重建并标明 rotated（不是静默当成没有）。"""
+    from src import plugin_install as pi
+
+    game_dir = _make_game_dir_with_mods(tmp_path, None, ["2.4.2.0"])
+    path = pi.bridge_token_path(game_dir, "2.4.2.0")
+    path.write_text("not-a-token\n", encoding="utf-8")
+    result = pi.ensure_bridge_token(game_dir, "2.4.2.0")
+    assert result["ok"] is True and result["rotated"] is True
+    assert pi.read_bridge_token(path) == result["token"]
+
+
+def test_install_writes_token_next_to_wotmod(tmp_path):
+    """安装插件时把 token 落到 ``mods/<版本>/``（与 wotmod 同目录），且安装结果带回 token 信息。"""
+    from src import plugin_install as pi
+
+    project_root = _make_project(tmp_path)
+    game_dir = _make_game_dir(tmp_path)
+    _make_local_dist(project_root)
+
+    result = pi.install_plugin(cfg=_make_cfg(project_root, game_dir))
+    assert result["ok"] is True, result
+    token_path = game_dir / "mods" / REAL_GAME_VERSION / pi.BRIDGE_TOKEN_FILE_NAME
+    assert token_path.is_file()
+    token = pi.read_bridge_token(token_path)
+    assert re.fullmatch(r"[0-9a-f]{32}", token)
+    assert result["token_path"] == str(token_path)
+    assert result["token_present"] is True
+    assert result["token_created"] is True
+    assert "token" in result["message"]
+
+
+def test_reinstall_keeps_existing_token(tmp_path):
+    """重复安装沿用同一 token（否则游戏里正在跑的插件下一局就被拒）。"""
+    from src import plugin_install as pi
+
+    project_root = _make_project(tmp_path)
+    game_dir = _make_game_dir(tmp_path)
+    _make_local_dist(project_root)
+    cfg = _make_cfg(project_root, game_dir)
+
+    first = pi.install_plugin(cfg=cfg)
+    token_path = game_dir / "mods" / REAL_GAME_VERSION / pi.BRIDGE_TOKEN_FILE_NAME
+    token = pi.read_bridge_token(token_path)
+    second = pi.install_plugin(cfg=cfg)
+    assert second["ok"] is True
+    assert pi.read_bridge_token(token_path) == token
+    assert first["token_path"] == second["token_path"]
+    assert "沿用" in second["message"]
+
+
+def test_reinstall_regenerates_missing_token_when_wotmod_exists(tmp_path):
+    """wotmod 已存在（走幂等提前返回）但 token 文件丢了 ⇒ 仍必须补写 token。
+
+    弄红：把 ``ensure_bridge_token`` 挪到幂等 return 之后 ⇒ 本条必红（token 不会重建）。
+    """
+    from src import plugin_install as pi
+
+    project_root = _make_project(tmp_path)
+    game_dir = _make_game_dir(tmp_path)
+    _make_local_dist(project_root)
+    cfg = _make_cfg(project_root, game_dir)
+
+    assert pi.install_plugin(cfg=cfg)["ok"] is True
+    token_path = game_dir / "mods" / REAL_GAME_VERSION / pi.BRIDGE_TOKEN_FILE_NAME
+    old_token = pi.read_bridge_token(token_path)
+    token_path.unlink()
+
+    again = pi.install_plugin(cfg=cfg)
+    assert again["ok"] is True
+    assert "已安装" in again["message"], "wotmod 内容一致仍应走幂等分支"
+    assert token_path.is_file(), "token 缺失时必须补写，不能因为 wotmod 已存在就跳过"
+    assert pi.read_bridge_token(token_path) != old_token or old_token == ""
+
+
+def test_resolve_bridge_token_reads_installed_token(tmp_path):
+    """监听服务用 ``resolve_bridge_token`` 拿到插件同款 token；只读、不生成。"""
+    from src import plugin_install as pi
+
+    project_root = _make_project(tmp_path)
+    game_dir = _make_game_dir(tmp_path)
+    _make_local_dist(project_root)
+    cfg = _make_cfg(project_root, game_dir)
+
+    assert pi.resolve_bridge_token(cfg) == "", "未安装时不应凭空生成 token"
+    assert not (game_dir / "mods" / REAL_GAME_VERSION / pi.BRIDGE_TOKEN_FILE_NAME).exists()
+
+    pi.install_plugin(cfg=cfg)
+    token = pi.read_bridge_token(
+        game_dir / "mods" / REAL_GAME_VERSION / pi.BRIDGE_TOKEN_FILE_NAME)
+    assert pi.resolve_bridge_token(cfg) == token
+    # 只读语义：再调一次不会改文件内容
+    assert pi.resolve_bridge_token(cfg) == token
+
+
+def test_state_reports_token_presence(tmp_path):
+    """安装状态里带 token 有无（界面据此提示「无鉴权模式」），但绝不暴露 token 值。"""
+    from src import plugin_install as pi
+
+    project_root = _make_project(tmp_path)
+    game_dir = _make_game_dir(tmp_path)
+    _make_local_dist(project_root)
+    cfg = _make_cfg(project_root, game_dir)
+
+    before = pi.detect_plugin_state(cfg=cfg)
+    assert before.token_present is False
+    assert before.token_path.endswith(pi.BRIDGE_TOKEN_FILE_NAME)
+
+    pi.install_plugin(cfg=cfg)
+    after = pi.detect_plugin_state(cfg=cfg)
+    assert after.token_present is True
+    token = pi.read_bridge_token(after.token_path)
+    assert token and token not in json.dumps(after.to_dict(), ensure_ascii=False)

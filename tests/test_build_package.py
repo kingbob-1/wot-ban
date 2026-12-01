@@ -19,6 +19,9 @@
 - 插件发行目录缺 wotmod / 缺 index.json / 索引与文件 sha256 不一致时，检查与组装必须报
   ``BuildError``（不静默生成残缺包）；打包后自检 ``collect_plugin_dist_problems`` 复核；
 - 组装后的自检能发现本地 QA 脚本误入包；
+- 名单归档（首启免下载）：组装时把归档复制进 ``<包根>/data/archive/``（与
+  ``Config.archive_dir`` 默认值一致）、清单里的本机绝对路径必须脱敏、缺期/超体积/缺目录
+  一律 ``BuildError``（不静默打残档进发行包）；
 - 生成的便携版 ``run.bat`` 指向 ``%PROJECT_DIR%src\\main.py``。
 
 禁止真实下载/打包：本测试只 import ``scripts/build_portable.py`` 的常量与函数，
@@ -49,6 +52,13 @@ FAKE_PLUGIN_DOC_RELATIVE = "plugin/docs/安装说明-插件.md"
 FAKE_PLUGIN_DIST_RELATIVE = "plugin_dist"
 FAKE_PLUGIN_DIST_README = "plugin_dist/README.md"
 FAKE_PLUGIN_DIST_INDEX = "plugin_dist/index.json"
+# 名单归档（首启免下载）：随包落在 <包根>/data/archive/，由 Config.archive_dir 默认值命中。
+# 假项目只造小样本（2 期 CSV + 1 期 xlsx + 1 份 wgid），真实基线用降级 requirements 覆盖。
+FAKE_BAN_ARCHIVE_RELATIVE = "data/archive"
+FAKE_BAN_ARCHIVE_REQUIREMENTS = {"csv": 2, "xlsx": 1, "wgid": 1, "csv_lines": 2}
+FAKE_CSV_DAYS = ("2026-11-01", "2026-11-02")
+FAKE_XLSX_DAY = "2020-08-14"
+FAKE_WGID_DAY = "2026-11-01"
 
 
 def load_build_portable():
@@ -102,14 +112,46 @@ def _make_fake_project(root: Path, with_shots: bool = True) -> None:
     (root / "LICENSE").write_text("MIT License\n", encoding="utf-8")
     (root / "README.md").write_text("# readme\n\n![界面示意图](docs/images/v1.0-main.jpg)\n",
                                    encoding="utf-8")
-    (root / "坦克世界封号查询.exe").write_bytes(b"MZ fake launcher")
+    (root / "坦克世界国服案底簿.exe").write_bytes(b"MZ fake launcher")
     (root / "assets").mkdir()
     (root / "assets" / "app.ico").write_bytes(b"ico fake")
     # 插件随包资产（T2/R4 硬校验）：发行源 = plugin_dist/（wotmod + index.json + README.md）；
     # plugin/dist 故意不建 —— 干净克隆没有本地插件构建产物，构建脚本不得要求它存在。
     _make_fake_plugin_dist(root)
+    _make_fake_ban_archive(root)
     (root / "plugin" / "docs").mkdir(parents=True)
     (root / FAKE_PLUGIN_DOC_RELATIVE).write_text("# 插件安装说明\n", encoding="utf-8")
+
+
+def _make_fake_ban_archive(root: Path) -> None:
+    """造最小名单归档（csv / xlsx / wgid 三类 + 含本机绝对路径的清单，用于验证脱敏）。"""
+    archive = root / FAKE_BAN_ARCHIVE_RELATIVE
+    (archive / "csv").mkdir(parents=True)
+    (archive / "xlsx").mkdir()
+    (archive / "wgid").mkdir()
+    for day in FAKE_CSV_DAYS:
+        (archive / "csv" / ("%s.csv" % day)).write_text("昵称,原因,时长\n", encoding="utf-8")
+    (archive / "xlsx" / ("%s.xlsx" % FAKE_XLSX_DAY)).write_bytes(b"PK fake xlsx")
+    (archive / "wgid" / ("%s.json" % FAKE_WGID_DAY)).write_text(
+        json.dumps({"date": FAKE_WGID_DAY, "items": []}), encoding="utf-8")
+    (archive / "csv" / "_manifest.jsonl").write_text(
+        json.dumps({
+            "date": FAKE_CSV_DAYS[0],
+            "fetched_at": "2026-11-18T10:35:38+08:00",
+            "path": str(archive / "csv" / ("%s.csv" % FAKE_CSV_DAYS[0])),
+            "bytes": 42,
+            "csv_data_lines": 1,
+        }, ensure_ascii=False) + "\n",
+        encoding="utf-8")
+    (archive / "xlsx" / "_manifest.jsonl").write_text(
+        json.dumps({
+            "batch_day": FAKE_XLSX_DAY,
+            "announcement_url": "https://example.invalid/ann",
+            "announcement_title": "使用违规插件账号首批封停公告",
+            "xlsx_file": str(archive / "xlsx" / ("%s.xlsx" % FAKE_XLSX_DAY)),
+            "files": [{"file": str(archive / "xlsx" / ("%s.xlsx" % FAKE_XLSX_DAY))}],
+        }, ensure_ascii=False) + "\n",
+        encoding="utf-8")
 
 
 def test_required_files_include_src_main():
@@ -160,11 +202,13 @@ def test_environment_check_passes_without_local_screenshots(tmp_path):
     assert not (root / "plugin" / "dist").exists(), "夹具不应造 plugin/dist（验证构建不依赖它）"
     cfg = module.BuildConfig(project_root=root)
     cfg.resolve_paths()
-    problems = module.check_environment(cfg)
+    problems = module.check_environment(cfg, requirements=FAKE_BAN_ARCHIVE_REQUIREMENTS)
     missing = [item for item in problems if item.startswith("缺少必需文件")]
     assert missing == [], "干净克隆仍缺必需文件：%s" % missing
     plugin_problems = [item for item in problems if "插件" in item]
     assert plugin_problems == [], "干净克隆不应缺插件随包资源（plugin_dist）：%s" % plugin_problems
+    archive_problems = [item for item in problems if "名单归档" in item]
+    assert archive_problems == [], "干净克隆不应缺名单归档：%s" % archive_problems
 
 
 def test_stage_copy_ships_readme_image_only(tmp_path):
@@ -228,7 +272,7 @@ def test_check_environment_reports_missing_plugin_resources(tmp_path):
     shutil.rmtree(root / "plugin")       # 插件安装说明也缺失
     cfg = module.BuildConfig(project_root=root)
     cfg.resolve_paths()
-    problems = module.check_environment(cfg)
+    problems = module.check_environment(cfg, requirements=FAKE_BAN_ARCHIVE_REQUIREMENTS)
     text = "\n".join(problems)
     assert "缺少对局中插件发行目录" in text, problems
     assert "缺少插件安装说明" in text, problems
@@ -242,7 +286,7 @@ def test_check_environment_reports_plugin_index_mismatch(tmp_path):
     (root / FAKE_WOTMOD_RELATIVE).write_bytes(b"FAKE wotmod bytes")  # 同长度、不同内容
     cfg = module.BuildConfig(project_root=root)
     cfg.resolve_paths()
-    problems = module.check_environment(cfg)
+    problems = module.check_environment(cfg, requirements=FAKE_BAN_ARCHIVE_REQUIREMENTS)
     text = "\n".join(problems)
     assert "sha256" in text, problems
     stage = tmp_path / "stage"
@@ -372,3 +416,94 @@ def test_portable_run_bat_points_to_src_main():
     text = "\r\n".join(module.portable_run_bat_lines())
     assert "%PROJECT_DIR%src\\main.py" in text, "便携版 run.bat 未指向 src\\main.py"
     text.encode("ascii")  # 非 ASCII 会抛 UnicodeEncodeError
+
+
+# ------------------------------------------------------------ 名单归档（首启免下载）
+def test_ban_archive_target_matches_config_default():
+    """包内归档目标必须等于 Config.archive_dir 的默认值（否则首启仍会去联网抓取）。"""
+    module = load_build_portable()
+    assert module.BAN_ARCHIVE_DIR_NAME == Path("data") / "archive", module.BAN_ARCHIVE_DIR_NAME
+    if str(PROJECT_ROOT) not in sys.path:
+        sys.path.insert(0, str(PROJECT_ROOT))
+    from src.config import Config  # noqa: E402 - 与其它测试同口径
+
+    cfg = Config()
+    assert Path(cfg.archive_dir) == Path(cfg.project_root) / module.BAN_ARCHIVE_DIR_NAME, (
+        "Config.archive_dir 默认值 %s 与包内归档目标 %s 不一致"
+        % (cfg.archive_dir, module.BAN_ARCHIVE_DIR_NAME)
+    )
+
+
+def test_copy_ban_archive_copies_and_sanitizes(tmp_path):
+    """归档复制进 <包根>/data/archive/，清单里的本机绝对路径必须脱敏，非数据文件不随包。"""
+    module = load_build_portable()
+    root = tmp_path / "proj_archive_ok"
+    _make_fake_project(root, with_shots=False)
+    cfg = module.BuildConfig(project_root=root)
+    cfg.resolve_paths()
+    stage = tmp_path / "stage"
+    stats = module.copy_ban_archive(cfg, stage, requirements=FAKE_BAN_ARCHIVE_REQUIREMENTS)
+    assert stats["copied"] == {"csv": 2, "xlsx": 1, "wgid": 1}, stats
+    archive = stage / FAKE_BAN_ARCHIVE_RELATIVE
+    assert (archive / "csv" / "2026-11-01.csv").is_file()
+    assert (archive / "csv" / "2026-11-02.csv").is_file()
+    assert (archive / "xlsx" / "2020-08-14.xlsx").is_file()
+    assert (archive / "wgid" / "2026-11-01.json").is_file()
+    for manifest in archive.rglob("_manifest.jsonl"):
+        text = manifest.read_text(encoding="utf-8")
+        assert str(root) not in text, "包内清单泄露本机绝对路径：%s" % manifest
+        assert "G:/" not in text and "G:\\\\" not in text, "包内清单含盘符路径：%s" % manifest
+    csv_entry = json.loads((archive / "csv" / "_manifest.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert csv_entry["path"] == "csv/2026-11-01.csv", csv_entry
+    xlsx_entry = json.loads((archive / "xlsx" / "_manifest.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert xlsx_entry["xlsx_file"] == "xlsx/2020-08-14.xlsx", xlsx_entry
+    # 调研脚本 / 日志 / 诊断产物不得随包（只带官方数据本身）
+    assert not list(archive.glob("*.py"))
+    assert not list(archive.glob("*.log"))
+    assert not (archive / "_diagnostics").exists()
+
+
+def test_copy_ban_archive_missing_raises(tmp_path):
+    """归档目录缺失：环境检查要报出，组装必须 BuildError（不得静默出无归档包）。"""
+    module = load_build_portable()
+    root = tmp_path / "proj_without_archive"
+    _make_fake_project(root, with_shots=False)
+    shutil.rmtree(root / FAKE_BAN_ARCHIVE_RELATIVE)
+    cfg = module.BuildConfig(project_root=root)
+    cfg.resolve_paths()
+    assert module.resolve_ban_archive(cfg) is None
+    problems = module.check_environment(cfg, requirements=FAKE_BAN_ARCHIVE_REQUIREMENTS)
+    assert any("名单归档" in item for item in problems), problems
+    with pytest.raises(module.BuildError) as info:
+        module.copy_ban_archive(cfg, tmp_path / "stage", requirements=FAKE_BAN_ARCHIVE_REQUIREMENTS)
+    assert "名单归档" in str(info.value)
+
+
+def test_check_ban_archive_reports_short_periods_and_oversize(tmp_path, monkeypatch):
+    """缺期 / 条目不足 / 超体积都要报问题（宁可构建失败，也不打残档进发行包）。"""
+    module = load_build_portable()
+    root = tmp_path / "proj_archive_short"
+    _make_fake_project(root, with_shots=False)
+    source = root / FAKE_BAN_ARCHIVE_RELATIVE
+    problems = module.check_ban_archive(source)  # 走真实基线 96 / 18 / 255000
+    text = "；".join(problems)
+    assert "名单归档缺期" in text, problems
+    assert "条目不足" in text, problems
+    monkeypatch.setattr(module, "BAN_ARCHIVE_SIZE_LIMIT", 1)
+    problems = module.check_ban_archive(source, requirements=FAKE_BAN_ARCHIVE_REQUIREMENTS)
+    assert any("体积" in item for item in problems), problems
+
+
+def test_ban_archive_filename_convention(tmp_path):
+    """批次文件名必须是 YYYY-MM-DD（防止把临时文件/备份副本误打进包）。"""
+    module = load_build_portable()
+    root = tmp_path / "proj_archive_badname"
+    _make_fake_project(root, with_shots=False)
+    source = root / FAKE_BAN_ARCHIVE_RELATIVE
+    (source / "csv" / "2026-11-03.csv.bak").write_text("x\n", encoding="utf-8")
+    problems = module.check_ban_archive(source, requirements=FAKE_BAN_ARCHIVE_REQUIREMENTS)
+    # 备份副本后缀不是 .csv，不会被 glob 到；换成非法命名的 .csv 再验一次
+    assert not any("不合规" in item for item in problems), problems
+    (source / "csv" / "临时副本.csv").write_text("x\n", encoding="utf-8")
+    problems = module.check_ban_archive(source, requirements=FAKE_BAN_ARCHIVE_REQUIREMENTS)
+    assert any("文件名不合规" in item for item in problems), problems
