@@ -49,6 +49,8 @@ docs/shots/
 !docs/images/
 !docs/images/*.jpg
 !docs/images/*.png
+# 旧版 README 首图：本地归档保留、不随仓库上传（用户 2026-12-02 定）
+docs/images/v1.0-main.jpg
 
 # 仅用于出图/QA 的开发脚本：本地保留、不入库（不属于产品运行链）
 src/ui/screenshot.py
@@ -79,3 +81,6 @@ plugin/dist/*
 !plugin/dist/build_manifest.json
 # 本机配置备份（改动前的手工留档，不入库）
 config.local.json.bak-*
+
+# 临时/审计产物（2026-12-02 起：团队任务中间产物，本地保留、不入库）
+temp/

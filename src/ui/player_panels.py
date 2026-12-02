@@ -154,7 +154,8 @@ CLAN_REFRESH_LOADING_TEXT = "刷新中…"
 # T6 结果状态里带「军团成员数据」的三种（其余状态只展示失败 / 空态原因）。
 CLAN_DATA_STATUSES = ("ok", "cached", "stale")
 CLAN_HIT_COLUMNS = ("昵称", "角色", "封禁次数", "永久", "最近日期", "匹配方式")
-CLAN_HIT_TABLE_WIDTHS = [76, 50, 44, 32, 88, 64]
+# 2026-12-02（T7）：合计 354 → 322（末列拉伸），明细栏最窄（430）时命中成员表不出现横向滚动条。
+CLAN_HIT_TABLE_WIDTHS = [76, 44, 40, 30, 76, 56]
 CLAN_MATCH_TYPE_LABELS = {
     models.MATCH_TYPE_ID: "ID 精确",
     models.MATCH_TYPE_NICKNAME: "昵称匹配",
@@ -824,10 +825,12 @@ class PlayerStatsCard(QFrame):
         layout.setSpacing(8)
         title_row = QHBoxLayout()
         title_row.setSpacing(6)
-        # 标题单行（口径细节放 tooltip），给右上角「刷新」按钮留出稳定位置。
+        # 标题单行（口径细节放 tooltip），给右上角「刷新」按钮留出稳定位置；
+        # 2026-12-02（T7）：允许换行——宽窗口下仍是一行，只有明细栏被拖到最窄时才折行，
+        # 不再把卡片最小宽度顶到 395px（超过最小窗口下明细栏的内容宽度）。
         player_title = QLabel("综合战绩（偶游盒子 · 近 1500 场）")
         player_title.setObjectName("SectionTitle")
-        player_title.setWordWrap(False)
+        player_title.setWordWrap(True)
         player_title.setToolTip("数据口径：%s。盒子 index 为近 1500 场标准局统计，非官方数据。" % PLAYER_STATS_SCOPE)
         self.player_title = player_title
         # 第二轮反馈：合并为单个「刷新」按钮，放标题行右上角（不再单独一行）。
@@ -1064,6 +1067,8 @@ class PlayerPanelsView(QWidget, PlayerPanelsHostMixin):
         scroll = QScrollArea(self)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
+        # 2026-12-02（T7）：与录像回放页右侧明细同一口径——只纵向滚动，绝不横向滚动。
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         outer.addWidget(scroll)
         self.scroll_area = scroll
         content = QWidget()

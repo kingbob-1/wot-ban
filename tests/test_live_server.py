@@ -54,10 +54,22 @@ def battle_payload(**overrides):
     return payload
 
 
+# 测试卫生（2026-12-01 修）：默认 token provider 会去读**真实游戏目录**里的
+# `mods\<版本>\wotban_bridge.token`。本机装过插件后，这个文件就存在了 ⇒「服务端没有 token」
+# 这类用例会因为机器状态而红（实测 22:59 插件装好、之后 test_server_without_token_marks_no_auth_on_v2
+# 开始失败）。凡是要验证「无 token」的用例，一律注入确定的空 provider，不读机器上的游戏目录。
+def _no_token_provider():
+    return ""
+
+
 @pytest.fixture()
 def server():
     events = []
-    instance = LiveBattleServer(port=free_port(), on_message=lambda kind, payload: events.append((kind, payload)))
+    instance = LiveBattleServer(
+        port=free_port(),
+        token_provider=_no_token_provider,
+        on_message=lambda kind, payload: events.append((kind, payload)),
+    )
     ok, message = instance.start()
     assert ok, message
     instance.events = events

@@ -1,6 +1,7 @@
 # 原型 mod：wotban_bridge
 
 > Phase 0 原型（**v0.1.1，已由用户真机一局验证加载/名册/结束链路**；v0.1.1 按真机数据校准 tank/匿名/日志）。
+> **版本现状（2026-12-02）**：`meta.xml` 已是 **1.0.0**（2026-12-01 构建，含 token 鉴权 / 协议 v2）；2.4.2.1 下只需重打包、代码零改动（pyc 仍为 CPython 2.7，与游戏 2.4.2.1 运行时 2.7.18 一致）。**1.0.0 尚未在真机加载过**（历史真机记录是 0.1.1）。面向用户的安装与真机确认步骤见 [`../../docs/安装说明-插件.md`](../../docs/安装说明-插件.md)。
 > 只做一件事：**战斗开始时把本局名册通过 127.0.0.1 TCP 发给本机桥接服务**，
 > 并在战斗结束/退出时发结束事件。不实现任何战斗操作、不读内存、不注入 DLL、不发外网。
 
@@ -41,27 +42,28 @@ bat\build_mod.bat
 
 ## 安装（用户手动；本仓库不写游戏目录）
 
-目标版本以 `F:\World_of_Tanks_CN\version.xml` 当前版本目录为准（本机 2.4.2.0）。
+目标版本以 `<游戏目录>\mods\` 下**实际存在的版本目录**为准（`version.xml` 只兜底；本机 2026-12-02 为 **2.4.2.1**，之前是 2.4.2.0）。
+**普通用户推荐用工具「安装插件」一键安装**（见 `../../docs/安装说明-插件.md`）；以下是源码仓库内的手动方式。
 
 **方式 A（推荐）：.wotmod**
 
 1. 完全退出游戏；
-2. 把 `dist\wotban_bridge_0.1.1_2.4.2.0.wotmod` 复制到
-   `F:\World_of_Tanks_CN\mods\2.4.2.0\`（如存在旧版 `wotban_bridge_0.1.0_2.4.2.0.wotmod` 请删除，避免双版本共存）；
-3. 启动本机桥接（`bat\run_bridge.bat`）后再进游戏。
+2. 把 `dist\wotban_bridge_1.0.0_2.4.2.0.wotmod` 复制到
+   `<游戏目录>\mods\<当前游戏版本>\`（例：`F:\World_of_Tanks_CN\mods\2.4.2.1\`；本包里只带 2.4.2.0 那份，**同一份字节可直接用**，要让工具认出版本就把文件名改成 `wotban_bridge_1.0.0_2.4.2.1.wotmod`；如存在旧版 `wotban_bridge_*.wotmod` 建议只留一个，避免双版本共存）；
+3. 启动本机桥接（`bat\run_bridge.bat`）后再进游戏（用 wot-ban 工具时不需要这一步，工具自带监听）。
 
 **方式 B（调试）：res_mods 目录**
 
-把 `dist\res_mods_0.1.1_2.4.2.0.zip` 解压到游戏根目录，得到
-`res_mods\2.4.2.0\scripts\client\gui\mods\mod_wotban_bridge.pyc` 与
-`res_mods\2.4.2.0\scripts\client\wotban_bridge\*.pyc`。
+把 `dist\res_mods_1.0.0_2.4.2.0.zip` 解压到游戏根目录，得到
+`res_mods\<当前游戏版本>\scripts\client\gui\mods\mod_wotban_bridge.pyc` 与
+`res_mods\<当前游戏版本>\scripts\client\wotban_bridge\*.pyc`（包内目录名是 2.4.2.0，换版本时改目录名或用构建脚本按新版本重出）。
 
 ## 卸载 / 回滚
 
 1. 退出游戏；
-2. 删除 `mods\2.4.2.0\wotban_bridge_0.1.1_2.4.2.0.wotmod`（方式 A）或
-   删除 `res_mods\2.4.2.0\scripts\client\gui\mods\mod_wotban_bridge.pyc` 与
-   `res_mods\2.4.2.0\scripts\client\wotban_bridge\`（方式 B）；
+2. 删除 `<游戏目录>\mods\<版本>\wotban_bridge_*.wotmod`（方式 A）或
+   删除 `<游戏目录>\res_mods\<版本>\scripts\client\gui\mods\mod_wotban_bridge.pyc` 与
+   `<游戏目录>\res_mods\<版本>\scripts\client\wotban_bridge\`（方式 B）；
 3. 无需改 `paths.xml`，无注册表写入；下次启动游戏即不再加载。
 
 > 客户端 mod 加载器对旧式文件有 `.pyc_dis` 禁用约定（本机 `res_mods\...\CameraNode.pyc_dis` 实证），
@@ -69,7 +71,7 @@ bat\build_mod.bat
 
 ## 日志与首局校准（真机 2026-11-27 校正）
 
-⚠️ **客户端脚本日志位置 = 游戏根目录 `game.log`**（当前客户端 2.4.2.0 #1005 实测）；
+⚠️ **客户端脚本日志位置 = 游戏根目录 `game.log`**（当前客户端 2.4.2.1 #1013 实测；2026-11-27 的 `2.4.2.0 #1005` 同样是这里）；
 `python.log` 已停更于 2026-09-02，**不要再找它**。本 mod 输出全部带 `[wotban_bridge]` 前缀，便于检索：
 
 ```bat
@@ -122,9 +124,9 @@ findstr /C:"[wotban_bridge]" F:\World_of_Tanks_CN\game.log > %USERPROFILE%\Deskt
 
 ## 兼容性与版本适配
 
-- 目标客户端：国服 `2.4.2.0`（`python27.dll` 2.7.18 / pyc magic `03f30d0a`）；0.1.1 已由真机一局验证可加载、可发送名册。
+- 目标客户端：国服 **`2.4.2.0` / `2.4.2.1`**（`python27.dll` 2.7.18 / pyc magic `03f30d0a`；2.4.2.1 实测运行时仍是 Python 2.7.18、`gui/mods` 加载器形态未变，见仓库根 `docs/迭代-2026-12-02-2.4.2.1插件安装验证.md`）；**真机一局验证记录出自 0.1.1**，1.0.0 待补一次真机（步骤见 [`../../docs/安装说明-插件.md`](../../docs/安装说明-插件.md) §二）。
 - 游戏每次更新（含小版本）会切换到 `mods\<新版本>\`，旧目录失效：
-  1. 用同一份源码按新版本目录名重新构建（`bat\build_mod.bat --game-version <新版本>`）；
+  1. 用同一份源码按新版本目录名重新构建（`bat\build_mod.bat --game-version <新版本>`）；**若包内 pyc 与游戏运行时 Python 版本一致，工具侧也支持「兼容复制」**（把旧包改名进新目录，2026-12-02 起）；
   2. 真机进一局，看 `game.log` 是否仍有 `[wotban_bridge]` 与 SPECIMEN v2 的 `tank_readable/identity_guess`；
   3. 若客户端 Python 版本变化（pyc magic 改变），需同步更换编译用 Python 版本。
 - 实现刻意只依赖稳定 API：`BigWorld.player()` / `arena.vehicles` / `BigWorld.callback` / `cancelCallback`，

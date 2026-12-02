@@ -3,9 +3,11 @@
 
 覆盖：
 - 便携包必需文件清单包含 ``src/main.py``（不再是根 ``main.py``）与 ``docs/images/``
-  （README 首图目录；缺失会导致包内 README 首图断链）；
+  （README 配图目录；缺失会导致包内 README 配图断链）；
 - 必需文件清单不含本地 gitignored 的 ``docs/shots/`` 截图目录（干净克隆也能构建）；
-- 便携包组装不复制任何界面截图，仅允许仓库内 1 张打码 README 首图（``docs/images/``）；
+- 便携包组装不复制任何界面截图，仅允许 ``docs/images/`` 下的 README 配图；
+  判据 = **README 里引用的每张 ``docs/images/*`` 图片都真实存在且随包复制**
+  （不写死具体图片名 —— 2026-12-02 README 改版为 5 张图后，写死首图的旧断言误报）；
 - 复制 src 源码树时排除本地 QA 脚本、Python 缓存/编译产物（``__pycache__`` /
   ``*.pyc`` / ``*.pyo``）与 ``.pytest_cache``；
 - 自检运行产生的源码缓存必须在压缩前清理（``purge_source_caches`` /
@@ -32,6 +34,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import re
 import shutil
 import sys
 import zipfile
@@ -43,7 +46,9 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 BUILD_SCRIPT = PROJECT_ROOT / "scripts" / "build_portable.py"
 MODULE_NAME = "wot_ban_build_portable"
 IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif")
-README_IMAGE_RELATIVE = "docs/images/v1.0-main.jpg"
+# README 里通过 markdown 图片语法引用的 docs/images 图片（**不写死某一张**：
+# 2026-12-02 README 改版后是 5 张图，写死首图会把正常改版当成失败）。
+README_IMAGE_REF_RE = re.compile(r"!\[[^\]]*\]\((docs/images/[^)\s]+)\)")
 # T2/R4 插件随包资产（硬校验）：plugin_dist/ 是发行源，含 index.json + README.md + wotmod；
 # plugin/dist 只是本地构建产物，干净克隆不得要求它存在。
 FAKE_WOTMOD_NAME = "wotban_bridge_0.1.1_2.4.2.0.wotmod"
@@ -72,6 +77,24 @@ def load_build_portable():
     sys.modules[MODULE_NAME] = module
     spec.loader.exec_module(module)
     return module
+
+
+def readme_image_refs(project_root: Path = PROJECT_ROOT) -> list:
+    """README 里引用的 ``docs/images/*`` 图片相对路径（按出现顺序去重）。
+
+    ⛔ 不写死具体图片名：README 改版（1 张 → 5 张、换格式）不应让构建回归测试变红，
+    真正的判据是「引用的图都真实存在、且都能随包复制」。
+    """
+    readme = Path(project_root) / "README.md"
+    if not readme.is_file():
+        return []
+    text = readme.read_text(encoding="utf-8")
+    refs: list = []
+    for match in README_IMAGE_REF_RE.finditer(text):
+        ref = match.group(1)
+        if ref not in refs:
+            refs.append(ref)
+    return refs
 
 
 def _make_fake_plugin_dist(root: Path, payload: bytes = b"fake wotmod bytes") -> Path:
@@ -167,7 +190,7 @@ def test_required_files_include_src_main():
 
 
 def test_required_files_include_readme_image_dir():
-    """必需文件清单包含 docs/images（README 首图目录），且 README 相对链接目标真实存在。"""
+    """必需文件清单包含 docs/images（README 配图目录），且 README 引用的图都真实存在。"""
     module = load_build_portable()
     cfg = module.BuildConfig(project_root=PROJECT_ROOT)
     cfg.resolve_paths()
@@ -176,9 +199,13 @@ def test_required_files_include_readme_image_dir():
     assert image_labels, "必需文件清单缺少 docs/images：%s" % sorted(files)
     for label in image_labels:
         assert Path(files[label]).exists(), "%s 不存在：%s" % (label, files[label])
-    readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
-    assert README_IMAGE_RELATIVE in readme, "README 未引用首图：%s" % README_IMAGE_RELATIVE
-    assert (PROJECT_ROOT / README_IMAGE_RELATIVE).is_file(), "README 首图文件不存在"
+    refs = readme_image_refs()
+    assert refs, "README 未引用 docs/images/ 下的任何图片"
+    images_dir = (PROJECT_ROOT / "docs" / "images").resolve()
+    for ref in refs:
+        target = (PROJECT_ROOT / ref).resolve()
+        assert target.is_file(), "README 引用的图片不存在：%s" % ref
+        assert images_dir in target.parents, "README 图片不在 docs/images/ 下：%s" % ref
 
 
 def test_required_files_exclude_local_screenshots():
@@ -212,7 +239,7 @@ def test_environment_check_passes_without_local_screenshots(tmp_path):
 
 
 def test_stage_copy_ships_readme_image_only(tmp_path):
-    """组装便携包时复制 docs/images/（README 首图可用），但不含任何 docs/shots 截图。"""
+    """组装便携包时复制 docs/images/（README 配图可用），但不含任何 docs/shots 截图。"""
     module = load_build_portable()
     root = tmp_path / "fake_project"
     _make_fake_project(root, with_shots=True)
@@ -223,7 +250,8 @@ def test_stage_copy_ships_readme_image_only(tmp_path):
 
     assert (stage / "src" / "main.py").is_file(), "src 树未复制"
     assert (stage / "docs" / "使用说明.md").is_file(), "使用说明未复制"
-    assert (stage / README_IMAGE_RELATIVE).is_file(), "README 首图未随包复制"
+    for ref in readme_image_refs(root):
+        assert (stage / ref).is_file(), "README 引用的图片未随包复制：%s" % ref
     assert (stage / "README.md").is_file(), "README 未复制"
     # T2/R4 插件随包资产：包内 plugin_dist/ 含 wotmod + index.json + README.md；
     # 兼容旧路径 plugin/dist/ 也有一份 wotmod；安装说明同时复制到 plugin/ 与 docs/。

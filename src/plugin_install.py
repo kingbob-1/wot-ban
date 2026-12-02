@@ -89,6 +89,7 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from dataclasses import asdict, dataclass, replace
 from datetime import date
 from pathlib import Path
@@ -125,6 +126,19 @@ REASON_NO_VERSION = "no_version"
 REASON_NOT_INSTALLED = "not_installed"
 REASON_MISMATCH = "mismatch"
 REASON_ERROR = "error"
+# 2026-12-02（游戏 2.4.2.0 -> 2.4.2.1）：当前版本目录没有插件、但旧版本目录里装过 ⇒
+# 不是「没装」而是「游戏更新了，插件要重装」。界面据此显示「请安装新版本插件」。
+REASON_VERSION_UPDATED = "version_updated"
+# 2026-12-02（P1-1）：wotmod 已装但回环鉴权 token 缺失 ⇒ 必须保留可点的「安装插件」
+# 补装入口（补装动作会写 token），不能报「已安装、无需重复安装」把按钮藏掉。
+REASON_TOKEN_MISSING = "token_missing"
+
+# 兼容判据（用户 2026-12-02 定稿）：包内 pyc magic 必须与游戏运行时一致。
+# 当前游戏运行时 = win64\python27.dll 存在 ⇒ CPython 2.7 的 pyc magic ``03 f3 0d 0a``。
+PYC_MAGIC_PY27 = b"\x03\xf3\r\n"
+GAME_RUNTIME_PYTHON27_DLL = Path("win64") / "python27.dll"
+# P1-1 文案（用户 2026-12-02 定稿，界面按原样展示）。
+TOKEN_MISSING_MESSAGE = "插件已安装但鉴权 token 缺失，点「安装插件」补装一次"
 
 # 游戏版本结论来源（detect_game_version_detail 的 source 字段）
 VERSION_SOURCE_MODS_DIR = "mods_dir"        # mods/ 下实际存在的版本目录（权威）
@@ -467,6 +481,163 @@ def _filename_game_version(name: str) -> str:
     return parsed[1] if parsed else ""
 
 
+def compatible_target_name(package_name: str, game_version: str) -> str:
+    """兼容复制的目标文件名：``wotban_bridge_<插件版本>_<当前游戏版本>.wotmod``。
+
+    插件版本取自源包文件名；源包名不合法返回 ``""``（调用方必须拒绝安装）。
+    """
+    parsed = parse_wotmod_filename(package_name)
+    version = str(game_version or "").strip()
+    if parsed is None or not _MODS_VERSION_NAME_RE.match(version):
+        return ""
+    return "%s%s_%s%s" % (PLUGIN_FILE_PREFIX, parsed[0], version, PLUGIN_FILE_SUFFIX)
+
+
+# ============================================================ 兼容判据（2026-12-02）
+# 背景：游戏小版本升级（2.4.2.0 -> 2.4.2.1）时客户端只加载 ``mods/<新版本>/``；
+# 而插件包文件名里的游戏版本只是桌面端发行约定，客户端不读它。T2 实测 2.4.2.1 的
+# Python 运行时仍是 2.7.18、pyc magic 与 2.4.2.0 包完全一致 ⇒ 旧包「复制 + 改名」即可用。
+# 但**绝不硬装**：复制前必须过下面的兼容判据，过不了就拒绝并提示等待适配。
+def _wotmod_pyc_magics(path: Any) -> tuple:
+    """读 ``.wotmod``（zip）里全部 ``.pyc`` 条目的前 4 字节 magic（去重排序）。
+
+    不是合法 zip / 没有 pyc / 读取失败一律返回 ``()``（由调用方判为不兼容）。
+    """
+    target = _safe_path(path)
+    if target is None or not _is_file(target):
+        return ()
+    try:
+        with zipfile.ZipFile(str(target)) as archive:
+            magics = []
+            for info in archive.infolist():
+                if not info.filename.lower().endswith(".pyc"):
+                    continue
+                with archive.open(info) as handle:
+                    head = handle.read(4)
+                if len(head) == 4:
+                    magics.append(head)
+    except (OSError, zipfile.BadZipFile, RuntimeError, ValueError, EOFError):
+        return ()
+    return tuple(sorted(set(magics)))
+
+
+def game_runtime_pyc_magic(game_dir: Any) -> bytes:
+    """当前游戏运行时的 pyc magic；确认不了返回 ``b""``（调用方必须拒绝兼容复制）。
+
+    判据（用户 2026-12-02 定稿）：``<游戏目录>/win64/python27.dll`` 存在 ⇒
+    CPython 2.7 运行时 ⇒ 期望 magic ``03 f3 0d 0a``。DLL 不存在（或目录不可读）⇒ 不认。
+    """
+    root = _safe_path(game_dir)
+    if root is None or not _is_dir(root):
+        return b""
+    if not _is_file(root / GAME_RUNTIME_PYTHON27_DLL):
+        return b""
+    return PYC_MAGIC_PY27
+
+
+def check_wotmod_compatibility(package: Any, game_dir: Any) -> tuple:
+    """校验一个 ``.wotmod`` 能否被兼容复制进当前游戏版本，返回 ``(ok, 中文说明)``。
+
+    判据：① 游戏运行时侧 ``win64\\python27.dll`` 存在（期望 py2.7）；
+    ② 包内**所有** ``.pyc`` 的 magic 都等于期望 magic（``03 f3 0d 0a``）。
+    任一不满足 ⇒ ``ok=False``（**绝不硬装**），说明里给中文原因。
+    """
+    expected = game_runtime_pyc_magic(game_dir)
+    if not expected:
+        return False, "无法确认游戏运行时（未找到 win64\\python27.dll）"
+    target = _safe_path(package)
+    if target is None or not _is_file(target):
+        return False, "插件包不存在：%s" % (package,)
+    magics = _wotmod_pyc_magics(target)
+    if not magics:
+        return False, "插件包内没有可读的 .pyc（不是合法 wotmod，或文件已损坏）"
+    bad = [magic for magic in magics if magic != expected]
+    if bad:
+        return False, "插件包内 pyc magic（%s）与游戏运行时（%s）不一致" % (
+            "、".join(magic.hex(" ") for magic in bad), expected.hex(" "))
+    return True, "包内 %d 种 pyc magic 均为 %s，与游戏运行时一致" % (
+        len(magics), expected.hex(" "))
+
+
+def _list_compatible_candidates(dist_dir: Any, game_version: str) -> tuple:
+    """把 ``plugin_dist`` 里的插件包按「相对当前客户端版本的方向」分成两组。
+
+    返回 ``(older, newer)``：
+    - ``older``：文件名里的游戏版本 **≤ 当前客户端版本**（且不等于）的包，按
+      插件版本 / 游戏版本从新到旧排序 —— 只有这些包允许被兼容复制（旧包装进新客户端）；
+    - ``newer``：文件名里的游戏版本 **＞ 当前客户端版本** 的包，同样从新到旧 ——
+      **绝不能**装进旧客户端（头文件/脚本 API 可能已变），只能提示先更新游戏。
+
+    方向判据（2026-12-02 审计补）：只按版本元组比较，不看插件版本。
+    """
+    current = version_key(game_version)
+    older: list = []
+    newer: list = []
+    for path in iter_release_wotmods(dist_dir):
+        parsed = parse_wotmod_filename(path.name)
+        if parsed is None or parsed[1] == game_version:
+            continue
+        key = (version_key(parsed[0]), version_key(parsed[1]), path.name)
+        bucket = older if version_key(parsed[1]) <= current else newer
+        bucket.append((key, path))
+    older.sort(key=lambda item: item[0], reverse=True)
+    newer.sort(key=lambda item: item[0], reverse=True)
+    return [item[1] for item in older], [item[1] for item in newer]
+
+
+def _pick_compatible_release(dist_dir: Any, game_version: str, game_dir: Any,
+                             index: Optional[dict] = None) -> tuple:
+    """挑一个**通过兼容判据**的本地插件包，返回 ``(path|None, 说明)``。
+
+    ``说明``：命中时是判据通过的中文说明；有候选但全部不通过时是逐包原因
+    （调用方据此提示「请等待插件适配」）；没有任何候选时是 ``""``。
+    已登记进 index 的包仍按 sha256/size 校验（损坏的包不会被拿去兼容复制）。
+
+    方向约束：**只用游戏版本 ≤ 当前客户端版本的包**。本地只有更新版本的包时返回
+    ``(None, "…请先更新游戏或等待插件适配")`` —— 绝不把新包硬装进旧客户端。
+    """
+    candidates, newer = _list_compatible_candidates(dist_dir, game_version)
+    newer_note = ""
+    if newer:
+        newer_note = "另有比当前游戏版本更新的插件包（%s），请先更新游戏或等待插件适配" % (
+            "、".join(path.name for path in newer[:3]))
+    if not candidates:
+        return None, newer_note
+    reasons = []
+    for path in candidates:
+        verified, verify_detail = _verify_local_candidate(path, index)
+        if not verified:
+            reasons.append("%s：本地校验失败（%s）" % (path.name, verify_detail))
+            continue
+        ok, detail = check_wotmod_compatibility(path, game_dir)
+        if ok:
+            return path, detail
+        reasons.append("%s：%s" % (path.name, detail))
+    if newer_note:
+        reasons.append(newer_note)
+    return None, "；".join(reasons)
+
+
+def _previous_installed_version(game_dir: Any, current_version: str) -> str:
+    """当前版本目录没装插件时，找「旧版本目录里装过 wotban 插件」的最新版本名。
+
+    返回 ``""`` 表示没装过（纯首次安装）。判定用 ``mods/<版本>/wotban_bridge_*``，
+    与 :func:`_list_bridge_names` 同一口径（不含别人家的插件）。
+    """
+    root = _safe_path(game_dir)
+    current = version_key(current_version)
+    best_name = ""
+    best_key: tuple = ()
+    for name in list_mods_version_dirs(root):
+        key = version_key(name)
+        if key >= current:
+            continue
+        if _list_bridge_names(root / "mods" / name):
+            if not best_name or key > best_key:
+                best_name, best_key = name, key
+    return best_name
+
+
 # ============================================================ index.json
 def _find_index_entry(index: Optional[dict], file_name: str) -> Optional[dict]:
     """在 index 里按文件名查条目（不存在/格式不对返回 ``None``）。"""
@@ -574,6 +745,38 @@ def write_plugin_index(dist_dir: Any, entries: list, updated_at: Any = None) -> 
     target = target_dir / PLUGIN_INDEX_FILE_NAME
     target.write_text(content, encoding="utf-8", newline="\n")
     return target
+
+
+def record_downloaded_entry(dist_dir: Any, file_name: str, sha256: str, size: int,
+                            logger: Any = None) -> str:
+    """把「远端下载并校验通过」的条目合并写回 ``<dist_dir>/index.json``（P1-3）。
+
+    背景：之前远端下载成功后只落盘、不登记 index ⇒ ``_verify_local_candidate`` 在 index
+    查不到条目时**直接认可**本地文件，之后每次本地命中都零完整性校验。现在把该文件的
+    sha256/size 写回 index，后续本地命中就按 sha256 + size 校验（被篡改/损坏会被抓）。
+
+    保留 index 里的其它条目（按文件名去重、新条目覆盖同名旧条目）；写失败只记日志、
+    返回 ``""``（下载本身已校验通过，不因索引写失败回滚安装）。
+    """
+    target_dir = _safe_path(dist_dir)
+    if target_dir is None or not file_name:
+        return ""
+    raw_entries = []
+    existing = load_plugin_index(target_dir)
+    if isinstance(existing, dict) and isinstance(existing.get("plugins"), list):
+        for entry in existing["plugins"]:
+            if not isinstance(entry, dict):
+                continue
+            if str(entry.get("file") or "") == file_name:
+                continue
+            raw_entries.append(entry)
+    raw_entries.append({"file": file_name, "sha256": sha256, "size": int(size)})
+    try:
+        written = write_plugin_index(target_dir, raw_entries)
+    except (OSError, ValueError) as exc:
+        _log(logger, "warning", "[plugin_install] 回写本地插件索引失败：%s" % exc)
+        return ""
+    return str(written)
 
 
 # ============================================================ 日志 / 配置
@@ -690,7 +893,6 @@ def _build_plugin_state(cfg: Any, project_root: Any) -> PluginState:
     # 版本口径不一致（version.xml ≠ mods/ 实际目录）时，把告警拼进界面文案：
     # 用户只能看到其中一句话，不能被"版本已确认"掩盖。
     warning_suffix = ("；注意：%s" % detail["warning"]) if detail["warning"] else ""
-    token_suffix = "" if token_value else "；尚未生成回环鉴权 token（安装插件时会生成）"
 
     if installed_names:
         matched = [name for name in installed_names if _filename_game_version(name) == version]
@@ -702,14 +904,8 @@ def _build_plugin_state(cfg: Any, project_root: Any) -> PluginState:
                         "点击「安装插件」可安装适配版本" % (version, "、".join(unmatched)),
                 reason=REASON_MISMATCH,
             )
-        if best_release:
-            if best_release in matched:
-                return _make_state(
-                    state,
-                    message="实时对局插件已安装（%s），无需重复安装%s%s"
-                            % (best_release, token_suffix, warning_suffix),
-                    reason=REASON_OK,
-                )
+        if best_release and best_release not in matched:
+            # 「已装版本较旧、可更新」优先于 token 提示（更新动作同样会补 token）。
             return _make_state(
                 state,
                 message="已安装的实时对局插件版本较旧（已装 %s，可更新为 %s）："
@@ -717,23 +913,62 @@ def _build_plugin_state(cfg: Any, project_root: Any) -> PluginState:
                                                   warning_suffix),
                 reason=REASON_MISMATCH,
             )
+        if not token_value:
+            # P1-1（2026-12-02）：已装 wotmod 但 token 缺失 ⇒ 必须保留「安装插件」入口，
+            # 点一次即补写 token；否则用户被永久按在「无鉴权模式」里且看不到原因。
+            return _make_state(
+                state,
+                message=TOKEN_MISSING_MESSAGE + warning_suffix,
+                reason=REASON_TOKEN_MISSING,
+            )
+        if best_release:
+            return _make_state(
+                state,
+                message="实时对局插件已安装（%s），无需重复安装%s"
+                        % (best_release, warning_suffix),
+                reason=REASON_OK,
+            )
         return _make_state(
             state,
             message="实时对局插件已安装（%s）；本地发行目录暂无该游戏版本的文件，"
-                    "如需重装将尝试从远端获取%s%s"
-                    % ("、".join(matched or unmatched), token_suffix, warning_suffix),
+                    "如需重装将尝试从远端获取%s" % ("、".join(matched or unmatched), warning_suffix),
             reason=REASON_OK,
         )
 
     if best_release:
-        message = ("实时对局插件未安装：点击「安装插件」将复制 %s 到 <游戏目录>\\mods\\%s\\"
-                   % (best_release, version))
+        hint = ("点击「安装插件」将复制 %s 到 <游戏目录>\\mods\\%s\\"
+                % (best_release, version))
     else:
-        message = ("实时对局插件未安装：本地发行目录没有适配游戏版本 %s 的文件，"
-                   "点击「安装插件」将尝试从远端获取" % version)
+        # 本地没有精确匹配的包：先看能不能兼容复制（**只允许旧/同版本包**改名进新目录），
+        # 不能（没有旧包 / 判据不通过 / 只有更新版本的包）才提示走远端。
+        compat_path, compat_detail = _pick_compatible_release(dist_dir, version, game_dir)
+        compat_name = compatible_target_name(compat_path.name, version) if compat_path else ""
+        if compat_path is not None and compat_name:
+            hint = ("本地发行目录没有适配游戏版本 %s 的文件；检测到可兼容复制的插件包 %s，"
+                    "点击「安装插件」将复制到 <游戏目录>\\mods\\%s\\ 并改名为 %s"
+                    % (version, compat_path.name, version, compat_name))
+        elif compat_detail:
+            # 已有候选包但不满足判据（含「只有更新版本的包」）：把原因说清楚，
+            # 别让用户以为点了就一定能装。
+            hint = ("本地发行目录没有适配游戏版本 %s 的文件；%s；"
+                    "点击「安装插件」将尝试从远端获取" % (version, compat_detail))
+        else:
+            hint = ("本地发行目录没有适配游戏版本 %s 的文件，"
+                    "点击「安装插件」将尝试从远端获取" % version)
+    old_version = _previous_installed_version(game_dir, version)
+    if old_version:
+        # A1（2026-12-02）：游戏版本更新后新目录没插件、旧目录装过 ⇒ 明确说「版本已更新，
+        # 请安装新版本插件」，不能只报「未安装」让用户以为是第一次装。
+        message = "检测到游戏版本已更新（%s → %s），请安装新版本插件。%s" % (
+            old_version, version, hint)
+        return _make_state(
+            state,
+            message=message + warning_suffix,
+            reason=REASON_VERSION_UPDATED,
+        )
     return _make_state(
         state,
-        message=message + warning_suffix,
+        message="实时对局插件未安装：%s" % hint + warning_suffix,
         reason=REASON_NOT_INSTALLED,
     )
 
@@ -923,21 +1158,29 @@ def _ensure_failure(message: str, source: str = "none") -> dict:
 
 def ensure_plugin_file(game_version: Any, project_root: Any = None, dist_dir: Any = None,
                        index_url: Any = None, base_url: Any = None,
-                       timeout_s: float = DEFAULT_TIMEOUT_S, logger: Any = None) -> dict:
+                       timeout_s: float = DEFAULT_TIMEOUT_S, logger: Any = None,
+                       allow_compatible: bool = False, game_dir: Any = None) -> dict:
     """确保 ``plugin_dist`` 里有适配指定游戏版本的插件文件，返回结果 dict。
 
     返回
     ----
-    ``{"ok": bool, "path": str|None, "message": 中文, "source": "local"|"remote"|"none"}``
+    ``{"ok": bool, "path": str|None, "message": 中文, "source": "local"|"compatible"|"remote"|"none"}``
+    （``source="compatible"`` 时额外带 ``target_name``：复制进游戏时的目标文件名。）
 
-    流程：本地 ``plugin_dist`` 命中（index 有记录则校验 sha256/size）-> 本地无/校验失败时
-    拉远端 ``index.json`` -> 下载匹配条目 -> sha256 校验 -> ``os.replace`` 原子落盘。
-    所有失败都返回 ``ok=False`` 的中文 message，不抛异常。
+    流程：本地 ``plugin_dist`` 精确命中（index 有记录则校验 sha256/size）-> 本地无/校验失败时
+    拉远端 ``index.json`` -> 下载匹配条目 -> sha256 校验 -> ``os.replace`` 原子落盘 ->
+    **把下载条目写回本地 index.json**（P1-3，之后本地命中仍校验 sha256）。
+
+    ``allow_compatible=True``（安装插件用）时，本地没有精确匹配条目会再尝试**兼容复制**：
+    取 ``plugin_dist`` 里最新、且通过 :func:`check_wotmod_compatibility` 的旧版本包，
+    返回 ``source="compatible"`` 与改名后的 ``target_name``（由调用方复制进新版本目录）。
+    兼容判据不通过 ⇒ 拒绝（提示「请等待插件适配」），**绝不硬装**。
     """
     try:
         return _ensure_plugin_file(
             game_version, project_root=project_root, dist_dir=dist_dir,
             index_url=index_url, base_url=base_url, timeout_s=timeout_s, logger=logger,
+            allow_compatible=allow_compatible, game_dir=game_dir,
         )
     except Exception as exc:  # noqa: BLE001 - 后台线程调用不能崩
         return _ensure_failure("获取实时对局插件文件失败：%s" % exc)
@@ -945,7 +1188,8 @@ def ensure_plugin_file(game_version: Any, project_root: Any = None, dist_dir: An
 
 def _ensure_plugin_file(game_version: Any, project_root: Any, dist_dir: Any,
                         index_url: Any, base_url: Any, timeout_s: float,
-                        logger: Any) -> dict:
+                        logger: Any, allow_compatible: bool = False,
+                        game_dir: Any = None) -> dict:
     """ensure_plugin_file 的实现（外层兜底异常）。"""
     version = str(game_version or "").strip()
     if not version or not _MODS_VERSION_NAME_RE.match(version):
@@ -987,6 +1231,47 @@ def _ensure_plugin_file(game_version: Any, project_root: Any, dist_dir: Any,
         local_error = "本地插件文件校验失败：%s %s" % (candidate, detail)
         _log(logger, "warning", "[plugin_install] " + local_error)
 
+    # ---------- 1.5) 兼容复制（2026-12-02，安装链路与 CLI --ensure 统一启用） ----------
+    # 本地没有精确匹配的包时，游戏升级后的「旧包改名进新版本目录」是用户定稿的兜底路径；
+    # 但必须先过兼容判据（包内 pyc magic == 游戏运行时 magic，且包的游戏版本 ≤ 当前客户端
+    # 版本），过不了就拒绝。通过后把兼容包**复制成当前版本文件名**落到 plugin_dist
+    # （字节不变、不改源包）并登记 index —— 之后本地精确命中即可走普通校验/安装。
+    compatible_path: Optional[Path] = None
+    compatible_name = ""
+    if allow_compatible:
+        compatible_path, compat_detail = _pick_compatible_release(
+            target_dir, version, game_dir, index=index)
+        if compatible_path is not None:
+            compatible_name = compatible_target_name(compatible_path.name, version)
+            if not compatible_name:
+                return _ensure_failure(
+                    "兼容复制的目标文件名无法生成：%s" % compatible_path.name)
+            materialized = target_dir / compatible_name
+            source_sha = sha256_file(compatible_path)
+            if not (_is_file(materialized) and source_sha
+                    and sha256_file(materialized) == source_sha):
+                ok, copy_error = _copy_file_atomic(compatible_path, materialized)
+                if not ok:
+                    return _ensure_failure(
+                        "兼容复制到本地发行目录失败：%s" % copy_error)
+                _log(logger, "info", "[plugin_install] 兼容复制：%s -> %s"
+                     % (compatible_path.name, materialized))
+            actual_size = _file_size(materialized)
+            if source_sha and actual_size >= 0:
+                record_downloaded_entry(
+                    target_dir, compatible_name, source_sha, actual_size, logger=logger)
+            message = ("本地没有适配游戏版本 %s 的插件，已找到可兼容复制的插件包：%s"
+                       "（%s；已复制为 %s）"
+                       % (version, compatible_path.name, compat_detail, compatible_name))
+            _log(logger, "info", "[plugin_install] " + message)
+            return {"ok": True, "path": str(materialized), "message": message,
+                    "source": "compatible", "target_name": compatible_name,
+                    "compat_source": compatible_path.name}
+        if compat_detail:
+            local_error = "%s；本地插件包不能兼容复制：%s" % (
+                local_error + "；" if local_error else "", compat_detail)
+            _log(logger, "warning", "[plugin_install] " + local_error)
+
     # ---------- 2) 本地没有 -> 远端 index.json + wotmod ----------
     remote_index_url = str(index_url or PLUGIN_REMOTE_INDEX_URL)
     remote_base_url = str(base_url or PLUGIN_REMOTE_BASE_URL)
@@ -1015,6 +1300,11 @@ def _ensure_plugin_file(game_version: Any, project_root: Any, dist_dir: Any,
 
     expected_sha = _entry_sha256(entry)
     expected_size = _entry_size(entry)
+    # 审计补（2026-12-02）：远端条目缺 sha256 / size 时**直接拒绝**，不再「跳过校验放行」——
+    # 否则下载来的文件既无完整性校验、又可能被后续本地命中零校验复用。
+    if not expected_sha or expected_size < 0:
+        return _ensure_failure(
+            "远端索引条目缺少 sha256 / size，拒绝下载（无法校验完整性）：%s" % file_name)
     download_url = _join_url(remote_base_url, file_name)
     target_path = target_dir / file_name
     part_path = target_path.with_name(target_path.name + ".part")
@@ -1031,19 +1321,17 @@ def _ensure_plugin_file(game_version: Any, project_root: Any, dist_dir: Any,
             return _ensure_failure("从远端下载插件文件失败：%s" % download_error)
 
         actual_size = _file_size(part_path)
-        if expected_size >= 0 and actual_size != expected_size:
+        if actual_size != expected_size:
             _cleanup_part(part_path)
             return _ensure_failure(
                 "插件文件大小校验失败（期望 %d 字节，实际 %d 字节），已删除下载文件"
                 % (expected_size, actual_size))
         actual_sha = sha256_file(part_path)
-        if expected_sha and actual_sha != expected_sha:
+        if actual_sha != expected_sha:
             _cleanup_part(part_path)
             return _ensure_failure(
                 "插件文件 sha256 校验失败（期望 %s，实际 %s），已删除下载文件"
                 % (expected_sha, actual_sha or "无法读取"))
-        if not expected_sha:
-            index_warning = "（远端索引未提供 sha256，已跳过完整性校验）"
         try:
             os.replace(str(part_path), str(target_path))
         except OSError as exc:
@@ -1051,8 +1339,18 @@ def _ensure_plugin_file(game_version: Any, project_root: Any, dist_dir: Any,
             return _ensure_failure("保存插件文件失败：%s（%s）" % (target_path, exc))
 
     message = "已从远端获取插件文件并校验通过：%s%s" % (file_name, index_warning)
+    # P1-3（2026-12-02）：下载成功后把条目写回本地 index.json —— 否则之后本地命中时
+    # index 查不到该文件 ⇒ 直接认可、零 sha256 校验（T1 实测 N5'）。
+    written_index = record_downloaded_entry(
+        target_dir, file_name, actual_sha, actual_size, logger=logger)
+    if written_index:
+        index_note = "；已回写本地索引（后续本地命中校验 sha256）"
+    else:
+        index_note = "；⚠️ 本地索引回写失败（下次本地命中将跳过哈希校验）"
+        _log(logger, "warning", "[plugin_install] 本地索引回写失败：%s" % target_dir)
     _log(logger, "info", "[plugin_install] " + message)
-    return {"ok": True, "path": str(target_path), "message": message, "source": "remote"}
+    return {"ok": True, "path": str(target_path), "message": message + index_note,
+            "source": "remote", "index_written": bool(written_index)}
 
 
 # ============================================================ 回环鉴权 token
@@ -1255,6 +1553,7 @@ def _install_plugin(cfg: Any, project_root: Any, logger: Any, timeout_s: float) 
     ensure_result = ensure_plugin_file(
         version, dist_dir=state.dist_dir or None,
         timeout_s=timeout_s, logger=logger,
+        allow_compatible=True, game_dir=game_dir,
     )
     source = str(ensure_result.get("source") or "none")
     if not ensure_result.get("ok"):
@@ -1268,14 +1567,28 @@ def _install_plugin(cfg: Any, project_root: Any, logger: Any, timeout_s: float) 
                                 game_version=version, installed=state.installed,
                                 source=source)
 
+    # A3（2026-12-02）：安装目标**只**是 mods/<state.game_version>（= mods 实际版本目录，
+    # 客户端只认它）；兼容复制时目标名必须是 wotban_bridge_<插件版本>_<该版本>.wotmod。
+    # 任何对不上就拒绝 —— 绝不允许把包装进旧版本目录或起错名字。
     target_dir = game_dir / "mods" / version
+    target_name = str(ensure_result.get("target_name") or "").strip() or source_path.name
+    parsed_target = parse_wotmod_filename(target_name)
+    if parsed_target is None or parsed_target[1] != version:
+        return _install_failure(
+            "插件目标文件名不合法或游戏版本不匹配：%r（必须适配游戏版本 %s）"
+            % (target_name, version),
+            game_version=version, installed=state.installed, source=source)
     try:
         target_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         return _install_failure(
             "无法创建游戏 mods 目录：%s（%s；游戏目录是否只读/被占用？）" % (target_dir, exc),
             game_version=version, installed=state.installed, source=source)
-    target_path = target_dir / source_path.name
+    target_path = target_dir / target_name
+    compat_suffix = ""
+    compat_source = str(ensure_result.get("compat_source") or "").strip()
+    if source == "compatible" and compat_source and compat_source != target_name:
+        compat_suffix = "；兼容复制：%s 改名为 %s" % (compat_source, target_name)
 
     # 回环鉴权 token：与插件同目录（<游戏目录>/mods/<版本>/wotban_bridge.token）。
     # 必须在「幂等提前返回」之前做：用户可能删掉了 token 文件但要重装插件，
@@ -1303,7 +1616,8 @@ def _install_plugin(cfg: Any, project_root: Any, logger: Any, timeout_s: float) 
     if _is_file(target_path):
         target_sha = sha256_file(target_path)
         if source_sha and target_sha and source_sha == target_sha:
-            message = "实时对局插件已安装：%s（无需重复安装）%s" % (target_path.name, token_suffix)
+            message = "实时对局插件已安装：%s（无需重复安装）%s%s" % (
+                target_path.name, token_suffix, compat_suffix)
             _log(logger, "info", "[plugin_install] " + message)
             payload = {
                 "ok": True,
@@ -1324,9 +1638,11 @@ def _install_plugin(cfg: Any, project_root: Any, logger: Any, timeout_s: float) 
             game_version=version, installed=state.installed, source=source)
 
     if existed_before:
-        message = "已更新实时对局插件：%s -> %s%s" % (target_path.name, target_dir, token_suffix)
+        message = "已更新实时对局插件：%s -> %s%s%s" % (
+            target_path.name, target_dir, token_suffix, compat_suffix)
     else:
-        message = "实时对局插件安装完成：%s -> %s%s" % (target_path.name, target_dir, token_suffix)
+        message = "实时对局插件安装完成：%s -> %s%s%s" % (
+            target_path.name, target_dir, token_suffix, compat_suffix)
     _log(logger, "info", "[plugin_install] " + message)
     payload = {
         "ok": True,
@@ -1410,7 +1726,12 @@ def _cmd_state(args: argparse.Namespace, cfg: Any) -> dict:
 
 
 def _cmd_ensure(args: argparse.Namespace, cfg: Any) -> dict:
-    """CLI --ensure：只获取插件文件到 plugin_dist（--dry-run 只预览，不联网）。"""
+    """CLI --ensure：获取插件文件到 plugin_dist（--dry-run 只预览，不联网）。
+
+    2026-12-02 审计补：与安装/GUI 行为对齐 —— **同样启用兼容复制**（本地无精确条目时
+    把旧包改名成当前版本文件名落进 plugin_dist），并解析游戏目录用于兼容判据：
+    显式 ``--game-dir`` 优先，否则按默认配置/自动探测找（找不到就只走远端）。
+    """
     version = _cli_detect_version(cfg, args.project_root or None, args)
     if not version:
         return _ensure_failure("无法确认游戏版本：请用 --game-version 显式指定，或选择游戏目录")
@@ -1421,6 +1742,12 @@ def _cmd_ensure(args: argparse.Namespace, cfg: Any) -> dict:
     else:
         dist_dir = None
         project_root = str(MODULE_PROJECT_ROOT)
+    game_dir = getattr(cfg, "game_dir", None) if cfg is not None else None
+    if not game_dir:
+        try:
+            game_dir = getattr(_load_default_config(), "game_dir", None)
+        except Exception:  # noqa: BLE001 - 探测不到游戏目录就只走远端
+            game_dir = None
     if args.dry_run:
         index_url = args.index_url or PLUGIN_REMOTE_INDEX_URL
         return {
@@ -1435,7 +1762,7 @@ def _cmd_ensure(args: argparse.Namespace, cfg: Any) -> dict:
     result = ensure_plugin_file(
         version, project_root=project_root, dist_dir=dist_dir,
         index_url=args.index_url or None, base_url=args.base_url or None,
-        timeout_s=args.timeout,
+        timeout_s=args.timeout, allow_compatible=True, game_dir=game_dir,
     )
     result["game_version"] = version
     return result

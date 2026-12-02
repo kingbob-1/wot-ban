@@ -1,9 +1,10 @@
-# 实时对局封禁标识插件（wot-ban/plugin，v0.1.1）
+# 实时对局封禁标识插件（wot-ban/plugin，插件 v1.0.0）
 
 > **已并入 wot-ban（2026-11-27 INT1）**：本目录是工具的插件子项目，不再是独立项目；
 > 工具进程内已内嵌监听服务（`wot-ban/src/live/`），**用户不需要命令行/run_bridge.bat**。
-> 用户流程（2026-11-28 第五轮起）= **在工具「实时对局」页点「安装插件」一键安装**（工具自动确认游戏版本 → 本地 `plugin_dist/` 无适配文件则从 GitHub 远端拉取并校验 → 复制到游戏 `mods\<版本>\`）；手动备选 = 把 `../plugin_dist/`（或本目录构建产物 `dist/`）下的 `.wotmod` 复制到游戏 `mods\<版本>\` 后打开工具（详见 `docs/安装说明-插件.md`）。
+> 用户流程（2026-11-28 第五轮起）= **在工具「实时对局」页点「安装插件」一键安装**（工具自动确认游戏版本 → 本地 `plugin_dist/` 有精确适配版本则直接用 → 没有则先试**兼容复制**（2026-12-02 起，包内 pyc 与游戏运行时 Python 版本一致才复制改名）→ 仍不行才从 GitHub 远端拉取并校验 → 复制到游戏 `mods\<版本>\`）；手动备选 = 把 `../plugin_dist/`（或本目录构建产物 `dist/`）下的 `.wotmod` 复制到游戏 `mods\<版本>\` 后打开工具（详见 `docs/安装说明-插件.md`）。
 > 状态：Phase 0 完成 + 真机一局跑通；真机暴露的 tank/匿名/日志问题已在 mod **v0.1.1** 修复（`docs/真机校准修复报告-0.1.1.md`）。
+> **版本现状（2026-12-02）**：插件源码/产物已到 **1.0.0**（2026-12-01 构建，`dist/build_manifest.json` 记录 `mod_version=1.0.0` / `game_version=2.4.2.0`），2.4.2.1 的包是同一份字节复制改名（见 `../plugin_dist/`）。**注意：1.0.0 尚未在真机加载过**——历史真机一局记录出自 0.1.1；安装与真机确认步骤见 `docs/安装说明-插件.md` §二。
 > 集成契约（给 T21）：`wot-ban/src/live/契约-给T21.md`；迁移/集成报告：`docs/迁移清单与INT1集成报告-20261127.md`。
 
 ## 这是什么
@@ -47,12 +48,11 @@ bat\build_mod.bat        :: 构建 .wotmod（Python 2.7 编译 + 冒烟）
 
 | 路径 | 内容 | 状态 |
 |---|---|---|
-| `../plugin_dist/` | **发行目录（入库、随便携包分发）**：`wotban_bridge_0.1.1_2.4.2.0.wotmod` + `index.json`（文件名 / 插件版本 / 游戏版本 / sha256 / size）+ `README.md`；工具「安装插件」优先从这里取文件 | 发行源 |
-| `../scripts/sync_plugin_dist.py` | 发行目录维护脚本：把 `plugin/dist` 的发布 `.wotmod` 同步进 `plugin_dist/` 并重建 `index.json`；`--check`（只校验，退出码 0/2）/ `--dry-run` / `--json` | 已测 |
-| `mod/wotban_bridge/` | 原型 mod 源码（Python 2.7，9 个模块）+ `meta.xml` | v0.1.1 |
-| `dist/wotban_bridge_0.1.1_2.4.2.0.wotmod` | **构建产物**（53,432 B；真机校准版，sha256 见 `dist/build_manifest.json`）；发行请用仓库根 `plugin_dist/` | 真机链路已通；可选复验 |
-| `dist/wotban_bridge_0.1.0_2.4.2.0.wotmod` | 历史产物（真机首局验证过；tank/匿名有 bug，仅回滚/留档） | 保留 |
-| `dist/res_mods_0.1.1_2.4.2.0.zip` | 旧式 res_mods 安装形态（调试用） | 已生成 |
+| `../plugin_dist/` | **发行目录（入库、随便携包分发）**：`wotban_bridge_1.0.0_2.4.2.0.wotmod` + `wotban_bridge_1.0.0_2.4.2.1.wotmod`（两者逐字节相同）+ `index.json`（文件名 / 插件版本 / 游戏版本 / sha256 / size，两条目、`updated_at=2026-12-02`）+ `README.md`；工具「安装插件」优先从这里取精确适配的包，没有则先兼容复制 | 发行源 |
+| `../scripts/sync_plugin_dist.py` | 发行目录维护脚本：把 `plugin/dist` 的发布 `.wotmod` 同步进 `plugin_dist/` 并重建 `index.json`（2026-12-02 起为**合并保留**语义：源目录不产出的游戏版本条目在文件与校验值一致时保留）；`--check`（只校验，退出码 0/2）/ `--dry-run` / `--json` | 已测 |
+| `mod/wotban_bridge/` | 原型 mod 源码（Python 2.7，9 个模块）+ `meta.xml`（`version=1.0.0`） | v1.0.0 |
+| `dist/wotban_bridge_1.0.0_2.4.2.0.wotmod` | **构建产物**（63,031 B，sha256 `57673b38…c5ec00`，见 `dist/build_manifest.json`，2026-12-01 构建）；发行请用仓库根 `plugin_dist/`（2.4.2.1 那份是它的复制改名） | 可复现 |
+| `dist/res_mods_1.0.0_2.4.2.0.zip` | 旧式 res_mods 安装形态（调试用，29,754 B） | 已生成 |
 | `dist/build_manifest.json` | 构建清单（版本/哈希/条目/冒烟结果） | 已生成 |
 | `bridge/` | 本机接收/匹配服务、结果存储、集成门面 `BridgeService` | 已测 |
 | `mock/` | mock 名册发送器 + 从真实 DB 生成 demo 名册 | 已测 |

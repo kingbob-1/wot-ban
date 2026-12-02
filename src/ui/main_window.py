@@ -1202,7 +1202,27 @@ def run_app(cfg: Any, mock: bool = False) -> int:
     # （用户无需命令行 / 额外进程）；端口占用或桥接模块未就绪一律中文降级，不阻断启动。
     window = MainWindow(service, start_live_listener=True)
     window.show()
+    # 兜底（2026-12-01 实测「无窗口常驻进程」）：窗口一旦被销毁（无论走不走 closeEvent），
+    # 都必须结束主事件循环。否则会留下一个「没有窗口、却仍占着 127.0.0.1:39301 监听」的
+    # 进程，之后每次启动的实例都绑不上端口，只能永远显示缓存的上一局（用户报的
+    # 「实时对局页昵称没有变化」就是这么来的）。
+    try:
+        window.destroyed.connect(lambda *_args: app.quit())
+    except (RuntimeError, TypeError):  # 极端环境（无信号）下忽略，不阻断启动
+        pass
     window.auto_start()
+    if not window.isVisible():
+        # 启动流程里窗口就已经被关掉（关闭事件发生在嵌套事件循环 / 启动就绪之前）：
+        # 不能再进主事件循环 —— 那会得到一个没有任何窗口、却仍在监听的常驻进程。
+        try:
+            window.shutdown()
+        except Exception:  # noqa: BLE001 - 退出路径不得抛异常
+            pass
+        try:
+            service.dispose()
+        except Exception:  # noqa: BLE001
+            pass
+        return 0
     code = 0
     try:
         code = int(app.exec())

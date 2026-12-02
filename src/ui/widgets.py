@@ -349,6 +349,11 @@ class PlayerDetailPanel(QWidget, PlayerPanelsHostMixin):
         scroll = QScrollArea(self)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
+        # 2026-12-02（T7 横向滚动条）：右侧明细栏**只纵向滚动**，与「对局分析」页同一口径
+        # （``analysis_page._build_scroll``：AlwaysOff + setWidgetResizable(True)）。
+        # 内容侧另做收敛（长昵称 / 长提示 / 长车名换行、封禁记录列宽收紧），
+        # 正常窗口宽度（默认 1920 → 明细约 494；最小 1280 → 明细 430）下不会被裁切。
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         outer.addWidget(scroll)
         self.scroll_area = scroll
 
@@ -370,6 +375,8 @@ class PlayerDetailPanel(QWidget, PlayerPanelsHostMixin):
         name_row.setSpacing(8)
         self.name_label = QLabel("未选择玩家")
         self.name_label.setObjectName("DetailName")
+        # 2026-12-02（T7）：长昵称换行而不是把整列撑宽（昵称最长可达几十个字符）。
+        self.name_label.setWordWrap(True)
         self.match_badge = theme.make_badge("—", "none")
         self.level_badge = theme.make_badge("未命中", "none")
         name_row.addWidget(self.name_label)
@@ -394,7 +401,10 @@ class PlayerDetailPanel(QWidget, PlayerPanelsHostMixin):
         record_layout.addWidget(self.record_title)
         self.record_table = _plain_table(
             ["批次日期", "原因", "时长", "次数", "来源类型"],
-            widths=[88, 104, 50, 40, 92],
+            # 2026-12-02（T7）：固定列宽合计 374 → 270（「原因」仍为拉伸列，宽窗口自动吃满余量）。
+            # 明细栏最窄 430（最小窗口）时表格可用宽度约 364px，270 + 拉伸列下限 + 滚动条仍放得下，
+            # 表格内部不会再冒横向滚动条，各列文字也不需要再压缩。
+            widths=[88, 104, 46, 40, 92],
         )
         self.record_table.horizontalHeader().setStretchLastSection(False)
         self.record_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
@@ -444,6 +454,9 @@ class PlayerDetailPanel(QWidget, PlayerPanelsHostMixin):
 
         self.record_hint = QLabel("未命中任何历史封禁记录")
         self.record_hint.setObjectName("EmptyHint")
+        # 2026-12-02（T7）：这条提示长（「共 N 条记录，按封禁日期降序…」），原先不换行会把
+        # 明细栏内容最小宽度顶到 522px ⇒ 出现横向滚动条。与其它提示行一致改为换行。
+        self.record_hint.setWordWrap(True)
         record_layout.addWidget(self.record_hint)
         layout.addWidget(record_card)
 
@@ -469,6 +482,9 @@ class PlayerDetailPanel(QWidget, PlayerPanelsHostMixin):
             name_label.setObjectName("FieldName")
             value_label = QLabel("—")
             value_label.setObjectName("StatsValue")
+            # 2026-12-02（T7）：长车名（如「E-100 坦克歼击车」）会因网格共用列宽把整列撑宽
+            # （实测把「当局战绩」卡最小宽度顶到 462px）；允许值换行后按视口收敛。
+            value_label.setWordWrap(True)
             self.battle_values[key] = value_label
             row = index // BATTLE_FIELDS_PER_ROW
             column = (index % BATTLE_FIELDS_PER_ROW) * 2
@@ -1086,3 +1102,4 @@ if __name__ == "__main__":
     if sys.stdout is not None and hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sys.exit(main(sys.argv[1:]))
+

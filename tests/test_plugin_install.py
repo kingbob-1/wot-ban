@@ -21,9 +21,11 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import io
 import json
 import re
 import sys
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -233,19 +235,22 @@ def test_detect_game_version_returns_none(tmp_path):
 
 @pytest.mark.skipif(not REAL_GAME_DIR.is_dir(), reason="本机没有真实游戏目录，跳过只读探测")
 def test_real_game_dir_version_readonly():
-    """真实游戏目录只读探测：当前版本 2.4.2.0，且探测前后目录内容不变。"""
+    """真实游戏目录只读探测：探测版本 == version.xml 的独立解析值，且探测前后目录内容不变。
+
+    2026-12-02（T1 P2-4）：不再写死 2.4.2.0 —— 游戏升到 2.4.2.1 时旧写法会 skip，
+    真机覆盖率归零。现在期望值由测试侧独立解析 version.xml 得到（不 import 被测代码）。
+    """
     from src import plugin_install as pi
 
     version_xml = REAL_GAME_DIR / "version.xml"
     if not version_xml.is_file():
         pytest.skip("真实游戏目录下没有 version.xml：%s" % version_xml)
     expected = _independent_read_version_xml(version_xml)
-    if expected != REAL_GAME_VERSION:
-        pytest.skip("本机游戏版本已变化（%s），跳过固定期望 %s"
-                    % (expected, REAL_GAME_VERSION))
+    if not expected:
+        pytest.skip("真实 version.xml 里没有可解析的 X.Y.Z.W 版本号")
     mods_dir = REAL_GAME_DIR / "mods"
     before = sorted(path.name for path in mods_dir.iterdir()) if mods_dir.is_dir() else []
-    assert pi.detect_game_version(REAL_GAME_DIR) == REAL_GAME_VERSION
+    assert pi.detect_game_version(REAL_GAME_DIR) == expected
     after = sorted(path.name for path in mods_dir.iterdir()) if mods_dir.is_dir() else []
     assert before == after, "只读探测不得改写真实游戏目录"
 
@@ -319,7 +324,7 @@ def test_state_not_installed_without_dist_mentions_remote(tmp_path):
 
 
 def test_state_installed_ok(tmp_path):
-    """当前版本 mods 目录已有同名插件：reason=ok，message 说明无需重复安装。"""
+    """当前版本 mods 目录已有同名插件 + token 齐备：reason=ok，message 说明无需重复安装。"""
     from src import plugin_install as pi
 
     project_root = _make_project(tmp_path)
@@ -328,6 +333,9 @@ def test_state_installed_ok(tmp_path):
     mods_dir = game_dir / "mods" / REAL_GAME_VERSION
     mods_dir.mkdir(parents=True)
     (mods_dir / PLUGIN_FILE_NAME).write_bytes(PAYLOAD)
+    # 2026-12-02：已装 wotmod 但 token 缺失现在是独立的 reason=token_missing，
+    # 「已安装」状态必须同时有合法 token（见 test_state_token_missing_keeps_install_action）。
+    pi.write_bridge_token(pi.bridge_token_path(game_dir, REAL_GAME_VERSION))
     state = pi.detect_plugin_state(cfg=_make_cfg(project_root, game_dir))
     assert state.reason == pi.REASON_OK
     assert state.installed is True
@@ -1047,3 +1055,505 @@ def test_state_reports_token_presence(tmp_path):
     assert after.token_present is True
     token = pi.read_bridge_token(after.token_path)
     assert token and token not in json.dumps(after.to_dict(), ensure_ascii=False)
+
+# ============================================================ 2.4.2.1 兼容复制 / 版本更新 / token 缺失
+# 用户 2026-12-02 定稿：① 游戏更新后新版本目录没插件、旧目录装过 ⇒ version_updated；
+# ② 本地无精确匹配条目时**兼容复制**（旧包改名进新目录），判据 = 包内 pyc magic 与游戏运行时
+#    一致（当前：win64\python27.dll 存在 + magic 03 f3 0d 0a），不通过则拒绝等待适配；
+# ③ 安装目标只能是 mods 实际版本目录，绝不落旧目录；④ 已装但 token 缺失 ⇒ token_missing；
+# ⑤ 远端下载成功回写 index.json（之后本地命中仍校验 sha256）。
+UPGRADED_VERSION = "2.4.2.1"
+PREVIOUS_VERSION = "2.4.2.0"
+PY27_MAGIC = b"\x03\xf3\r\n"
+PY312_MAGIC = b"\xcb\x0d\x0d\x0a"
+
+
+def _make_wotmod(pyc_magic: bytes = PY27_MAGIC) -> bytes:
+    """造一个最小可解包 wotmod（zip：meta.xml + 一个 pyc，pyc 头 = 指定 magic）。"""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("meta.xml", '<?xml version="1.0" encoding="utf-8"?><root/>')
+        archive.writestr(
+            "res/scripts/client/gui/mods/mod_wotban_bridge.pyc",
+            pyc_magic + b"\x2e\x7f\x0e\x6b\x63" + b"\x00" * 8)
+    return buffer.getvalue()
+
+
+def _make_upgraded_game_dir(root: Path, mods_dirs=("2.4.2.0", "2.4.2.1"),
+                            xml_version: str = UPGRADED_VERSION,
+                            with_runtime: bool = True) -> Path:
+    """造「游戏刚升级」的假游戏目录：win64/python27.dll + version.xml + mods 版本目录。"""
+    game_dir = root / "game-upgraded"
+    (game_dir / "mods").mkdir(parents=True, exist_ok=True)
+    if with_runtime:
+        (game_dir / "win64").mkdir(parents=True, exist_ok=True)
+        (game_dir / "win64" / "python27.dll").write_bytes(b"fake py27 runtime dll")
+    (game_dir / "version.xml").write_bytes(
+        (VERSION_XML_TEMPLATE % xml_version).encode("utf-8"))
+    for name in mods_dirs:
+        (game_dir / "mods" / name).mkdir(parents=True, exist_ok=True)
+    return game_dir
+
+
+def _install_old_plugin(game_dir: Path, version: str = PREVIOUS_VERSION,
+                        mod_version: str = "1.0.0") -> Path:
+    """在旧版本目录放一个已装的 wotban 插件（证明「之前装过」）。"""
+    path = game_dir / "mods" / version / ("wotban_bridge_%s_%s.wotmod" % (mod_version, version))
+    path.write_bytes(b"old installed plugin package")
+    return path
+
+
+def test_state_version_updated_when_new_version_dir_empty(tmp_path):
+    """游戏升级后（旧目录装过、新目录没有）：reason=version_updated + 中文「请安装新版本插件」。
+
+    弄红：把旧目录里的插件删掉（用户从没装过）⇒ 必须回到 not_installed。
+    """
+    from src import plugin_install as pi
+
+    project_root = _make_project(tmp_path)
+    game_dir = _make_upgraded_game_dir(tmp_path)
+    _install_old_plugin(game_dir)
+    _make_local_dist(project_root, payload=_make_wotmod(),
+                     file_name="wotban_bridge_1.0.0_%s.wotmod" % UPGRADED_VERSION)
+    state = pi.detect_plugin_state(cfg=_make_cfg(project_root, game_dir))
+    assert state.game_version == UPGRADED_VERSION
+    assert state.reason == pi.REASON_VERSION_UPDATED
+    assert state.can_install is True
+    assert state.installed is False
+    assert "检测到游戏版本已更新（%s → %s），请安装新版本插件" % (
+        PREVIOUS_VERSION, UPGRADED_VERSION) in state.message, state.message
+    assert "wotban_bridge_1.0.0_%s.wotmod" % UPGRADED_VERSION in state.message
+
+    # 弄红对照：旧目录没有插件 ⇒ 不是「版本更新」而是「未安装」
+    (game_dir / "mods" / PREVIOUS_VERSION / (
+        "wotban_bridge_1.0.0_%s.wotmod" % PREVIOUS_VERSION)).unlink()
+    plain = pi.detect_plugin_state(cfg=_make_cfg(project_root, game_dir))
+    assert plain.reason == pi.REASON_NOT_INSTALLED, plain.reason
+
+
+def test_state_token_missing_keeps_install_action(tmp_path):
+    """已装 wotmod 但 token 缺失：reason=token_missing、可安装、文案要求补装一次。
+
+    弄红：把 token 写回去 ⇒ 必须变回 ok（按钮隐藏由界面侧锁，见 GUI 用例）。
+    """
+    from src import plugin_install as pi
+
+    project_root = _make_project(tmp_path)
+    game_dir = _make_upgraded_game_dir(tmp_path, mods_dirs=(UPGRADED_VERSION,))
+    payload = _make_wotmod()
+    _make_local_dist(project_root, payload=payload,
+                     file_name="wotban_bridge_1.0.0_%s.wotmod" % UPGRADED_VERSION)
+    (game_dir / "mods" / UPGRADED_VERSION / (
+        "wotban_bridge_1.0.0_%s.wotmod" % UPGRADED_VERSION)).write_bytes(payload)
+    cfg = _make_cfg(project_root, game_dir)
+
+    state = pi.detect_plugin_state(cfg=cfg)
+    assert state.installed is True
+    assert state.reason == pi.REASON_TOKEN_MISSING
+    assert state.can_install is True
+    assert state.message.startswith(pi.TOKEN_MISSING_MESSAGE), state.message
+
+    # 安装动作真的把 token 补上
+    result = pi.install_plugin(cfg=cfg)
+    assert result["ok"] is True, result
+    assert result["token_created"] is True
+    token_path = game_dir / "mods" / UPGRADED_VERSION / pi.BRIDGE_TOKEN_FILE_NAME
+    assert token_path.is_file()
+    assert re.fullmatch(r"[0-9a-f]{32}", pi.read_bridge_token(token_path))
+
+    after = pi.detect_plugin_state(cfg=cfg)
+    assert after.reason == pi.REASON_OK, after.reason
+
+
+def test_install_compatible_copy_renames_into_new_version_dir(tmp_path):
+    """本地无 2.4.2.1 精确条目：把 2.4.2.0 的兼容包复制改名进 mods\\2.4.2.1\\。
+
+    判据：目标名 = wotban_bridge_<插件版本>_2.4.2.1.wotmod、字节与源包一致、source=compatible、
+    旧版本目录（2.4.2.0 的包与 token）一个字节都不动、新目录写出 token。
+    """
+    from src import plugin_install as pi
+
+    project_root = _make_project(tmp_path)
+    game_dir = _make_upgraded_game_dir(tmp_path)
+    old_plugin = _install_old_plugin(game_dir)
+    old_token = game_dir / "mods" / PREVIOUS_VERSION / pi.BRIDGE_TOKEN_FILE_NAME
+    old_token.write_text("a" * 32 + "\n", encoding="utf-8")
+    old_token_bytes = old_token.read_bytes()
+
+    package = _make_wotmod()
+    _make_local_dist(project_root, payload=package,
+                     file_name="wotban_bridge_1.0.0_%s.wotmod" % PREVIOUS_VERSION)
+
+    cfg = _make_cfg(project_root, game_dir)
+    before = pi.detect_plugin_state(cfg=cfg)
+    assert before.reason == pi.REASON_VERSION_UPDATED
+    assert "可兼容复制" in before.message, before.message
+    assert "wotban_bridge_1.0.0_%s.wotmod" % UPGRADED_VERSION in before.message
+
+    result = pi.install_plugin(cfg=cfg)
+    assert result["ok"] is True, result
+    assert result["source"] == "compatible", result
+    assert result["game_version"] == UPGRADED_VERSION
+    target = Path(result["target"])
+    assert target == game_dir / "mods" / UPGRADED_VERSION / (
+        "wotban_bridge_1.0.0_%s.wotmod" % UPGRADED_VERSION), target
+    assert target.read_bytes() == package, "兼容复制必须是原包字节（sha256 不变）"
+    assert "兼容复制" in result["message"], result["message"]
+    # 审计后修订：兼容包先物化成「当前版本文件名」落进 plugin_dist（字节不变），
+    # 之后本地精确命中即可走普通 sha256 校验/安装。
+    materialized = project_root / "plugin_dist" / (
+        "wotban_bridge_1.0.0_%s.wotmod" % UPGRADED_VERSION)
+    assert materialized.is_file(), "兼容包必须物化成当前版本文件名"
+    assert materialized.read_bytes() == package
+    index = pi.load_plugin_index(project_root / "plugin_dist")
+    assert pi._find_index_entry(index, materialized.name) is not None, \
+        "物化后的兼容包也要登记进 index.json（否则本地命中零校验）"
+    # 旧版本目录原样不动（不删旧包、不改旧 token）
+    assert old_plugin.read_bytes() == b"old installed plugin package"
+    assert old_token.read_bytes() == old_token_bytes
+    # 新版本目录写出 token
+    assert (game_dir / "mods" / UPGRADED_VERSION / pi.BRIDGE_TOKEN_FILE_NAME).is_file()
+    assert not list((game_dir / "mods" / UPGRADED_VERSION).glob("*.part"))
+
+    after = pi.detect_plugin_state(cfg=cfg)
+    assert after.reason == pi.REASON_OK
+    assert after.installed_files == ("wotban_bridge_1.0.0_%s.wotmod" % UPGRADED_VERSION,)
+
+
+def test_install_after_version_update_uses_new_dir_not_old(tmp_path):
+    """本地已有 2.4.2.1 精确条目：安装只落 mods\\2.4.2.1\\，旧目录（2.4.2.0）不新增不改动。"""
+    from src import plugin_install as pi
+
+    project_root = _make_project(tmp_path)
+    game_dir = _make_upgraded_game_dir(tmp_path)
+    old_plugin = _install_old_plugin(game_dir)
+    old_files_before = sorted(path.name for path in
+                              (game_dir / "mods" / PREVIOUS_VERSION).iterdir())
+    payload = _make_wotmod()
+    _make_local_dist(project_root, payload=payload,
+                     file_name="wotban_bridge_1.0.0_%s.wotmod" % UPGRADED_VERSION)
+
+    result = pi.install_plugin(cfg=_make_cfg(project_root, game_dir))
+    assert result["ok"] is True, result
+    target = Path(result["target"])
+    assert target.parent == game_dir / "mods" / UPGRADED_VERSION
+    assert target.name == "wotban_bridge_1.0.0_%s.wotmod" % UPGRADED_VERSION
+    # 旧目录：文件清单不变、旧包内容不变
+    assert sorted(path.name for path in
+                  (game_dir / "mods" / PREVIOUS_VERSION).iterdir()) == old_files_before
+    assert old_plugin.read_bytes() == b"old installed plugin package"
+
+
+def test_install_targets_actual_mods_dir_when_version_xml_conflicts(tmp_path):
+    """version.xml 写 2.4.2.1 但 mods 只有 2.4.2.0：按实际目录装，且文案带告警（P1-2）。
+
+    弄红：把安装目标改成「按 version.xml 建 mods\\2.4.2.1\\」⇒ 目标断言与
+    「2.4.2.1 目录不存在」断言同时变红。
+    """
+    from src import plugin_install as pi
+
+    project_root = _make_project(tmp_path)
+    game_dir = _make_upgraded_game_dir(tmp_path, mods_dirs=(PREVIOUS_VERSION,))
+    payload = _make_wotmod()
+    _make_local_dist(project_root, payload=payload,
+                     file_name="wotban_bridge_1.0.0_%s.wotmod" % PREVIOUS_VERSION)
+    cfg = _make_cfg(project_root, game_dir)
+
+    state = pi.detect_plugin_state(cfg=cfg)
+    assert state.game_version == PREVIOUS_VERSION, "版本口径必须以 mods 实际目录为准"
+    assert state.version_warning, "version.xml 与 mods 不一致时必须给告警"
+    assert "version.xml 写的是 %s" % UPGRADED_VERSION in state.message, state.message
+
+    result = pi.install_plugin(cfg=cfg)
+    assert result["ok"] is True, result
+    target = Path(result["target"])
+    assert target.parent == game_dir / "mods" / PREVIOUS_VERSION
+    assert not (game_dir / "mods" / UPGRADED_VERSION).exists(), \
+        "绝不能按 version.xml 新建/写入一个不存在的版本目录"
+
+
+def test_update_plugin_dist_refused_without_game_runtime(tmp_path, monkeypatch):
+    """游戏侧没有 win64\\python27.dll：兼容判据无法确认 ⇒ 拒绝兼容复制、提示等待适配。
+
+    弄红：把 python27.dll 建出来 ⇒ 同一包必须能兼容复制成功（见上一条用例）。
+    """
+    from src import plugin_install as pi
+
+    project_root = _make_project(tmp_path)
+    game_dir = _make_upgraded_game_dir(tmp_path, mods_dirs=(UPGRADED_VERSION,),
+                                       with_runtime=False)
+    _make_local_dist(project_root, payload=_make_wotmod(),
+                     file_name="wotban_bridge_1.0.0_%s.wotmod" % PREVIOUS_VERSION)
+    remote = _make_remote(tmp_path, payload=_make_wotmod(),
+                          file_name="wotban_bridge_0.1.1_2.3.0.0.wotmod")
+    monkeypatch.setattr(pi, "PLUGIN_REMOTE_INDEX_URL", remote["index_url"])
+    monkeypatch.setattr(pi, "PLUGIN_REMOTE_BASE_URL", remote["base_url"])
+    ensure = pi.ensure_plugin_file(
+        UPGRADED_VERSION, dist_dir=project_root / "plugin_dist",
+        index_url=remote["index_url"], base_url=remote["base_url"],
+        allow_compatible=True, game_dir=game_dir)
+    assert ensure["ok"] is False, ensure
+    assert "请等待插件适配" in ensure["message"], ensure["message"]
+    assert "python27.dll" in ensure["message"], ensure["message"]
+
+    # 安装链路（GUI 点「安装插件」的同一条路）同样必须拒绝，且不往游戏目录写文件
+    result = pi.install_plugin(cfg=_make_cfg(project_root, game_dir), timeout_s=10.0)
+    assert result["ok"] is False, result
+    assert "请等待插件适配" in result["message"], result["message"]
+    assert not list((game_dir / "mods" / UPGRADED_VERSION).glob("*.wotmod"))
+    assert not list(game_dir.rglob("*.part"))
+
+
+def test_compatible_copy_refused_when_pyc_magic_mismatch(tmp_path):
+    """包内 pyc 是 py3.12 magic：与游戏运行时（py2.7）不一致 ⇒ 拒绝，绝不硬装。
+
+    弄红：把包换成 py2.7 magic ⇒ 同用例的 ensure 必须 ok（见兼容复制成功用例）。
+    """
+    from src import plugin_install as pi
+
+    project_root = _make_project(tmp_path)
+    game_dir = _make_upgraded_game_dir(tmp_path, mods_dirs=(UPGRADED_VERSION,))
+    _make_local_dist(project_root, payload=_make_wotmod(PY312_MAGIC),
+                     file_name="wotban_bridge_1.0.0_%s.wotmod" % PREVIOUS_VERSION)
+    remote = _make_remote(tmp_path, payload=_make_wotmod(),
+                          file_name="wotban_bridge_0.1.1_2.3.0.0.wotmod")
+    ensure = pi.ensure_plugin_file(
+        UPGRADED_VERSION, dist_dir=project_root / "plugin_dist",
+        index_url=remote["index_url"], base_url=remote["base_url"],
+        allow_compatible=True, game_dir=game_dir)
+    assert ensure["ok"] is False, ensure
+    assert "pyc magic" in ensure["message"] and "不一致" in ensure["message"], ensure["message"]
+    assert "请等待插件适配" in ensure["message"], ensure["message"]
+    assert not list((game_dir / "mods" / UPGRADED_VERSION).glob("*.wotmod")), \
+        "判据不通过时不得往游戏目录写任何 wotmod"
+
+
+def test_ensure_remote_download_writes_back_index_entry(tmp_path):
+    """远端下载成功后回写本地 index.json；之后本地命中会按 sha256 校验（P1-3）。
+
+    弄红：去掉回写 ⇒ 篡改下载文件后本地命中仍被认可（ok=True、source=local）。
+    """
+    from src import plugin_install as pi
+
+    project_root = _make_project(tmp_path)
+    dist_dir = project_root / "plugin_dist"
+    _make_local_dist(project_root, payload=b"old package",
+                     file_name="wotban_bridge_1.0.0_%s.wotmod" % PREVIOUS_VERSION)
+    payload = _make_wotmod()
+    remote = _make_remote(tmp_path, payload=payload,
+                          file_name="wotban_bridge_1.0.0_%s.wotmod" % UPGRADED_VERSION)
+
+    result = pi.ensure_plugin_file(
+        UPGRADED_VERSION, project_root=project_root,
+        index_url=remote["index_url"], base_url=remote["base_url"])
+    assert result["ok"] is True, result
+    assert result["source"] == "remote"
+    assert result.get("index_written") is True, result
+
+    index = pi.load_plugin_index(dist_dir)
+    entry = pi._find_index_entry(index, "wotban_bridge_1.0.0_%s.wotmod" % UPGRADED_VERSION)
+    assert entry is not None, "下载成功后必须把条目回写 index.json"
+    assert entry["sha256"] == hashlib.sha256(payload).hexdigest()
+    assert entry["size"] == len(payload)
+    assert pi._find_index_entry(
+        index, "wotban_bridge_1.0.0_%s.wotmod" % PREVIOUS_VERSION) is not None, \
+        "回写不得丢掉原有条目"
+
+    # 之后本地命中：篡改文件必须被 sha256 抓到（远端不可用时以失败告终，而不是 ok=local）
+    target = dist_dir / ("wotban_bridge_1.0.0_%s.wotmod" % UPGRADED_VERSION)
+    target.write_bytes(b"tampered")
+    dead = (tmp_path / "dead-index.json").resolve().as_uri()
+    again = pi.ensure_plugin_file(
+        UPGRADED_VERSION, project_root=project_root, index_url=dead, base_url=dead)
+    assert again["ok"] is False, again
+    assert "校验失败" in again["message"] or "sha256" in again["message"], again["message"]
+
+
+def test_sync_preserves_dist_only_release_entries(tmp_path):
+    """sync 重建 index 时不得丢掉「plugin_dist 有文件、plugin/dist 没有」的发行条目。
+
+    场景：2.4.2.1 条目是 2.4.2.0 同内容改名补发的（plugin/dist 里只有 2.4.2.0），
+    一次普通 sync 若把 index 重建为「只剩源目录条目」，新版本条目就没了。
+    弄红：去掉 sync 的合并保留逻辑 ⇒ index 里只剩 2.4.2.0。
+    """
+    from src import plugin_install as pi
+
+    sync = _load_sync_module()
+    project_root = tmp_path / "fake_project"
+    source = project_root / "plugin" / "dist"
+    source.mkdir(parents=True)
+    source_name = "wotban_bridge_1.0.0_%s.wotmod" % PREVIOUS_VERSION
+    (source / source_name).write_bytes(PAYLOAD)
+    dist = project_root / "plugin_dist"
+    dist.mkdir(parents=True)
+    upgraded_name = "wotban_bridge_1.0.0_%s.wotmod" % UPGRADED_VERSION
+    upgraded_payload = _make_wotmod()
+    (dist / upgraded_name).write_bytes(upgraded_payload)
+    pi.write_plugin_index(dist, [{
+        "file": upgraded_name,
+        "sha256": hashlib.sha256(upgraded_payload).hexdigest(),
+        "size": len(upgraded_payload),
+    }], updated_at="2026-12-02")
+
+    report = sync.sync_plugin_dist(source_dir=source, dist_dir=dist)
+    assert report["ok"] is True, report
+    assert report["index_action"] == "written", report
+    index = json.loads((dist / "index.json").read_text(encoding="utf-8"))
+    files = [entry["file"] for entry in index["plugins"]]
+    assert upgraded_name in files, "重建 index 不得丢掉手工补发的 2.4.2.1 条目"
+    assert source_name in files
+    assert sync.check_plugin_dist(source_dir=source, dist_dir=dist)["ok"] is True
+
+    # 幂等：条目齐全后再次 sync 不重写
+    again = sync.sync_plugin_dist(source_dir=source, dist_dir=dist)
+    assert again["ok"] is True and again["index_action"] == "skipped", again
+
+# ============================================================ 审计后修订（2026-12-02 T5b）
+# ① 兼容复制的**方向**：只允许「游戏版本 ≤ 当前客户端版本」的包；只有更新版本的包 ⇒ 拒绝；
+# ② A3 硬校验（起错名/游戏版本不匹配 ⇒ 拒绝）必须有能弄红的用例；
+# ③ 远端条目缺 sha256/size ⇒ 直接拒绝下载，不再「跳过校验放行」；
+# ④ CLI `--ensure` 与安装/GUI 对齐：同样启用兼容复制。
+def test_compatible_copy_refused_when_only_newer_package_exists(tmp_path, monkeypatch):
+    """目标客户端 2.4.1.0、本地只有 2.4.2.1 的包：**不能**把它装进旧客户端。
+
+    期望：拒绝并提示「请先更新游戏或等待插件适配」，游戏目录零写入；远端也无匹配条目。
+
+    弄红：去掉 `_list_compatible_candidates` 的方向过滤（把更新版本包也当候选）⇒
+    兼容复制会成功，本条必红。
+    """
+    from src import plugin_install as pi
+
+    project_root = _make_project(tmp_path)
+    older_client = "2.4.1.0"
+    game_dir = tmp_path / "game-241"
+    (game_dir / "mods" / older_client).mkdir(parents=True)
+    (game_dir / "win64").mkdir()
+    (game_dir / "win64" / "python27.dll").write_bytes(b"fake py27 runtime dll")
+    (game_dir / "version.xml").write_bytes(
+        (VERSION_XML_TEMPLATE % older_client).encode("utf-8"))
+    # 本地发行目录只有「比客户端更新」的 2.4.2.1 包（真实 py2.7 wotmod，内容本身兼容）
+    _make_local_dist(project_root, payload=_make_wotmod(),
+                     file_name="wotban_bridge_1.0.0_%s.wotmod" % UPGRADED_VERSION)
+    remote = _make_remote(tmp_path, payload=_make_wotmod(),
+                          file_name="wotban_bridge_0.1.1_2.3.0.0.wotmod")
+    cfg = _make_cfg(project_root, game_dir)
+
+    state = pi.detect_plugin_state(cfg=cfg)
+    assert state.game_version == older_client
+    assert "请先更新游戏或等待插件适配" in state.message, state.message
+
+    ensure = pi.ensure_plugin_file(
+        older_client, dist_dir=project_root / "plugin_dist",
+        index_url=remote["index_url"], base_url=remote["base_url"],
+        allow_compatible=True, game_dir=game_dir)
+    assert ensure["ok"] is False, ensure
+    assert "请先更新游戏或等待插件适配" in ensure["message"], ensure["message"]
+
+    monkeypatch.setattr(pi, "PLUGIN_REMOTE_INDEX_URL", remote["index_url"])
+    monkeypatch.setattr(pi, "PLUGIN_REMOTE_BASE_URL", remote["base_url"])
+    result = pi.install_plugin(cfg=cfg, timeout_s=10.0)
+    assert result["ok"] is False, result
+    assert "请先更新游戏或等待插件适配" in result["message"], result["message"]
+    assert not list((game_dir / "mods" / older_client).glob("*.wotmod")), "不得写入旧客户端目录"
+    assert not list((game_dir / "mods" / older_client).glob("*.token"))
+    assert not (project_root / "plugin_dist" / (
+        "wotban_bridge_1.0.0_%s.wotmod" % older_client)).exists(), \
+        "拒绝时不得在发行目录物化当前版本文件"
+
+
+@pytest.mark.parametrize("bad_name, expected_word", [
+    ("wotban_bridge_1.0.0_%s.wotmod" % PREVIOUS_VERSION, "不匹配"),
+    ("mod_payload.bin", "不合法"),
+])
+def test_install_rejects_bad_target_name(tmp_path, monkeypatch, bad_name, expected_word):
+    """A3 硬校验：ensure 返回的目标名「游戏版本不对/不合命名」时必须拒绝、零写入。
+
+    弄红（审计实测的洞）：把 `parsed_target is None or parsed_target[1] != version`
+    改成恒 False ⇒ 会把起错名的文件复制进新版本目录，本条必红。
+    """
+    from src import plugin_install as pi
+
+    project_root = _make_project(tmp_path)
+    game_dir = _make_upgraded_game_dir(tmp_path, mods_dirs=(UPGRADED_VERSION,))
+    staged = tmp_path / "staged" / ("wotban_bridge_1.0.0_%s.wotmod" % UPGRADED_VERSION)
+    staged.parent.mkdir(parents=True)
+    staged.write_bytes(_make_wotmod())
+
+    def fake_ensure(game_version, **kwargs):
+        return {"ok": True, "path": str(staged), "source": "compatible",
+                "target_name": bad_name, "message": "fake ensure"}
+
+    monkeypatch.setattr(pi, "ensure_plugin_file", fake_ensure)
+    result = pi.install_plugin(cfg=_make_cfg(project_root, game_dir))
+    assert result["ok"] is False, result
+    assert expected_word in result["message"], result["message"]
+    version_dir = game_dir / "mods" / UPGRADED_VERSION
+    assert not list(version_dir.glob("*.wotmod")), "硬校验失败不得往游戏目录写 wotmod"
+    assert not list(version_dir.glob("*.token")), "硬校验失败不得写 token"
+    assert str(version_dir) not in result["target"]
+
+
+def test_ensure_remote_entry_without_sha256_is_rejected(tmp_path):
+    """远端条目缺 sha256：直接拒绝下载（不再「跳过校验放行」），目标文件不落盘。
+
+    弄红：把 `if not expected_sha or expected_size < 0:` 改成恒 False ⇒ 会下载并
+    返回 ok=True，本条必红。
+    """
+    from src import plugin_install as pi
+
+    project_root = _make_project(tmp_path)
+    remote = _make_remote(tmp_path, payload=_make_wotmod(),
+                          file_name="wotban_bridge_1.0.0_%s.wotmod" % UPGRADED_VERSION)
+    index_path = remote["dir"] / "index.json"
+    payload = json.loads(index_path.read_text(encoding="utf-8"))
+    payload["plugins"][0]["sha256"] = ""
+    index_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+                          encoding="utf-8")
+
+    result = pi.ensure_plugin_file(
+        UPGRADED_VERSION, project_root=project_root,
+        index_url=remote["index_url"], base_url=remote["base_url"])
+    assert result["ok"] is False, result
+    assert "缺少 sha256" in result["message"], result["message"]
+    assert not (project_root / "plugin_dist" / (
+        "wotban_bridge_1.0.0_%s.wotmod" % UPGRADED_VERSION)).exists()
+    assert not list((project_root / "plugin_dist").glob("*.part"))
+
+
+def test_cli_ensure_uses_compatible_copy(tmp_path, capsys):
+    """CLI `--ensure` 与安装/GUI 对齐：本地只有 2.4.2.0 包时也应兼容复制出 2.4.2.1 文件。
+
+    判据：exit=0、`source="compatible"`、plugin_dist 里出现 wotban_bridge_1.0.0_2.4.2.1.wotmod，
+    index.json 也登记了该文件（之后本地命中走 sha256 校验）。
+
+    弄红：`_cmd_ensure` 不传 `allow_compatible=True` ⇒ 会走远端并失败，本条必红。
+    """
+    from src import plugin_install as pi
+
+    project_root = _make_project(tmp_path)
+    game_dir = _make_upgraded_game_dir(tmp_path, mods_dirs=(UPGRADED_VERSION,))
+    package = _make_wotmod()
+    _make_local_dist(project_root, payload=package,
+                     file_name="wotban_bridge_1.0.0_%s.wotmod" % PREVIOUS_VERSION)
+    remote = _make_remote(tmp_path, payload=_make_wotmod(),
+                          file_name="wotban_bridge_0.1.1_2.3.0.0.wotmod")
+
+    code = pi.main([
+        "--ensure", "--json",
+        "--game-version", UPGRADED_VERSION,
+        "--game-dir", str(game_dir),
+        "--project-root", str(project_root),
+        "--index-url", remote["index_url"],
+        "--base-url", remote["base_url"],
+    ])
+    output = json.loads(capsys.readouterr().out)
+    assert code == 0, output
+    assert output["ok"] is True, output
+    assert output["source"] == "compatible", output
+    materialized = project_root / "plugin_dist" / (
+        "wotban_bridge_1.0.0_%s.wotmod" % UPGRADED_VERSION)
+    assert materialized.is_file(), "CLI --ensure 必须把兼容包物化成当前版本文件名"
+    assert materialized.read_bytes() == package
+    index = pi.load_plugin_index(project_root / "plugin_dist")
+    entry = pi._find_index_entry(index, materialized.name)
+    assert entry is not None and entry["sha256"] == hashlib.sha256(package).hexdigest()

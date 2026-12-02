@@ -49,7 +49,10 @@ T20 模块尚未就绪时本页不崩：无 controller 时中文提示「桥接�
 """
 from __future__ import annotations
 
+import json
+import os
 import sys
+import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -182,6 +185,41 @@ STATUS_RESTORED_READY_FMT = ("状态：" + RESTORED_NOTE + " · %d 人 · 命中
 STATUS_RESTORED_ENDED = "状态：" + RESTORED_NOTE + " · 对局已结束 · 本局结果已保留"
 STATUS_RESTORED_MESSAGE = "实时对局：已恢复上一局（离线缓存），正在匹配封禁记录…"
 
+# 监听失败（端口被占用 = 多半是另一个工具实例还在跑）时的**诚实状态**。
+# 2026-12-01 用户实测缺陷：开了两个工具窗口 → 后启动的那个绑不上 39301，
+# 界面只在启动瞬间闪一下「监听启动失败」，随后被「已恢复上一局（离线缓存）· 30 人 ·
+# 命中 2 人」覆盖，徽标还写着「本局进行中」⇒ 用户看到的是**永不变化的上一局昵称**，
+# 却以为在实时刷新。规矩：只要没在监听，状态行与徽标都必须说清「这是缓存、不会更新」。
+STATUS_LISTEN_FAILED_CACHE_FMT = (
+    "状态：监听启动失败 · 端口 %d 被占用 · 当前显示的是缓存的上一局"
+    "（%d 人 · 命中 %d 人），不会随对局更新"
+)
+STATUS_LISTEN_FAILED_CACHE_NO_MATCH_FMT = (
+    "状态：监听启动失败 · 端口 %d 被占用 · 当前显示的是缓存的上一局"
+    "（%d 人 · 封禁匹配不可用），不会随对局更新"
+)
+STATUS_LISTEN_FAILED_CACHE_OWNER_FMT = (
+    "状态：监听启动失败 · 端口 %d 被另一个本工具实例（PID %s）占用 · 当前显示的是缓存的上一局"
+    "（%d 人 · 命中 %d 人），不会随对局更新"
+)
+LISTEN_WARNING_BUSY_FMT = (
+    "⚠ 未在监听 127.0.0.1:%d：端口被占用。下面显示的是缓存的上一局，不会随对局更新。"
+    "关闭占用端口的程序后点「重试监听」。"
+)
+LISTEN_WARNING_OWNER_FMT = (
+    "⚠ 未在监听 127.0.0.1:%d：另一个本工具实例（PID %s）正在接收实时数据。"
+    "下面显示的是缓存的上一局，不会随对局更新。关掉那个实例后点「重试监听」。"
+)
+LISTEN_WARNING_LISTENING = ""
+RETRY_LISTEN_BUTTON_TEXT = "重试监听"
+RETRY_LISTEN_TOOLTIP = "重新绑定 127.0.0.1 本机端口（关掉占用端口的另一个窗口后再点）"
+RETRY_LISTEN_STILL_FAILED_FMT = "重试监听仍失败：端口 %d 仍被占用（另一个工具窗口还没关？）"
+RETRY_LISTEN_DONE_FMT = "实时对局桥接已重新启动：监听 127.0.0.1:%d"
+# 徽标：缓存上一局（未结束）时**不许**再写「本局进行中」（那是没有数据在更新时的谎话）。
+BADGE_RESTORED = "上一局缓存"
+# 端口占用者档案（本机回环、仅本目录内自用）：谁在监听、PID 多少，供第二个实例说明情况。
+BRIDGE_OWNER_FILE_NAME = "live_bridge_owner.json"
+
 # 插件安装（需求3）：状态行文案 + 「安装插件」按钮。文案均为可直接显示的中文提示。
 PLUGIN_BUTTON_TEXT = "安装插件"
 PLUGIN_BUTTON_BUSY_TEXT = "正在安装…"
@@ -239,12 +277,21 @@ PLUGIN_CONSENT_CANCEL_HINT = "取消（不会写入任何文件）"
 PLUGIN_CONSENT_CANCELLED_TEXT = "插件：已取消安装（未写入任何文件）"
 PLUGIN_CONSENT_SAFE_NOTE = "默认选中「取消」；只有点「我了解，继续安装」才会开始安装。"
 # 按钮显示按 reason 判定（而不是 installed 布尔）：ok=已安装隐藏；
-# not_installed / mismatch=可一键安装（mismatch 用 state.message 提示修复版本）；
+# not_installed / mismatch / version_updated / token_missing=可一键安装
+# （mismatch / version_updated 用 state.message 提示修复；token_missing 提示补装 token）；
 # no_game_dir / no_version / 其它=无法自动安装，隐藏并给中文引导。
 PLUGIN_REASON_OK = "ok"
 PLUGIN_REASON_NOT_INSTALLED = "not_installed"
 PLUGIN_REASON_MISMATCH = "mismatch"
-PLUGIN_INSTALLABLE_REASONS = (PLUGIN_REASON_NOT_INSTALLED, PLUGIN_REASON_MISMATCH)
+# 2026-12-02：游戏版本更新（新 mods 目录没插件、旧目录装过）+ 已装但 token 缺失。
+PLUGIN_REASON_VERSION_UPDATED = "version_updated"
+PLUGIN_REASON_TOKEN_MISSING = "token_missing"
+PLUGIN_INSTALLABLE_REASONS = (
+    PLUGIN_REASON_NOT_INSTALLED,
+    PLUGIN_REASON_MISMATCH,
+    PLUGIN_REASON_VERSION_UPDATED,
+    PLUGIN_REASON_TOKEN_MISSING,
+)
 # 这些 reason 表示「无法自动安装」，需要引导用户先选择游戏目录（message 缺该引导时补上）。
 PLUGIN_GUIDE_REASONS = ("no_game_dir", "no_version")
 
@@ -376,6 +423,85 @@ def resolve_data_dir(service: Any) -> Optional[Path]:
     return _coerce_data_dir(value)
 
 
+def bridge_owner_path(data_dir: Any) -> Optional[Path]:
+    """端口占用者档案路径 ``<data_dir>/live_bridge_owner.json``（无 data_dir 返回 None）。"""
+    path = _coerce_data_dir(data_dir)
+    if path is None:
+        return None
+    return path / BRIDGE_OWNER_FILE_NAME
+
+
+def read_bridge_owner(data_dir: Any) -> dict:
+    """读上一份端口占用者档案；缺失 / 损坏 / 字段非法一律返回空 dict（不抛异常）。"""
+    path = bridge_owner_path(data_dir)
+    if path is None:
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    pid = to_int(raw.get("pid"))
+    port = to_int(raw.get("port"))
+    if pid is None or pid <= 0 or port is None or port <= 0:
+        return {}
+    return {"pid": pid, "port": port, "started_at": str(raw.get("started_at") or "")}
+
+
+def write_bridge_owner(data_dir: Any, port: int, pid: Optional[int] = None) -> None:
+    """记录「是谁在监听这个端口」（失败忽略：只是给第二个实例看的一句解释）。"""
+    path = bridge_owner_path(data_dir)
+    if path is None:
+        return
+    payload = {"pid": int(pid or os.getpid()), "port": int(port), "started_at": now_text()}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def clear_bridge_owner(data_dir: Any) -> None:
+    """监听正常停止时删掉占用者档案（幂等；不存在 / 删不掉都不抛异常）。"""
+    path = bridge_owner_path(data_dir)
+    if path is None:
+        return
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def pid_alive(pid: Any) -> bool:
+    """PID 是否还活着（只查询、不结束；Windows 用 OpenProcess，其它平台用 os.kill(pid, 0)）。"""
+    value = to_int(pid)
+    if value is None or value <= 0:
+        return False
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            handle = kernel32.OpenProcess(0x1000, False, int(value))  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                return False
+            kernel32.CloseHandle(handle)
+            return True
+        except Exception:  # noqa: BLE001 - 查询失败按「无法确认」处理
+            return False
+    try:
+        os.kill(int(value), 0)
+    except (OSError, ProcessLookupError):
+        return False
+    return True
+
+
+def now_text() -> str:
+    """当前本地时间文案（档案里只写给人看，不参与任何判定）。"""
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
 class PluginConsentDialog(QDialog):
     """插件安装知情 / 同意弹窗（**安装前的唯一闸门**，默认焦点在「取消」）。
 
@@ -453,7 +579,8 @@ class PluginConsentDialog(QDialog):
         self.cancel_button.setFocus()
 
     def _is_mismatch(self) -> bool:
-        return self._reason == PLUGIN_REASON_MISMATCH
+        """「需要重装」语境（版本不匹配 / 游戏版本已更新）：用重装短文案。"""
+        return self._reason in (PLUGIN_REASON_MISMATCH, PLUGIN_REASON_VERSION_UPDATED)
 
     def _intro_text(self) -> str:
         """版本不匹配时用短引导，其它情况用通用说明。"""
@@ -482,11 +609,14 @@ class PluginConsentDialog(QDialog):
 
 
 def plugin_consent_sections(reason: str = "", game_version: str = "") -> tuple:
-    """返回安装知情四块（标题, 正文）；版本不匹配时正文相同、卸载块补目标版本。
+    """返回安装知情四块（标题, 正文）；版本更新/不匹配时正文相同、卸载块补目标版本。
 
     放在模块级便于测试与文档直接引用（不在函数内嵌套定义）。
+    2026-12-02：``version_updated``（游戏升级后首次安装）与 ``mismatch`` 同属「重装」语境，
+    共用同一套短文案（四块风险说明照常给，不能因为版本更新就少给一次知情）。
     """
-    if reason != PLUGIN_REASON_MISMATCH or not game_version:
+    if reason not in (PLUGIN_REASON_MISMATCH, PLUGIN_REASON_VERSION_UPDATED) \
+            or not game_version:
         return tuple(PLUGIN_CONSENT_SECTIONS)
     sections = []
     for title, body in PLUGIN_CONSENT_SECTIONS:
@@ -548,6 +678,8 @@ class LiveBattlePage(QWidget):
         self._listening = False
         self._listen_requested = False
         self._listener_error = ""
+        # 监听失败态（端口被占用）：一旦为 True，状态行 / 徽标一律不得再假装「本局进行中」。
+        self._listen_failed = False
         self._port = LIVE_DEFAULT_PORT
         # 明细面板「军团档案 / 综合战绩」两块（与录像回放 / 查昵称共用同一份卡片）：
         # 按需联网、本会话缓存、相邻请求 ≥2 秒；实时页不自动点查（口径与录像页一致）。
@@ -607,6 +739,23 @@ class LiveBattlePage(QWidget):
         plugin_layout.addWidget(self.plugin_label, 1)
         plugin_layout.addWidget(self.install_plugin_button)
         card_layout.addLayout(plugin_layout)
+
+        # 监听失败警示条（2026-12-01）：端口被占用时不弹窗、不臆测，直接在页面上说清
+        # 「没在监听 ⇒ 下面是缓存、不会更新」，并给一个「重试监听」按钮（关掉另一个窗口后点）。
+        listen_row = QHBoxLayout()
+        listen_row.setContentsMargins(0, 0, 0, 0)
+        listen_row.setSpacing(8)
+        self.listen_warning_label = QLabel(LISTEN_WARNING_LISTENING)
+        self.listen_warning_label.setObjectName("WarnHint")
+        self.listen_warning_label.setWordWrap(True)
+        self.listen_warning_label.setVisible(False)
+        self.retry_listen_button = QPushButton(RETRY_LISTEN_BUTTON_TEXT)
+        self.retry_listen_button.setObjectName("Ghost")
+        self.retry_listen_button.setToolTip(RETRY_LISTEN_TOOLTIP)
+        self.retry_listen_button.setVisible(False)
+        listen_row.addWidget(self.listen_warning_label, 1)
+        listen_row.addWidget(self.retry_listen_button)
+        card_layout.addLayout(listen_row)
         outer.addWidget(status_card)
 
         # 左：左右双队 7 列面板（实时页专用，不再复用录像页 24 列结果表）；
@@ -641,6 +790,7 @@ class LiveBattlePage(QWidget):
 
     def _connect_signals(self) -> None:
         self.install_plugin_button.clicked.connect(self._on_install_plugin_clicked)
+        self.retry_listen_button.clicked.connect(self._on_retry_listen_clicked)
         if self.teams_panel.player_selected is not None:
             self.teams_panel.player_selected.connect(self._on_player_selected)
         if self.teams_panel.filter_changed is not None:
@@ -834,6 +984,7 @@ class LiveBattlePage(QWidget):
             result = self._controller_running(controller)
         self._listening = bool(result)
         if self._listening:
+            self._mark_listen_ok()
             self._set_badge(BADGE_LISTENING, "real")
             self._set_status(STATUS_LISTENING_FMT % self._port)
             if not self._matches:
@@ -841,15 +992,103 @@ class LiveBattlePage(QWidget):
             self._emit_status_message("实时对局桥接已启动：监听 127.0.0.1:%d" % self._port)
             return True
         reason = self._listener_error or "端口可能被占用"
-        self._set_badge(BADGE_ERROR, "red")
-        self._set_status(STATUS_LISTEN_FAILED_FMT % self._port)
         if not self._matches:
             self.teams_panel.show_empty(
                 EMPTY_TITLE_LISTEN_FAILED,
                 EMPTY_HINT_LISTEN_FAILED % (reason, self._port),
             )
+        self._mark_listen_failed(reason)
         self._emit_status_message("实时对局桥接启动失败：%s" % reason)
         return False
+
+    # ------------------------------------------------------------ 监听状态（诚实口径）
+    def _mark_listen_ok(self) -> None:
+        """监听成功：清掉失败警示、记录「谁占着这个端口」、徽标回到正常监听态。"""
+        self._listen_failed = False
+        self._listener_error = ""
+        self._listening = True
+        self._update_listen_warning("")
+        write_bridge_owner(self._data_dir, self._port)
+
+    def _mark_listen_failed(self, detail: str = "") -> None:
+        """监听失败：**状态行 / 徽标一律不许再假装实时**（这是用户报的那个缺陷的根因）。
+
+        分两种情况：
+        - 页面上已经有缓存的一局 → 状态行说清「显示的是缓存的上一局（N 人 · 命中 M 人），
+          不会随对局更新」，徽标改成「上一局缓存」；
+        - 页面上什么都没有 → 保持「监听启动失败」的原文案与「桥接异常」徽标。
+        """
+        self._listen_failed = True
+        self._listening = False
+        if detail:
+            self._listener_error = str(detail)
+        owner = self._bridge_owner_pid()
+        if self._battle:
+            self._set_badge(BADGE_RESTORED, "partial")
+            self._set_status(self._listen_failed_status(owner))
+        else:
+            self._set_badge(BADGE_ERROR, "red")
+            self._set_status(STATUS_LISTEN_FAILED_FMT % self._port)
+        if owner:
+            self._update_listen_warning(LISTEN_WARNING_OWNER_FMT % (self._port, owner))
+        else:
+            self._update_listen_warning(LISTEN_WARNING_BUSY_FMT % self._port)
+
+    def _listen_failed_status(self, owner: str = "") -> str:
+        """监听失败 + 显示缓存时的那句状态（带人数 / 命中数，明确「不会随对局更新」）。"""
+        hits = sum(1 for item in self._matches if getattr(item, "is_hit", False))
+        total = len(self._matches) or len(list((self._battle or {}).get("players") or []))
+        if not self._matches:
+            # 匹配还没回来 / 匹配不可用：命中数未知就写「匹配不可用」，不编一个 0。
+            return STATUS_LISTEN_FAILED_CACHE_NO_MATCH_FMT % (self._port, total)
+        if owner:
+            return STATUS_LISTEN_FAILED_CACHE_OWNER_FMT % (self._port, owner, total, hits)
+        return STATUS_LISTEN_FAILED_CACHE_FMT % (self._port, total, hits)
+
+    def _bridge_owner_pid(self) -> str:
+        """端口被「本工具另一个实例」占着时返回它的 PID 文案；否则返回空串。
+
+        判定口径：占用者档案里的端口 == 当前端口、PID 还活着、PID 不是自己。
+        **不做任何结束进程的动作**（只报事实，怎么处置由用户决定）。
+        """
+        owner = read_bridge_owner(self._data_dir)
+        if not owner:
+            return ""
+        if owner.get("port") != int(self._port):
+            return ""
+        pid = owner.get("pid")
+        if pid == os.getpid() or not pid_alive(pid):
+            return ""
+        return str(pid)
+
+    def _update_listen_warning(self, text: str) -> None:
+        """刷新警示条与「重试监听」按钮（空文案 = 隐藏）。"""
+        label = getattr(self, "listen_warning_label", None)
+        button = getattr(self, "retry_listen_button", None)
+        if label is not None:
+            label.setText(str(text or ""))
+            label.setVisible(bool(str(text or "").strip()))
+        if button is not None:
+            button.setVisible(bool(self._listen_failed))
+
+    def retry_listen(self) -> bool:
+        """「重试监听」：端口被占用后重试绑定（例如关掉另一个工具窗口之后）。
+
+        成功 ⇒ 警示条消失、状态行回到「监听中」，并补一条底部提示；
+        仍失败 ⇒ 保留警示条，底部再提示一次（不弹窗、不打断）。
+        """
+        self._listen_failed = False
+        self._update_listen_warning("")
+        ok = bool(self.start_listener(self._port))
+        if ok:
+            self._emit_status_message(RETRY_LISTEN_DONE_FMT % self._port)
+        else:
+            self._emit_status_message(RETRY_LISTEN_STILL_FAILED_FMT % self._port)
+        return ok
+
+    def _on_retry_listen_clicked(self, _checked: bool = False) -> None:
+        """按钮槽（Qt clicked 会带 bool 参数）。"""
+        self.retry_listen()
 
     def stop_listener(self) -> None:
         """停止内嵌本机监听（窗口关闭时由 MainWindow.shutdown 调用）。"""
@@ -861,6 +1100,9 @@ class LiveBattlePage(QWidget):
             except Exception:  # noqa: BLE001 - 停止失败不得抛异常（退出路径）
                 pass
         self._listening = False
+        self._listen_failed = False
+        self._update_listen_warning("")
+        clear_bridge_owner(self._data_dir)
         self._set_badge(BADGE_STOPPED, "none")
         self._set_status(STATUS_STOPPED)
 
@@ -923,6 +1165,7 @@ class LiveBattlePage(QWidget):
             port_text = raw.partition(":")[2].strip()
             self._port = to_int(port_text) or self._port
             self._listening = True
+            self._mark_listen_ok()
             self._set_badge(BADGE_LISTENING, "real")
             self._set_status(STATUS_LISTENING_FMT % self._port)
             if not self._matches:
@@ -930,18 +1173,21 @@ class LiveBattlePage(QWidget):
             return
         if raw == "stopped":
             self._listening = False
+            self._listen_failed = False
+            self._update_listen_warning("")
+            clear_bridge_owner(self._data_dir)
             self._set_badge(BADGE_STOPPED, "none")
             self._set_status(STATUS_STOPPED)
             return
         if raw.startswith("error"):
             detail = raw.partition(":")[2].strip() or "本机桥接不可用"
             self._listening = False
-            self._set_badge(BADGE_ERROR, "red")
-            self._set_status(STATUS_ERROR_FMT % detail)
             if not self._matches:
                 self.teams_panel.show_empty(
                     EMPTY_TITLE_LISTEN_FAILED,
                     EMPTY_HINT_LISTEN_FAILED % (detail, self._port))
+            # 走统一的失败口径：页面上若已有缓存的一局，状态行必须说清「这是缓存、不会更新」。
+            self._mark_listen_failed(detail)
             self._emit_status_message("实时对局桥接异常：%s" % detail)
             return
         if raw:
@@ -981,7 +1227,13 @@ class LiveBattlePage(QWidget):
         self._own_team = own_team
         self._own_team_note = note
         self._identity_note = ""
-        self._set_badge(BADGE_IN_BATTLE, "complete")
+        if not self._restored_from_cache:
+            # 真的收到本局 ⇒ 说明监听是通的：清掉「未在监听」警示，徽标才配写「本局进行中」。
+            self._mark_listen_ok()
+            self._set_badge(BADGE_IN_BATTLE, "complete")
+        else:
+            # 缓存恢复的一局**不是**「本局进行中」：没有数据在更新，徽标只能写「上一局缓存」。
+            self._set_badge(BADGE_RESTORED, "partial")
         if self._restored_from_cache:
             self._set_status(STATUS_RESTORED_FMT % map_text)
             self._emit_status_message(STATUS_RESTORED_MESSAGE)
@@ -1008,7 +1260,11 @@ class LiveBattlePage(QWidget):
         self._battle_ended = True
         self.teams_panel.set_ended(True)
         self._set_badge(BADGE_ENDED, "partial")
-        self._set_status(STATUS_RESTORED_ENDED if self._restored_from_cache else STATUS_ENDED)
+        if self._listen_failed:
+            # 没在监听：仍然是「缓存 + 不会更新」，只是这一局已经结束了。
+            self._set_status(self._listen_failed_status(self._bridge_owner_pid()))
+        else:
+            self._set_status(STATUS_RESTORED_ENDED if self._restored_from_cache else STATUS_ENDED)
         self._refresh_summary()
         self._emit_status_message("实时对局已结束：本局结果保留在「实时对局」页面")
         self._persist_battle()
@@ -1116,14 +1372,23 @@ class LiveBattlePage(QWidget):
         self._identity_note = self.teams_panel.self_bold_note()
         self._reselect(None)
         if degraded:
-            self._set_status(self._with_restore_note(
-                STATUS_NO_MATCHER if self._match_callable() is None
-                else STATUS_MATCH_FAILED_FMT % "匹配结果不可用"))
+            if self._listen_failed and self._battle:
+                # 没在监听时，任何「就绪 / 失败」文案都不得盖掉「这是缓存、不会更新」。
+                self._set_status(self._listen_failed_status(self._bridge_owner_pid()))
+            else:
+                self._set_status(self._with_restore_note(
+                    STATUS_NO_MATCHER if self._match_callable() is None
+                    else STATUS_MATCH_FAILED_FMT % "匹配结果不可用"))
             if not self._matches:
                 self.teams_panel.show_empty(EMPTY_TITLE_NO_MATCHER, EMPTY_HINT_NO_MATCHER)
             return
         hits = sum(1 for item in self._matches if getattr(item, "is_hit", False))
-        if self._battle_ended:
+        if self._listen_failed:
+            # 没在监听 ⇒ 这一屏永远是缓存：状态行必须说清「不会随对局更新」，
+            # ⛔ 绝不能被「已恢复上一局（离线缓存）· N 人 · 命中 M 人」覆盖掉监听失败
+            #（2026-12-01 用户实测缺陷：覆盖之后界面看起来完全正常，昵称永远不变）。
+            self._set_status(self._listen_failed_status(self._bridge_owner_pid()))
+        elif self._battle_ended:
             # 恢复「已结束」的上一局时匹配结果可能晚于 ended 事件回填：结束态优先，
             # 不得被「数据已就绪」覆盖掉（普通在线流程 ended 晚于匹配，同样适用）。
             self._set_status(STATUS_RESTORED_ENDED if self._restored_from_cache
@@ -1183,9 +1448,12 @@ class LiveBattlePage(QWidget):
         """检测插件安装状态并刷新状态行 / 「安装插件」按钮（只读，失败降级不崩）。
 
         按钮显示按 ``state.reason`` 判定（不是 installed 布尔）：
-        - ``ok`` ⇒ 隐藏按钮，显示「插件：已安装 · 游戏版本 X」；
-        - ``can_install=True`` 且 reason 为 ``not_installed`` / ``mismatch`` ⇒ 显示
-          「安装插件」按钮并展示 ``state.message``（mismatch 时 message 已含修复引导）；
+        - ``ok`` ⇒ 隐藏按钮，显示「插件：已安装 · 游戏版本 X」（版本口径与 version.xml
+          不一致时把 ``state.version_warning`` 附在后面，P1-2）；
+        - ``can_install=True`` 且 reason 为 ``not_installed`` / ``mismatch`` /
+          ``version_updated`` / ``token_missing`` ⇒ 显示「安装插件」按钮并展示
+          ``state.message``（mismatch / version_updated 已含修复引导，token_missing
+          提示补装一次写 token）；
         - ``can_install=False``（no_game_dir / no_version / error 等）⇒ 隐藏按钮 +
           中文引导（无游戏目录 / 无法确认版本时补「手动选择游戏目录」引导）；
         - 安装模块不可用 / 无业务服务 ⇒ 中文提示 + 隐藏按钮。
@@ -1224,7 +1492,13 @@ class LiveBattlePage(QWidget):
         button.setText(PLUGIN_BUTTON_TEXT)
         button.setEnabled(True)
         if reason == PLUGIN_REASON_OK:
-            label.setText(PLUGIN_INSTALLED_FMT % version if version else PLUGIN_INSTALLED_TEXT)
+            text = PLUGIN_INSTALLED_FMT % version if version else PLUGIN_INSTALLED_TEXT
+            # P1-2：version.xml 与 mods 实际目录不一致时，界面必须把告警显示出来
+            # （安装目标仍按实际目录，用户需要知道"为什么版本号看着不对"）。
+            warning = str(getattr(state, "version_warning", "") or "").strip()
+            if warning:
+                text = "%s；注意：%s" % (text, warning)
+            label.setText(text)
             button.hide()
             return
         if can_install and reason in PLUGIN_INSTALLABLE_REASONS:
@@ -1431,6 +1705,9 @@ class LiveBattlePage(QWidget):
             except Exception:  # noqa: BLE001
                 pass
         self._listening = False
+        self._listen_failed = False
+        self._update_listen_warning("")
+        clear_bridge_owner(self._data_dir)
 
 
 def main(argv: list) -> int:

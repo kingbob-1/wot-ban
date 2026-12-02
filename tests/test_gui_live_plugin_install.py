@@ -53,6 +53,8 @@ from src.ui.live_battle import (  # noqa: E402
     PLUGIN_REASON_MISMATCH,
     PLUGIN_REASON_NOT_INSTALLED,
     PLUGIN_REASON_OK,
+    PLUGIN_REASON_TOKEN_MISSING,
+    PLUGIN_REASON_VERSION_UPDATED,
     LiveBattlePage,
     PluginConsentDialog,
 )
@@ -100,8 +102,12 @@ def restore_light_theme(qapp):
 
 # ---------------------------------------------------------------- 假环境（tmp，绝不写真实游戏目录）
 def make_cfg(tmp_path, installed: bool = False, with_game_dir: bool = True,
-             with_dist: bool = True) -> Config:
-    """构造假配置：tmp 项目根（plugin_dist）+ tmp 假游戏目录（version.xml / mods）。"""
+             with_dist: bool = True, with_token: bool = None) -> Config:
+    """构造假配置：tmp 项目根（plugin_dist）+ tmp 假游戏目录（version.xml / mods）。
+
+    ``with_token``：已安装时是否同时放回环鉴权 token（默认 True，对应 reason=ok；
+    传 False 用来构造 2026-12-02 新增的 ``token_missing`` 场景）。
+    """
     project_root = tmp_path / "proj"
     project_root.mkdir(parents=True, exist_ok=True)
     if with_dist:
@@ -117,6 +123,8 @@ def make_cfg(tmp_path, installed: bool = False, with_game_dir: bool = True,
     mods_dir.mkdir(parents=True, exist_ok=True)
     if installed:
         (mods_dir / PLUGIN_NAME).write_bytes(b"fake-wotmod-content")
+        if with_token is None or with_token:
+            (mods_dir / "wotban_bridge.token").write_text("a" * 32 + "\n", encoding="utf-8")
     data_dir = tmp_path / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
     return Config(
@@ -126,6 +134,30 @@ def make_cfg(tmp_path, installed: bool = False, with_game_dir: bool = True,
         log_dir=tmp_path / "log",
         db_path=data_dir / "wotban.db",
         archive_dir=tmp_path / "archive",
+    )
+
+
+def make_upgraded_cfg(tmp_path, *, old_plugin: bool = True) -> Config:
+    """假配置：游戏刚升到 2.4.2.1（旧目录 2.4.2.0 装过插件、新目录还没有）。"""
+    project_root = tmp_path / "proj-upgraded"
+    dist = project_root / "plugin_dist"
+    dist.mkdir(parents=True, exist_ok=True)
+    (dist / "wotban_bridge_0.2.0_2.4.2.1.wotmod").write_bytes(b"fake-wotmod-content")
+    game_dir = tmp_path / "game-upgraded"
+    (game_dir / "mods" / "2.4.2.0").mkdir(parents=True, exist_ok=True)
+    (game_dir / "mods" / "2.4.2.1").mkdir(parents=True, exist_ok=True)
+    (game_dir / "version.xml").write_text(
+        '<?xml version="1.0" encoding="utf-8"?>\n<version> v.2.4.2.1 #1013 </version>\n',
+        encoding="utf-8")
+    if old_plugin:
+        (game_dir / "mods" / "2.4.2.0" / "wotban_bridge_0.1.1_2.4.2.0.wotmod").write_bytes(
+            b"old-installed-plugin")
+    data_dir = tmp_path / "data-upgraded"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    return Config(
+        project_root=project_root, game_dir=game_dir, data_dir=data_dir,
+        log_dir=tmp_path / "log-upgraded", db_path=data_dir / "wotban.db",
+        archive_dir=tmp_path / "archive-upgraded",
     )
 
 
@@ -627,5 +659,141 @@ def test_plugin_state_three_reasons_pinned_without_real_game_dir(qapp, tmp_path,
         # 三种状态都不许在磁盘上留下任何东西（游戏目录 / 发行目录都不存在）
         assert not (tmp_path / "game-empty").exists()
         assert not (tmp_path / "proj-empty").exists()
+    finally:
+        close_page(page)
+
+# ---------------------------------------------------------------- 6) 2026-12-02 新状态：版本更新 / token 缺失
+def test_token_missing_shows_install_button_and_repairs(qapp, tmp_path):
+    """已装 wotmod 但 token 缺失：按钮必须可见（P1-1），点一次安装补写 token 后变「已安装」。
+
+    弄红：把 ``token_missing`` 从 ``PLUGIN_INSTALLABLE_REASONS`` 去掉（或让 ok 分支吞掉）
+    ⇒ 按钮隐藏、本条断言失败。
+    """
+    import src.plugin_install as plugin_install
+
+    cfg = make_cfg(tmp_path, installed=True, with_token=False)
+    token_path = Path(cfg.game_dir) / "mods" / GAME_VERSION / "wotban_bridge.token"
+    assert not token_path.exists()
+    page = make_page(qapp, SimpleNamespace(cfg=cfg))
+    try:
+        label = page.plugin_label.text()
+        assert label == plugin_install.TOKEN_MISSING_MESSAGE, label
+        assert page._plugin_state.reason == PLUGIN_REASON_TOKEN_MISSING
+        button = page.install_plugin_button
+        assert button.isHidden() is False, "token 缺失必须保留「安装插件」补装入口"
+        assert button.isEnabled() is True
+        button.click()
+        dialog = page._consent_dialog
+        assert isinstance(dialog, PluginConsentDialog)
+        assert dialog.install_button is not None
+        dialog.install_button.click()   # 「我了解，继续安装」
+        assert wait_until(qapp, lambda: token_path.is_file()), "安装动作必须写 token"
+        assert wait_until(qapp, lambda: "安装完成" in page.plugin_label.text()), \
+            page.plugin_label.text()
+        token = token_path.read_text(encoding="utf-8").strip()
+        assert len(token) == 32 and all(c in "0123456789abcdef" for c in token), token
+        # 补装后重检：reason=ok ⇒ 已安装 + 按钮隐藏
+        page.refresh_plugin_state(force=True)
+        settle(qapp, 3)
+        assert "已安装" in page.plugin_label.text(), page.plugin_label.text()
+        assert button.isHidden() is True
+    finally:
+        close_page(page)
+
+
+def test_version_updated_shows_notice_and_install_button(qapp, tmp_path):
+    """游戏 2.4.2.0 -> 2.4.2.1 后新目录为空：状态行提示「请安装新版本插件」、按钮可见、
+    同意窗用「游戏版本已更新」文案；装完落 mods\\2.4.2.1\\，旧目录不动（A1 + A3）。
+
+    弄红：删掉旧目录里的插件（从没装过）⇒ 状态变 not_installed、文案不含「游戏版本已更新」。
+    """
+    cfg = make_upgraded_cfg(tmp_path)
+    old_plugin = Path(cfg.game_dir) / "mods" / "2.4.2.0" / "wotban_bridge_0.1.1_2.4.2.0.wotmod"
+    page = make_page(qapp, SimpleNamespace(cfg=cfg))
+    try:
+        label = page.plugin_label.text()
+        assert "检测到游戏版本已更新（2.4.2.0 → 2.4.2.1）" in label, label
+        assert "请安装新版本插件" in label, label
+        assert page._plugin_state.reason == PLUGIN_REASON_VERSION_UPDATED
+        button = page.install_plugin_button
+        assert button.isHidden() is False, "版本更新后必须显示「安装插件」按钮"
+        button.click()
+        dialog = page._consent_dialog
+        assert isinstance(dialog, PluginConsentDialog)
+        assert dialog._is_mismatch() is True, "版本更新走「需要重装」短文案"
+        assert "游戏版本已更新" in dialog.body_text(), dialog.body_text()
+        assert "2.4.2.1" in dialog.intro_label.text(), dialog.intro_label.text()
+        assert dialog.default_button() is dialog.cancel_button
+        dialog.install_button.click()
+        target = Path(cfg.game_dir) / "mods" / "2.4.2.1" / "wotban_bridge_0.2.0_2.4.2.1.wotmod"
+        assert wait_until(qapp, lambda: target.is_file()), "安装必须落到新版本目录"
+        assert wait_until(qapp, lambda: "安装完成" in page.plugin_label.text()), \
+            page.plugin_label.text()
+        assert old_plugin.read_bytes() == b"old-installed-plugin", "旧版本目录不得被改动"
+        assert not (Path(cfg.game_dir) / "mods" / "2.4.2.0" / "wotban_bridge.token").exists(), \
+            "不得往旧版本目录写 token"
+        # 重检：新目录有插件 + token ⇒ 已安装
+        page.refresh_plugin_state(force=True)
+        settle(qapp, 3)
+        assert page._plugin_state.reason == PLUGIN_REASON_OK, page._plugin_state.reason
+        assert button.isHidden() is True
+    finally:
+        close_page(page)
+
+
+def test_version_warning_surfaced_when_xml_conflicts(qapp, tmp_path):
+    """version.xml 与 mods 实际目录冲突：按实际目录显示「已安装」，同时把告警显示出来（P1-2）。
+
+    弄红：让 ok 分支丢掉 ``state.version_warning``（旧实现）⇒ 状态行不含
+    「version.xml 写的是 2.4.2.1」，本条失败。
+    """
+    project_root = tmp_path / "proj-conflict"
+    (project_root / "plugin_dist").mkdir(parents=True)
+    game_dir = tmp_path / "game-conflict"
+    mods_dir = game_dir / "mods" / "2.4.2.0"
+    mods_dir.mkdir(parents=True)
+    (game_dir / "version.xml").write_text(
+        '<?xml version="1.0" encoding="utf-8"?>\n<version> v.2.4.2.1 #1013 </version>\n',
+        encoding="utf-8")
+    (mods_dir / PLUGIN_NAME).write_bytes(b"fake-wotmod-content")
+    (mods_dir / "wotban_bridge.token").write_text("b" * 32 + "\n", encoding="utf-8")
+    data_dir = tmp_path / "data-conflict"
+    data_dir.mkdir()
+    cfg = Config(project_root=project_root, game_dir=game_dir, data_dir=data_dir,
+                 log_dir=tmp_path / "log-conflict", db_path=data_dir / "wotban.db",
+                 archive_dir=tmp_path / "archive-conflict")
+    page = make_page(qapp, SimpleNamespace(cfg=cfg))
+    try:
+        label = page.plugin_label.text()
+        assert "已安装" in label and "2.4.2.0" in label, label
+        assert "version.xml 写的是 2.4.2.1" in label, "版本口径告警必须在界面上显示：%s" % label
+        assert page.install_plugin_button.isHidden() is True
+    finally:
+        close_page(page)
+
+
+@pytest.mark.parametrize("reason", [PLUGIN_REASON_VERSION_UPDATED, PLUGIN_REASON_TOKEN_MISSING])
+def test_new_reasons_pinned_show_button_and_message(qapp, tmp_path, monkeypatch, reason):
+    """新 reason（version_updated / token_missing）打固定值：状态行 = state.message、按钮可见。"""
+    import src.plugin_install as plugin_install
+
+    message = {
+        PLUGIN_REASON_VERSION_UPDATED: (
+            "检测到游戏版本已更新（2.4.2.0 → 2.4.2.1），请安装新版本插件。"
+            "点击「安装插件」将复制 %s 到 <游戏目录>\\mods\\2.4.2.1\\"
+            % "wotban_bridge_0.2.0_2.4.2.1.wotmod"),
+        PLUGIN_REASON_TOKEN_MISSING: plugin_install.TOKEN_MISSING_MESSAGE,
+    }[reason]
+    pinned = _pinned_state(reason, message=message, can_install=True,
+                           installed=(reason == PLUGIN_REASON_TOKEN_MISSING))
+    monkeypatch.setattr(plugin_install, "detect_plugin_state",
+                        lambda cfg=None, project_root=None: pinned)
+    page = make_page(qapp, SimpleNamespace(cfg=make_cfg(tmp_path)))
+    try:
+        assert page._plugin_state is pinned
+        assert page.plugin_label.text() == message, page.plugin_label.text()
+        button = page.install_plugin_button
+        assert button.isHidden() is False, "新 reason 必须显示「安装插件」按钮"
+        assert button.isEnabled() is True
     finally:
         close_page(page)

@@ -35,6 +35,8 @@
 ----
 - 只处理 ``plugin/dist`` 下合法命名的 ``.wotmod``；忽略 ``.zip`` / ``res_mods`` / 旧构建目录；
 - 幂等：目标文件 sha256+size 一致则跳过，index 内容（除 updated_at 外）一致则不重写；
+- **索引合并**：源目录不收的游戏版本条目（如手工补发、只改名的新版本包）只要文件仍在
+  ``plugin_dist`` 且 sha256/size 一致，就保留在 index.json 里；同一游戏版本仍以源目录为准；
 - 不删除 ``plugin_dist`` 里的任何文件（旧版本残留由维护者手工清理）；
 - 不联网、不申请任何权限，纯标准库。
 """
@@ -166,8 +168,25 @@ def sync_plugin_dist(source_dir: Any = None, dist_dir: Any = None,
     index_action = "skipped"
     index_entries = [{"file": entry["file"], "sha256": entry["sha256"],
                       "size": entry["size"]} for entry in entries]
-    index_payload = build_plugin_index(index_entries, updated_at=date.today().isoformat())
+    # 合并保留：源目录（plugin/dist）不收的「游戏版本」条目 —— 例如手工补发的新版本包
+    # （2.4.2.1 与 2.4.2.0 同内容、只改名，plugin/dist 里没有它）。若不保留，一次
+    # 普通 sync 就会把它从 index.json 里删掉（2026-12-02 T3 踩到）。保留条件：文件仍在
+    # plugin_dist 且 sha256/size 与旧条目一致；同一游戏版本仍以源目录为准（不保留旧版本）。
     existing = load_plugin_index(target)
+    source_game_versions = {entry["game_version"] for entry in entries}
+    preserved: list = []
+    if isinstance(existing, dict) and isinstance(existing.get("plugins"), list):
+        for old_entry in existing["plugins"]:
+            if not isinstance(old_entry, dict):
+                continue
+            old_name = str(old_entry.get("file") or "")
+            parsed_old = parse_wotmod_filename(old_name)
+            if parsed_old is None or parsed_old[1] in source_game_versions:
+                continue
+            if _entry_matches_file(old_entry, target / old_name):
+                preserved.append(old_entry)
+    index_entries.extend(preserved)
+    index_payload = build_plugin_index(index_entries, updated_at=date.today().isoformat())
     index_needs_update = bool(index_entries) and not _same_index_payload(existing, index_payload)
     if index_needs_update:
         if dry_run:
