@@ -1354,7 +1354,7 @@ def test_application_version_from_config(qapp):
 
 
 def test_round3_final_ui_trim(qapp):
-    """第三轮 1.0 定稿 + 2026-11-28 顶栏改版 + 2026-12-01 外壳改造：版本 1.2.0。"""
+    """第三轮 1.0 定稿 + 2026-11-28 顶栏改版 + 2026-12-01 外壳改造：版本 1.2.1。"""
     from src.ui.main_window import SCAN_MODE_LABELS, MainWindow
     from src.ui.widgets import DataStatusDialog
 
@@ -1362,7 +1362,7 @@ def test_round3_final_ui_trim(qapp):
     # 2026-12-01 引擎批次同步：改名/发版成员把 ``Config.app_version`` 从 1.1.0 提到
     # 1.2.0（``src/config.py`` 是唯一真源），本用例三处版本断言**等价迁移**到新真源值
     # （不删断言，只跟随真源；弄红法不变：把标题 / 侧栏版本号写死成别的值即红）。
-    assert load_config().app_version == "1.2.0"
+    assert load_config().app_version == "1.2.1"
 
     service = make_mock_service()
     window = MainWindow(service)
@@ -1371,8 +1371,8 @@ def test_round3_final_ui_trim(qapp):
     try:
         settle(qapp)
         # 2) 窗口标题与侧栏版本标签（2026-12-01：版本号从顶栏移到左侧导航栏顶部）
-        assert window.windowTitle().endswith("v1.2.0"), window.windowTitle()
-        assert window.sidebar.version_label.text() == "v1.2.0"
+        assert window.windowTitle().endswith("v1.2.1"), window.windowTitle()
+        assert window.sidebar.version_label.text() == "v1.2.1"
         assert window.sidebar.title_label.text() == load_config().app_name
 
         # 3) 历史按钮彻底移除：属性不存在，且全窗口按钮文案里也不存在

@@ -173,14 +173,14 @@ def _no_rate_limit(monkeypatch, service: AppService) -> None:
 
 # ---------------------------------------------------------------- 1. config
 def test_config_clan_defaults():
-    """军团 API 配置项默认值 + app_version=1.2.0（保留 ui_theme 主题改动）。
+    """军团 API 配置项默认值 + app_version=1.2.1（保留 ui_theme 主题改动）。
 
     ``app_version`` 断言**等价迁移**：发版成员把 ``Config.app_version`` 从 1.1.0 提到
     1.2.0（``src/config.py`` 是唯一真源），断言强度不变（仍是「配置版本号 == 定稿版本」），
     只是跟随真源值。弄红法不变：把 ``Config.app_version`` 改成别的值即红。
     """
     cfg = Config()
-    assert cfg.app_version == "1.2.0"
+    assert cfg.app_version == "1.2.1"
     assert cfg.ui_theme == "system"                      # theme-dev 的默认值未被覆盖
     assert cfg.wg_clan_application_id == "demo"
     assert cfg.wg_clan_timeout_s == 10.0

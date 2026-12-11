@@ -231,7 +231,7 @@ class Config:
 
     # ------------------------------------------------------------ 界面
     app_name: str = "坦克世界国服案底簿"
-    app_version: str = "1.2.0"
+    app_version: str = "1.2.1"
     window_width: int = 1920
     window_height: int = 1080
     # 主题三档：light / dark / system（默认跟随系统；非法值由 __post_init__ 回退）。

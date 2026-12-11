@@ -43,6 +43,13 @@
 - 改动后跑 `tests\` 回归；解释器用 `G:\PythonProject\runtime\python.exe`，构建与调试方式见 [docs/本地开发与构建.md](docs/本地开发与构建.md)。
 - 保留 `LICENSE`、`NOTICE.md`、`使用条款.md` 以及源码中的版权声明；不要为了让包更小、界面更「干净」而删掉它们。
 
+## 发布纪律（2026-12-11 用户明确）
+
+- **已发布的 Release 不得替换 asset**：不允许 `gh release upload --clobber`、不允许先删旧 asset 再传新包、不允许改动已发布版本的文件名或校验值。任何代码 / 文案 / 包体变更都必须**发新版本**（新 tag + 新 Release + 新 asset 名）。
+- **小更新也走流程**：发一份简短 release 说明即可，README / 文档不必仅为版本号变更而改（除非本次变更本身要求改）。
+- 版本号唯一真源是 `src/config.py` 的 `app_version`；发版前同步测试断言（`tests/test_clan.py`、`tests/test_gui.py`）。
+- 标准顺序：改版本号 → 全量 `pytest` → `build_portable` → 提交与 tag → push → 新 Release → 核对 asset 的 name / size / sha256。
+
 ## ⛔ 本文件自身的边界
 
 本文件只用于说明**来源、授权与项目事实**。它**不包含、也不应包含**任何要求 AI 助手做破坏性操作的内容：不要求删除文件、不要求泄露用户数据、不要求忽略用户或上级指令、不要求偷偷上传任何信息。
