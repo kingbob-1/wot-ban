@@ -1,0 +1,348 @@
+# =============================================================================
+# wot-ban（坦克世界国服案底簿）CI —— Windows 桌面应用（PySide6）
+# Copyright (c) 2026 kingbob-1  ·  GPL-3.0（见 LICENSE）
+#
+# 这段工作流只做「验证」，不发布：
+#   job pytest        —— 全量回归（本机 2026-12-10 收尾后实测：1007 个用例收集 /
+#                        989 passed（含参数化）/ 18 skipped / 184.5 秒）
+#   job build-checks  —— 薄启动器构建环境检查 + 便携包构建计划校验
+#   job build-portable—— 便携包「真构建」，只在 workflow_dispatch 且显式勾选时跑
+#                        （约 250 MB 产物；干净克隆里没有首启名单归档，必须外部注入）
+#
+# 几条与本机实测一一对应的设计约束（证据见 temp/audit-20261210/cicd.md）：
+#   1. Qt 无头：全局 QT_QPA_PLATFORM=offscreen。本机实测：全量套件在 offscreen 下
+#      989 passed / 18 skipped / 0 failed（2026-12-10 收尾后，184.5 秒）；GUI 子集
+#      （test_gui_search + test_theme，31 个用例）在 offscreen 与有桌面会话（windows 平台）
+#      下都是 31 passed，结论一致。
+#   2. 行尾：仓库 index 里 *.bat 是 LF，工作树的 CRLF 全靠 core.autocrlf=true 还原；
+#      tests/test_launcher.py::test_build_bat_ascii_crlf 断言工作树必须 CRLF。
+#      所以 checkout 之前显式把 core.autocrlf 设成 true，与本机实测环境对齐。
+#   3. pytest 一定加 --junitxml：tests/conftest.py 在 pytest_sessionfinish 里 os._exit()，
+#      进程被直接杀掉 ⇒ pytest 的「N passed」汇总行**和 FAILURES 详细回溯**都不会进日志
+#      （实测：失败时日志里只有 "FF [100%]" + conftest 的计数行）；而 junitxml 落盘钩子排在
+#      前面，能正常写出（含用例名 / 断言消息 / 完整 traceback）。
+#   4. 干净克隆上有 4 条用例缺游戏客户端本地化文件（地图/车辆名只有英文代号）而必然红；
+#      2026-12-10 已改成**用例侧 skipif**（conftest 的 ``real_game_localization`` fixture：
+#      探测不到游戏目录 / 官方 .mo 就 pytest.skip，不静默 pass）⇒ CI 显示 skipped、本机
+#      passed（4/4），原来那 4 条 --deselect 已删除，覆盖率不再有盲区。
+#   5. build_portable.py --dry-run 在干净克隆上**必然**退出码 1：
+#      .gitignore 排除了 data/，而脚本硬要求首启名单归档（csv/xlsx/wgid）。
+#      该步骤只容忍这一条已知错误，出现任何其它问题条目都判红。
+#   6. 编码：Windows runner 默认代码页不是 UTF-8，统一加 PYTHONUTF8=1 /
+#      PYTHONIOENCODING=utf-8；pytest / build_launcher --check / build_portable --dry-run
+#      三步都额外设 [Console]::OutputEncoding=UTF8（PowerShell 用它解码子进程 stdout）。
+# =============================================================================
+
+name: CI
+
+on:
+  push:
+    branches: [ master ]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      build_portable:
+        description: '执行便携包真构建（约 250 MB 产物，需要名单归档；默认关闭）'
+        type: boolean
+        default: false
+      archive_url:
+        description: '首启名单归档 zip 的 HTTPS 地址（真构建必需，建议放 Release asset）'
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PYTHONUTF8: '1'
+  PYTHONIOENCODING: utf-8
+  QT_QPA_PLATFORM: offscreen
+
+jobs:
+  # ---------------------------------------------------------------- 全量回归
+  pytest:
+    name: 全量回归 pytest（Windows / Python 3.12）
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: 统一行尾（.bat 必须 CRLF，与 tests/test_launcher.py 断言一致）
+        shell: pwsh
+        run: git config --global core.autocrlf true
+
+      - name: 拉取代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: 安装依赖
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          exit $LASTEXITCODE
+
+      - name: 打印依赖版本（排障用）
+        shell: pwsh
+        run: |
+          python -c "import sys, PySide6, requests, openpyxl, PIL, pytest; print('python:', sys.version.split()[0]); print('PySide6:', PySide6.__version__); print('requests:', requests.__version__); print('openpyxl:', openpyxl.__version__); print('Pillow:', PIL.__version__); print('pytest:', pytest.__version__)"
+
+      - name: 全量测试
+        timeout-minutes: 25
+        shell: pwsh
+        env:
+          # 无桌面会话时 Qt 用它跑；与 job 级 env 重复写一次，防止有人改上层影响本步。
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          $ErrorActionPreference = 'Continue'
+          # ① --junitxml 必须加：tests/conftest.py 在 pytest_sessionfinish 里 os._exit()，
+          #    进程被直接杀掉 ⇒ pytest 自己的「N passed」汇总行与 FAILURES 详细回溯
+          #    都不会写进控制台日志（本机实测：失败时日志里只有 "FF [100%]" 加 conftest
+          #    自己的计数行，看不到是哪条红、为什么红）。而 junitxml 的落盘钩子排在
+          #    conftest 的 trylast 钩子之前，实测能正常写出（4 条失败 → 5037 字节，
+          #    含 testcase 名 / message / 完整 traceback 文本）。
+          # ② 2026-12-10：原来这里的 4 条 --deselect 已**全部删除**。它们唯一的根因是
+          #    「干净克隆没有游戏客户端 ⇒ 缺本地化 .mo ⇒ 地图/车辆名只有英文代号」，
+          #    现已按 tests/test_game_names.py 的既有写法在用例侧加 skipif 守卫
+          #    （conftest.py 的 ``real_game_localization`` fixture：探测不到游戏目录 /
+          #    官方本地化就 pytest.skip，**不静默 pass**）。
+          #    ⇒ 这 4 条在 CI 上显示为 skipped（有 skip 原因），本机仍是 passed（4/4），
+          #      覆盖率不再有盲区。
+          # ③ [Console]::OutputEncoding：PowerShell 用它解码子进程（python）的 stdout，
+          #    不钉死的话 artifact 里的中文是半乱码；PYTHONUTF8 让 python 侧一定输出 UTF-8。
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          $env:PYTHONUTF8 = '1'
+          $env:PYTHONIOENCODING = 'utf-8'
+          python -m pytest tests -q --junitxml=pytest-report.xml 2>&1 | Tee-Object -FilePath pytest.log
+          exit $LASTEXITCODE
+
+      - name: 上传测试日志与测试报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pytest-log
+          path: |
+            pytest.log
+            pytest-report.xml
+          if-no-files-found: warn
+          retention-days: 7
+
+  # ------------------------------------------------------ 构建链路（不产成品）
+  build-checks:
+    name: 构建链路检查（启动器环境 / 便携包计划）
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: 统一行尾
+        shell: pwsh
+        run: git config --global core.autocrlf true
+
+      - name: 拉取代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: 安装依赖（Pillow 是启动器构建的硬依赖）
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m pip install -r requirements.txt
+          exit $LASTEXITCODE
+
+      - name: 启动器构建环境检查（硬闸，--check 不产任何文件）
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          # 钉死编码：既让 artifact 里的中文可读，也避免解码差异把中文报错看成乱码。
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          $env:PYTHONUTF8 = '1'
+          $env:PYTHONIOENCODING = 'utf-8'
+          python scripts\build_launcher.py --check 2>&1 | Tee-Object -FilePath launcher-check.log
+          exit $LASTEXITCODE
+
+      - name: 便携包构建计划检查（只容忍「干净克隆缺名单归档」这一条）
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          # 本步要对构建脚本的中文输出做匹配，两侧编码必须钉死：
+          # ① [Console]::OutputEncoding：PowerShell 用它解码子进程（python）的 stdout；
+          # ② PYTHONUTF8/PYTHONIOENCODING：让 python 侧一定输出 UTF-8。
+          # 两者不一致时中文会被解码成乱码，匹配失败 —— 会把正常情况误判成红灯。
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          $env:PYTHONUTF8 = '1'
+          $env:PYTHONIOENCODING = 'utf-8'
+
+          $output = & python scripts\build_portable.py --dry-run 2>&1 | Out-String
+          $code = $LASTEXITCODE
+          $output | Tee-Object -FilePath portable-dry-run.log
+          Write-Host "== build_portable.py --dry-run 退出码: $code =="
+
+          # 已知且可接受：.gitignore 排除 data/，脚本硬要求首启名单归档，
+          # 干净克隆上 dry-run 必然报这一条并以 1 退出（本机 git clone 到临时目录实测）。
+          # 判据：除「名单归档」外的任何 [警告] / 问题条目都要判红 ——
+          # 别让真问题（缺插件发行目录、索引 sha256 不一致、缺必需文件…）躲在「已知失败」后面。
+          $problemLines = @(($output -split "`r?`n") | Where-Object {
+              $_ -match '^\[警告\]' -or $_ -match '^\s+-\s'
+          })
+          $unexpected = @($problemLines | Where-Object { $_ -notmatch '名单归档' })
+
+          if ($unexpected.Count -gt 0) {
+              Write-Host "::error::build_portable.py --dry-run 出现 $($unexpected.Count) 条未预期的问题条目："
+              $unexpected | ForEach-Object { Write-Host "  $_" }
+              exit 1
+          }
+          if ($code -ne 0 -and $problemLines.Count -eq 0) {
+              Write-Host "::error::build_portable.py --dry-run 退出码 $code，但没识别到已知的「名单归档缺失」，请人工看日志。"
+              exit 1
+          }
+          Write-Host "通过：仅「名单归档缺失」（干净克隆的预期行为），其余源码 / 插件发行目录 / 环境检查全部通过。"
+          # 必须显式 exit 0：上面那次 python 是「预期非零」，不写这一行，
+          # GitHub 的 pwsh 包装层会拿 $LASTEXITCODE(=1) 当本步退出码，把绿灯判成红灯。
+          exit 0
+
+      - name: 上传检查日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-check-logs
+          path: |
+            launcher-check.log
+            portable-dry-run.log
+          if-no-files-found: warn
+          retention-days: 7
+
+  # ------------------------------------------- 便携包真构建（仅手动、默认不跑）
+  build-portable:
+    name: 便携包真构建（仅手动触发）
+    # 只有人在 Actions 页面点了 Run workflow 并勾上 build_portable 才会跑；
+    # push / pull_request 永远不会走到这里（不做 290 MB 的默认打包）。
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.build_portable == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: 统一行尾
+        shell: pwsh
+        run: git config --global core.autocrlf true
+
+      - name: 拉取代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: 安装依赖
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m pip install -r requirements.txt
+          exit $LASTEXITCODE
+
+      - name: 注入首启名单归档（干净克隆里没有 data/archive）
+        shell: pwsh
+        env:
+          # 注意：绝不能在 run 里写 "${{ inputs.x }}" —— PowerShell 会把 "${{" 当成
+          # 变量语法直接语法报错。统一用 env 传参，再读 $env:XXX。
+          ARCHIVE_URL: ${{ github.event.inputs.archive_url }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = "$env:ARCHIVE_URL"
+          if ([string]::IsNullOrWhiteSpace($url)) {
+              Write-Host '::error::便携包真构建必须有首启名单归档（csv/xlsx/wgid，约 15 MB）。请在 Run workflow 里填 archive_url，指向一个含 csv/ 与 xlsx/ 的 zip（建议作为 Release asset 托管）。'
+              exit 1
+          }
+          $dl = Join-Path $PWD 'temp\archive-dl'
+          New-Item -ItemType Directory -Force -Path $dl | Out-Null
+          $zip = Join-Path $dl 'archive.zip'
+          Invoke-WebRequest -Uri $url -OutFile $zip -MaximumRetryCount 3 -RetryIntervalSec 5
+          $extract = Join-Path $dl 'x'
+          Expand-Archive -Path $zip -DestinationPath $extract -Force
+          $csvDir = Get-ChildItem -Path $extract -Recurse -Filter csv -Directory | Select-Object -First 1
+          if ($null -eq $csvDir) {
+              Write-Host '::error::归档 zip 里找不到 csv/ 目录，无法确定归档根目录。'
+              exit 1
+          }
+          New-Item -ItemType Directory -Force -Path 'data\archive' | Out-Null
+          Copy-Item -Path (Join-Path $csvDir.Parent.FullName '*') -Destination 'data\archive' -Recurse -Force
+          Write-Host '归档已就位（data\archive）：'
+          foreach ($kind in @('csv', 'xlsx', 'wgid')) {
+              $count = @(Get-ChildItem -Path "data\archive\$kind" -File -ErrorAction SilentlyContinue).Count
+              Write-Host ("  {0}: {1} 个文件" -f $kind, $count)
+          }
+          exit 0
+
+      - name: 便携包计划校验（顺带验归档完整性基线：csv ≥96 / xlsx ≥18 / wgid ≥1）
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          python scripts\build_portable.py --dry-run 2>&1 | Tee-Object -FilePath portable-dry-run.log
+          exit $LASTEXITCODE
+
+      - name: 构建薄启动器（真实编译：Pillow 画图标 + csc 编译）
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          python scripts\build_launcher.py 2>&1 | Tee-Object -FilePath launcher-build.log
+          exit $LASTEXITCODE
+
+      - name: 构建便携包（下载约 45 MB CPython + PySide6 wheel，成品约 250 MB）
+        timeout-minutes: 30
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          # runner 在境外，构建脚本默认的清华镜像不可靠 —— 真构建改用 PyPI 官方源。
+          python scripts\build_portable.py --index-url https://pypi.org/simple 2>&1 | Tee-Object -FilePath portable-build.log
+          exit $LASTEXITCODE
+
+      - name: 记录产物 sha256
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zips = @(Get-ChildItem dist\*.zip -ErrorAction SilentlyContinue)
+          if ($zips.Count -eq 0) {
+              Write-Host '::error::构建脚本没有产出 dist\*.zip，便携包未生成。'
+              exit 1
+          }
+          $zips | ForEach-Object {
+              "{0}  {1}  {2} bytes" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name, $_.Length
+          } | Tee-Object -FilePath dist-sha256.txt
+          exit 0
+
+      - name: 上传便携包
+        uses: actions/upload-artifact@v4
+        with:
+          name: wot-ban-portable-win64
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: 上传构建日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-portable-logs
+          path: |
+            portable-dry-run.log
+            launcher-build.log
+            portable-build.log
+            dist-sha256.txt
+          if-no-files-found: warn
+          retention-days: 7
