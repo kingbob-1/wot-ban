@@ -1384,14 +1384,16 @@ def test_user_requirements_combined_smoke(qapp):
         # 6) 页面口径说明：页内常驻灰字已删，承诺换落点后逐条仍在
         assert not hasattr(page, "scope_label"), "页内常驻口径小字应已删除"
         consent = live_battle_module.PluginConsentDialog(page).body_text()
+        # 2026-12-10：「风险如实说明 / 不承诺零风险」旧口径 → 「合规边界（如实说明）」，
+        # 断言换成新口径关键词（只读 / 不写内存 / 不注入 / 无 overlay / 不发外网 一条不少）。
         for claim in ("只读", "不写内存", "不注入游戏进程", "无 overlay", "不发外网",
-                      "不承诺零风险"):
+                      "不违反官方准则", "不提供任何战斗优势"):
             assert claim in consent, (claim, consent)
         # 实时对局不抓实时伤害 / 战绩（明细面板新落点）
         assert "不抓" in live_battle_module.DETAIL_SCOPE_NOTE
         assert "历史封禁" in live_battle_module.DETAIL_SCOPE_NOTE
         # 窗口页脚免责声明承担「只呈现官方公开历史记录 / 不是官方口径」
-        for claim in ("历史封禁记录", "不代表当前违规", "非官方"):
+        for claim in ("历史封禁记录", "不代表该玩家当前仍在违规", "非官方"):
             assert claim in theme.DISCLAIMER_TEXT, (claim, theme.DISCLAIMER_TEXT)
     finally:
         lf.close_page(page)

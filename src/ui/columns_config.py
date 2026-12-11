@@ -86,6 +86,11 @@ PAGE_KEYS = (PAGE_REPLAY_RESULT, PAGE_LIVE_TEAMS)
 # 拖拽过程中的去抖：最后一次调整后 300ms 落盘（仍是「即时保存」，不设保存按钮）。
 SAVE_DEBOUNCE_MS = 300
 
+# 拖列边界的去抖窗口（2026-12-10 收尾：ui-b P1-5）：拖动时 ``sectionResized`` 每个
+# **像素**一次，原来每次都重新归一 + 14 次 ``setColumnWidth`` + 宿主再铺一遍。
+# 现在只记「最后一个宽」，150ms 没新事件再统一结算一次（仍在同一次拖拽内收尾）。
+RESIZE_DEBOUNCE_MS = 150
+
 # 列宽夹紧范围（像素）：下限由各列自报（表头文字宽 / 列 min），这里只给全局硬边界，
 # 防止配置文件被手工改成 0 或 99999 把界面弄坏。
 MIN_COLUMN_WIDTH = 28
@@ -677,11 +682,18 @@ class ColumnLayoutBinder(QObject):
         self._suppress = 0
         self._connected = False
         self._save_timer = None
+        # 待结算的列宽改动（key -> px）与去抖定时器（P1-5：拖列边界不逐像素重算）。
+        self._pending_resize: dict = {}
+        self._resize_timer = None
         if QTimer is not None:
             self._save_timer = QTimer(self)
             self._save_timer.setSingleShot(True)
             self._save_timer.setInterval(SAVE_DEBOUNCE_MS)
             self._save_timer.timeout.connect(self.persist_now)
+            self._resize_timer = QTimer(self)
+            self._resize_timer.setSingleShot(True)
+            self._resize_timer.setInterval(RESIZE_DEBOUNCE_MS)
+            self._resize_timer.timeout.connect(self._flush_resize)
 
     # ------------------------------------------------------------ 查询
     def page_key(self) -> str:
@@ -784,6 +796,13 @@ class ColumnLayoutBinder(QObject):
         self._schedule_save()
 
     def _on_section_resized(self, logical: int, _old: int, new: int) -> None:
+        """列宽变化（用户拖列边界）：**去抖**后再归一 / 回灌 / 落盘。
+
+        2026-12-10 收尾（ui-b P1-5）：拖动过程中 ``sectionResized`` 每个像素回调一次，
+        原来每次都「重算归一 + 14 次 ``setColumnWidth`` + 宿主 ``after_apply`` 再铺一遍」，
+        拖 500px 就是上万次调用。现在只记下「这一列最后被拖到多宽」，
+        ``RESIZE_DEBOUNCE_MS`` 内没有新事件才统一结算一次；同一列同一个宽度不重复排队。
+        """
         if self._suppress:
             return
         if not (0 <= int(logical) < len(self._column_keys)):
@@ -793,10 +812,30 @@ class ColumnLayoutBinder(QObject):
             # 「原因」这类列宽度由布局剩余空间决定（窗口一变大它就会被重算），
             # 不能当成用户操作，否则一改窗口大小就被记成「用户自定义列宽」。
             return
+        width = int(new)
+        if self._pending_resize.get(key) == width:
+            return              # 同一个宽已经在排队了（拖回原位 / 程序化重复设置）
+        if not self._pending_resize and self._custom_widths.get(key) == width:
+            return              # 不变就不排队：已保存的自定义宽 == 当前宽
+        self._pending_resize[key] = width
+        if self._resize_timer is not None:
+            self._resize_timer.start(RESIZE_DEBOUNCE_MS)
+        else:                   # 无 QTimer 环境（静态检查）：立即结算
+            self._flush_resize()
+
+    def _flush_resize(self) -> None:
+        """结算排队中的列宽改动（去抖到点 / ``flush()`` / 恢复默认时调）。"""
+        if self._resize_timer is not None and self._resize_timer.isActive():
+            self._resize_timer.stop()
+        pending = self._pending_resize
+        if not pending:
+            return
+        self._pending_resize = {}
         nominal = dict(self._custom_widths)
         if not nominal:
             nominal = self._persistable_widths(self._current_widths())
-        nominal[key] = int(new)
+        for key, width in pending.items():
+            nominal[key] = int(width)
         self._custom_widths = normalize_widths(nominal, self._column_keys,
                                                self._column_min_widths())
         with self.suspended():
@@ -804,6 +843,12 @@ class ColumnLayoutBinder(QObject):
         if self._after_apply is not None:
             self._after_apply()
         self._schedule_save()
+
+    def _cancel_pending_resize(self) -> None:
+        """丢掉还没结算的列宽改动（恢复默认 / 重新恢复布局时用）。"""
+        if self._resize_timer is not None and self._resize_timer.isActive():
+            self._resize_timer.stop()
+        self._pending_resize = {}
 
     def _current_widths(self) -> dict:
         """各列当前宽度（按逻辑列读表头，key 化）。"""
@@ -826,7 +871,8 @@ class ColumnLayoutBinder(QObject):
             self.persist_now()
 
     def flush(self) -> None:
-        """立刻落盘（去抖未到点也写；关窗 / 测试用）。"""
+        """立刻结算并落盘（列宽去抖 / 保存去抖未到点也写；关窗 / 测试用）。"""
+        self._flush_resize()
         if self._save_timer is not None and self._save_timer.isActive():
             self._save_timer.stop()
         self.persist_now()
@@ -849,6 +895,7 @@ class ColumnLayoutBinder(QObject):
 
     def reset_widths(self) -> None:
         """恢复默认列宽（保留已改的列顺序）。"""
+        self._cancel_pending_resize()
         self._custom_widths = {}
         try:
             widths = dict(self._default_widths() or {})
@@ -863,6 +910,7 @@ class ColumnLayoutBinder(QObject):
 
     def reset_all(self) -> None:
         """恢复默认列顺序 + 列宽（并摘掉配置里的该页面键）。"""
+        self._cancel_pending_resize()
         self._custom_order = []
         self._custom_widths = {}
         for header in self._headers:

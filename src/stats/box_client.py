@@ -331,7 +331,8 @@ class BoxClient:
                  retry_times: int = DEFAULT_RETRY_TIMES,
                  cooldown_threshold: int = COOLDOWN_FAILURE_THRESHOLD,
                  cooldown_seconds: float = COOLDOWN_SECONDS,
-                 direct_fallback: bool = True) -> None:
+                 direct_fallback: bool = True,
+                 use_cache: bool = True) -> None:
         self.config = config or load_config()
         self.session = session if session is not None else self._make_session()
         self._sleep = sleep
@@ -341,6 +342,13 @@ class BoxClient:
         self.cooldown_seconds = max(0.0, float(cooldown_seconds))
         self._conn = conn
         self._owns_conn = False
+        # P1-6（2026-12-10）：``use_cache=False``（CLI ``--no-cache``，取证/排障）必须**真的**
+        # 不碰用户库：缓存走一次性 ``:memory:`` 连接（等价「全部未命中」），不建真实文件、
+        # 不跑 schema 迁移。修复前 ``--no-cache`` 只是「不预建连接」，一旦读写缓存就自己
+        # ``db.connect(config.db_path)`` 并写真实 ``data/wotban.db``。
+        self.use_cache = bool(use_cache)
+        self._memory_conn = None
+        self._owns_memory_conn = False
         self._lock = threading.Lock()
         self._last_request_ts = 0.0
         self.request_count = 0        # 实际 HTTP 请求次数（验收/日志用）
@@ -369,14 +377,31 @@ class BoxClient:
             self._conn.close()
             self._conn = None
             self._owns_conn = False
+        if self._owns_memory_conn and self._memory_conn is not None:
+            try:
+                self._memory_conn.close()
+            except Exception:  # noqa: BLE001 - 内存库关闭失败无所谓
+                pass
+            self._memory_conn = None
+            self._owns_memory_conn = False
 
     # ------------------------------------------------------------ 缓存连接
     def _connection(self):
-        """懒加载 SQLite 连接（缓存读写用）。"""
-        if self._conn is None:
-            self._conn = db.connect(self.config.db_path)
-            self._owns_conn = True
-        return self._conn
+        """懒加载 SQLite 连接（缓存读写用）。
+
+        P1-6：``use_cache=False`` 时返回一个**一次性 ``:memory:``** 连接 —— 调用方（含
+        ``src.store.db`` 里的读 helper）照常能用，但既不读也不写用户真实库
+        （``self._conn`` 始终为 ``None``，``db.connect(真实路径)`` 不会发生）。
+        """
+        if self.use_cache:
+            if self._conn is None:
+                self._conn = db.connect(self.config.db_path)
+                self._owns_conn = True
+            return self._conn
+        if self._memory_conn is None:
+            self._memory_conn = db.connect(":memory:")
+            self._owns_memory_conn = True
+        return self._memory_conn
 
     # ------------------------------------------------------------ 限流 / HTTP
     def _rate_limit(self, interval: Optional[float] = None) -> None:
@@ -1467,7 +1492,8 @@ def main(argv: list) -> int:
     conn = None
     if not options["no_cache"]:
         conn = db.connect(options["db_path"] or cfg.db_path)
-    client = BoxClient(config=cfg, conn=conn)
+    # P1-6：``--no-cache`` 必须贯穿到 BoxClient（修复前只影响这里，客户端自己还会开真实库）。
+    client = BoxClient(config=cfg, conn=conn, use_cache=not options["no_cache"])
     try:
         if options["partial_replay"]:
             detail = load_replay_detail(options["partial_replay"])

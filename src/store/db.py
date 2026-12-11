@@ -303,6 +303,10 @@ def connect(db_path: Optional[Union[str, Path]] = None, ensure_schema: bool = Tr
     ----
     db_path: 数据库路径；默认取 ``Config.db_path``；``:memory:`` 用于测试。
     ensure_schema: 为 True（默认）时自动执行 init_schema，保证表已就绪。
+
+    错误处理（审计 P1-1 / P1-4）：schema 版本护栏在**任何写入之前**执行（含
+    ``PRAGMA journal_mode`` 与 DDL）；打开 / 建表过程中抛错时**关闭刚打开的连接**再抛，
+    不泄漏句柄。
     """
     path = _resolve_db_path(db_path)
     if str(path) == ":memory:":
@@ -311,12 +315,48 @@ def connect(db_path: Optional[Union[str, Path]] = None, ensure_schema: bool = Tr
         path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(path), timeout=15.0)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA journal_mode = WAL")
-    conn.execute("PRAGMA synchronous = NORMAL")
-    if ensure_schema:
-        init_schema(conn)
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        if ensure_schema:
+            # 版本护栏前置：新版库不许先跑 DDL / 改 journal_mode / 改 user_version。
+            ensure_supported_schema(conn)
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        if ensure_schema:
+            init_schema(conn)
+    except BaseException:  # noqa: BLE001 - 含 KeyboardInterrupt：一律先关连接再抛
+        conn.close()
+        raise
     return conn
+
+
+def schema_meta_version(conn: sqlite3.Connection) -> Any:
+    """只读取 ``meta.schema_version``；``meta`` 表不存在时返回 ``None``（不建表、不写入）。"""
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'").fetchone()
+    except sqlite3.Error:  # 库损坏 / 只读异常：交给后续流程报错
+        return None
+    if row is None:
+        return None
+    return get_meta(conn, META_SCHEMA_VERSION)
+
+
+def ensure_supported_schema(conn: sqlite3.Connection) -> None:
+    """版本护栏：库的 ``meta.schema_version`` 比程序新 ⇒ 立刻抛错，**不写任何东西**。
+
+    旧实现（审计 P1-1）顺序是 ``executescript(SCHEMA_SQL)`` → ``PRAGMA user_version = 4``
+    → 最后才读 ``meta.schema_version`` 判断，于是「用 1.2.0 打开 v5 库」的结果是：先在
+    别人的库上跑了一遍 DDL，再把 ``user_version`` 从 5 改写成 4，最后才报错。``PRAGMA
+    user_version`` 是直接改库头的语句（sqlite3 不会为它开事务），所以立即落盘。
+    现在只有这一次**只读**判断，护栏通过后才允许迁移。
+    """
+    current = schema_meta_version(conn)
+    if isinstance(current, int) and current > SCHEMA_VERSION:
+        raise RuntimeError(
+            "数据库 schema_version=%s 高于本程序支持的 %s，请升级程序后再打开"
+            % (current, SCHEMA_VERSION)
+        )
 
 
 def init_schema(conn: sqlite3.Connection) -> int:
@@ -330,18 +370,17 @@ def init_schema(conn: sqlite3.Connection) -> int:
     ``migrate_replay_mode_columns`` 在每次打开库时按 ``PRAGMA table_info`` 补齐，
     因此**老库升级后无需任何手动操作**；已存在的列不会被改动。
     """
+    ensure_supported_schema(conn)  # 顺序修正（P1-1）：先判版本，再 DDL / 写版本号
+    current = schema_meta_version(conn)
     conn.executescript(SCHEMA_SQL)
-    conn.execute("PRAGMA user_version = %d" % SCHEMA_VERSION)
-    current = get_meta(conn, META_SCHEMA_VERSION)
-    if isinstance(current, int) and current > SCHEMA_VERSION:
-        raise RuntimeError(
-            "数据库 schema_version=%s 高于本程序支持的 %s，请升级程序后再打开"
-            % (current, SCHEMA_VERSION)
-        )
     # 版本护栏之后再补列：库里结构更新时（上面的 RuntimeError）不擅自改表。
     migrate_replay_mode_columns(conn)
     if current != SCHEMA_VERSION:
         set_meta(conn, META_SCHEMA_VERSION, SCHEMA_VERSION)
+    user_version = int(conn.execute("PRAGMA user_version").fetchone()[0] or 0)
+    if user_version != SCHEMA_VERSION:
+        # 只在与程序版本不同时才写：``PRAGMA user_version`` 立即落库头，不是事务内操作。
+        conn.execute("PRAGMA user_version = %d" % SCHEMA_VERSION)
     conn.commit()
     return SCHEMA_VERSION
 
@@ -641,6 +680,10 @@ def replace_clan_members(conn: sqlite3.Connection, clan_id: Any, members,
 
     ``members``：可迭代项，元素为 dict（含 ``account_id`` / ``account_name`` / ``role``）
     或 ``(account_id, account_name, role)`` 元组。返回实际写入行数；失败不抛（返回 0）。
+
+    事务卫生（审计 P1-7）：DELETE + INSERT 包在**保存点**里 —— 失败时回滚到保存点，
+    不会把「已执行未提交」的 DELETE 留给下一次任意 ``commit()`` 带出去（旧实现只
+    ``return 0``，于是军团成员被清空而 ``clans`` 行还在，档案页显示「成员 0 人」）。
     """
     safe_id = _to_int_safe(clan_id)
     if conn is None or safe_id is None:
@@ -661,15 +704,23 @@ def replace_clan_members(conn: sqlite3.Connection, clan_id: Any, members,
         if account_id is None:
             continue
         payload.append((safe_id, int(account_id), str(account_name), str(role), stamp))
+    savepoint = "replace_clan_members"
     try:
+        conn.execute("SAVEPOINT %s" % savepoint)
         conn.execute("DELETE FROM clan_members WHERE clan_id = ?", (safe_id,))
         if payload:
             conn.executemany(
                 "INSERT OR REPLACE INTO clan_members(clan_id, account_id, account_name, role, "
                 "fetched_at) VALUES(?, ?, ?, ?, ?)", payload)
+        conn.execute("RELEASE SAVEPOINT %s" % savepoint)
         conn.commit()
         return len(payload)
     except (sqlite3.Error, TypeError, ValueError):  # 缓存写失败不影响主流程
+        try:
+            conn.execute("ROLLBACK TO SAVEPOINT %s" % savepoint)
+            conn.execute("RELEASE SAVEPOINT %s" % savepoint)
+        except sqlite3.Error:  # 保存点已不存在（连接异常）：保持原样，不再抛
+            pass
         return 0
 
 

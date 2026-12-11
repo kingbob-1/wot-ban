@@ -22,8 +22,8 @@ MainWindow(QMainWindow)
    ├─ Sidebar（左，固定 208px：应用名 / 版本 / 四个导航项）
    └─ 内容区 QWidget（纵向）
       ├─ QStackedWidget（4 页：0 录像回放 / 1 实时对局 / 2 对局分析 / 3 查昵称）
-      ├─ status_hint（全局可见提示条：所有状态反馈的可见落点，无消息时不占空间）
-      └─ QFrame#Footer（免责声明）
+      ├─ status_hint（全局可见提示条浮层：不参与布局，只盖页脚第一行留白）
+      └─ QFrame#Footer（第一行固定留白 + 第二行免责声明；提示条永不与免责相交）
 ```
 
 切页统一走 ``show_page(page_key)``：同步侧栏选中态、录像区显隐、延迟重算左右分栏；
@@ -59,7 +59,9 @@ MainWindow(QMainWindow)
 """
 from __future__ import annotations
 
+import logging
 import sys
+import time
 from functools import partial
 from pathlib import Path
 from typing import Any, Optional
@@ -253,6 +255,10 @@ ANALYSIS_PLACEHOLDER_HINT = (
     "模块到位后这里会显示本局数据与封禁命中分析，无需其它操作。"
 )
 
+# 首次使用流程写进录像区提示的前缀（``library_ops`` 里所有首启提示都以它开头）。
+# 2026-12-10（P1-1）：环境探测改后台后，用来判断「提示是不是首启流程正在占用」。
+FIRST_RUN_HINT_PREFIX = "首次使用："
+
 # 页面切换提示文案（供状态提示条显示；录像页按用户要求不提示）。
 PAGE_SWITCH_MESSAGES = {
     PAGE_LIVE: "已切换到「实时对局」页面（实时数据来自本机桥接，不影响当前录像）",
@@ -273,6 +279,13 @@ WORKER_ATTR_NAMES = (
     # T7：军团档案查询（明细面板按需联网）后台线程。
     "_clan_worker",
 )
+
+# 关闭窗口时等待后台 worker 结束的预算（P1-6）：原来每个 worker 只等 1.5s 就丢引用。
+# 单个 worker 最多等 3s，全体合计最多等 8s；超时只记 WARNING（不假装已经停干净）。
+SHUTDOWN_WAIT_PER_WORKER_S = 3.0
+SHUTDOWN_WAIT_TOTAL_S = 8.0
+
+_LOGGER = logging.getLogger("wotban.ui.main_window")
 
 
 def application_icon_path(cfg: Any = None) -> Optional[Path]:
@@ -409,9 +422,11 @@ class MainWindow(
         # T7：军团档案查询（明细面板按需联网）后台线程。
         self._clan_worker: Optional[ServiceWorker] = None
         # 本机环境探测（游戏目录 / 我的账号）：探测本身与录像目录状态仍留在外壳
-        # （auto_start / 「手动选择游戏目录」直接驱动），见 _apply_environment。
+        # （auto_start 转后台 / 「手动选择游戏目录」直接驱动），见 _apply_environment。
         self._environment: Any = None
         self._env_seq = 0
+        # 启动流程是否在等「环境探测补出录像目录」（首次安装：config 里还没有目录）。
+        self._startup_flow_retry = False
         # 各功能模块自管状态：谁的方法谁初始化（拆分前散落在本方法里，2026-12-01 归位）。
         self._init_library_state()      # library_ops：首启流程 + 数据状态页
         self._init_notice_state()       # notice_bar：更新失败提示保留窗口
@@ -457,14 +472,26 @@ class MainWindow(
         self.page_stack.addWidget(self.analysis_page)     # 索引 2
         self.page_stack.addWidget(self.ban_search_page)   # 索引 3
         content_layout.addWidget(self.page_stack, 1)
+        self._shell_content = content
         # 全局可见提示条（2026-12-01 用户要求「每条状态反馈必须有可见落点」）：
         # 底部状态栏保持隐藏（用户 2026-11-28 打叉），所有 showMessage 经 messageChanged
-        # 同步到这里 —— 右侧内容区底部一条轻量行，四个页面都能看到；无消息时不占空间。
-        self.status_hint = StatusHintLabel("")
+        # 同步到这里 —— 右侧内容区底部一条轻量行，四个页面都能看到。
+        #
+        # 2026-12-10（P1-7 收尾 + 合规修复）：改成**覆盖式浮层（overlay）**，不再加入
+        # QVBoxLayout；页脚改为「提示条专用固定行（第一行）+ 免责声明行（第二行）」。
+        # ① 浮层不参与布局 ⇒ 显隐不改变 ``page_stack`` 高度（页面不再被挤压 / 抖动）；
+        # ② 浮层只盖第一行留白，**永远不与免责声明（不可省的常驻合规元素）相交**；
+        # ③ 第一行固定高度 ⇒ 无消息时是页脚留白（比 2026-12-01「完全零占位」多一行留白），
+        #    这是主人拍板的合规优先取舍（见 temp/audit-20261210/fix-final-a.md §7）。
+        self._footer = self._build_footer()
+        content_layout.addWidget(self._footer)
+        self.status_hint = StatusHintLabel("", self._footer)
         self.status_hint.setObjectName("MetaHint")
-        self.status_hint.setContentsMargins(14, 0, 14, 4)
-        content_layout.addWidget(self.status_hint)
-        content_layout.addWidget(self._build_footer())
+        self.status_hint.setContentsMargins(14, 2, 14, 2)
+        # 浮层不参与布局：自己填背景（否则透出页脚），且不吃鼠标事件（不挡页脚点击）。
+        self.status_hint.setAutoFillBackground(True)
+        self.status_hint.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._position_status_hint()
         shell.addWidget(content, 1)
 
         # 旧顶栏按钮的兼容别名：现在由左侧菜单承担同样的入口（既有脚本 / 测试仍可按
@@ -480,6 +507,48 @@ class MainWindow(
         # 先写初始消息再连同步：初始「就绪：正在准备界面…」不覆盖录像区起始提示文案。
         self.statusBar().showMessage("就绪：正在准备界面…")
         self.statusBar().messageChanged.connect(self._on_status_message_changed)
+
+    def _footer_hint_height(self) -> int:
+        """页脚第一行（提示条专用固定行）的高度：一行字 + 上下留白。"""
+        try:
+            return max(18, int(self.fontMetrics().height()) + 8)
+        except (RuntimeError, TypeError):
+            return 22
+
+    def _position_status_hint(self) -> None:
+        """把提示条浮层摆进**页脚第一行（固定留白行）**，不参与布局。
+
+        P1-7 收尾 + 合规修复（2026-12-10）：提示条此前在 ``content_layout`` 里，显隐会
+        挤压 / 释放页面栈高度。现在页脚分两行：第一行是提示条专用固定行（``_footer_hint_slot``，
+        高度恒定），第二行才是免责声明。提示条只盖第一行留白：
+        - 显隐不改变 ``page_stack`` 高度（页面不抖）；
+        - **任何时长（8s / 15s）的消息都不会与免责声明矩形相交** —— 免责声明是「不可省」
+          的常驻合规元素，不能被操作提示遮挡。
+        隐藏时不摆（看不见）；几何在 ``resizeEvent`` / ``showEvent`` / 消息变化后统一重摆。
+        """
+        hint = getattr(self, "status_hint", None)
+        slot = getattr(self, "_footer_hint_slot", None)
+        footer = getattr(self, "_footer", None)
+        if hint is None or slot is None or footer is None:
+            return
+        if hint.isHidden():
+            return
+        try:
+            rect = slot.geometry()
+        except (RuntimeError, TypeError):
+            return
+        if rect.height() <= 0 or rect.width() <= 0:
+            return
+        hint.setGeometry(0, rect.y(), max(0, footer.width()), rect.height())
+        hint.raise_()
+
+    def resizeEvent(self, event: Any) -> None:  # noqa: N802 - Qt 命名
+        """窗口尺寸变化后重摆浮层（页面栈自身由布局管理，高度不会被提示条影响）。"""
+        super().resizeEvent(event)
+        self._position_status_hint()
+        if QTimer is not None:
+            # 布局在 resize 事件之后才最终落定（页脚可能还没到位），下一轮事件循环再摆一次。
+            QTimer.singleShot(0, self._position_status_hint)
 
     def _build_replay_page(self) -> Any:
         """录像回放页：顶部工具条（原顶栏按钮）+ 录像区 + 结果表 / 明细分栏。"""
@@ -669,14 +738,30 @@ class MainWindow(
         return self.detail_panel
 
     def _build_footer(self) -> Any:
+        """页脚两行：第一行 = 提示条专用固定留白行，第二行 = 免责声明（不可省）。
+
+        2026-12-10 合规修复：提示条浮层只允许盖第一行留白；免责声明单独一行的矩形
+        与提示条**永不相交**（判据 `test_status_hint_never_covers_disclaimer`）。
+        """
         footer = QFrame()
         footer.setObjectName("Footer")
-        layout = QHBoxLayout(footer)
-        layout.setContentsMargins(18, 6, 18, 6)
-        disclaimer = QLabel(theme.DISCLAIMER_TEXT)
-        disclaimer.setObjectName("Disclaimer")
-        disclaimer.setWordWrap(True)
-        layout.addWidget(disclaimer)
+        layout = QVBoxLayout(footer)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        # 第一行：固定高度的提示条专用行（无消息时是留白，保证提示条显隐不改变页面栈高度）。
+        self._footer_hint_slot = QWidget()
+        self._footer_hint_slot.setObjectName("FooterHintSlot")
+        self._footer_hint_slot.setFixedHeight(self._footer_hint_height())
+        layout.addWidget(self._footer_hint_slot)
+        # 第二行：免责声明（常驻合规元素；不被任何操作提示覆盖）。
+        disclaimer_row = QWidget()
+        row_layout = QHBoxLayout(disclaimer_row)
+        row_layout.setContentsMargins(18, 0, 18, 6)
+        self._disclaimer_label = QLabel(theme.DISCLAIMER_TEXT)
+        self._disclaimer_label.setObjectName("Disclaimer")
+        self._disclaimer_label.setWordWrap(True)
+        row_layout.addWidget(self._disclaimer_label)
+        layout.addWidget(disclaimer_row)
         return footer
 
     # ------------------------------------------------------------ T1 主题切换
@@ -760,6 +845,8 @@ class MainWindow(
     def showEvent(self, event: Any) -> None:  # noqa: N802 - Qt 命名
         super().showEvent(event)
         QTimer.singleShot(0, self._apply_splitter_sizes)
+        # 首次显示时布局才第一次真正落定：浮层位置在这里补一次（P1-7 收尾）。
+        QTimer.singleShot(0, self._position_status_hint)
 
     def _connect_signals(self) -> None:
         self.update_button.clicked.connect(self._on_update_clicked)
@@ -975,27 +1062,45 @@ class MainWindow(
         """窗口显示后的自动动作：刷新数据状态 + 探测本机环境 + 首启流程 / 自动扫描。
 
         首次使用（空名单库且首启流程未完成）：环境探测后**不自动扫描**，先弹软件内自绘
-        弹窗①（开始扫描录像）→ 扫描结束后弹弹窗②（下载官方名单）→ 更新成功（bans>0）
+        弹窗①（开始扫描录像）→ 扫描结束后弹弹窗②（导入官方名单）→ 更新成功（bans>0）
         后持久化 ``meta.first_run_flow_done=true``；中途关闭/失败则下次启动继续提示
         （已有录像索引时跳过弹窗①）。
 
         老用户（已有名单数据）或首启已完成：保持 1.0.1 行为——自动扫描全部录像 +
         扫描结束后串行触发启动名单检查（P0 防御：冷启动全量扫描 50–165s 期间不再并发写库）。
+
+        2026-12-10（P1-1/P1-2）：本机环境探测（注册表 + 盘符扫描 + 本机 1.2 万个录像
+        rglob/stat）**不再在 UI 线程同步跑**，改走后台 ``start_environment_detect``；
+        启动流程本身只读 ``config.local.json`` 里已有的目录，探测结果回来后再补刷按钮
+        tooltip / 录像区 / 数据状态页。名单库状态（32 万行 GROUP BY）也只在构造期读一次
+        （``_ensure_data_status`` 复用缓存），不再在启动路径上重复聚合。
         """
         # T21：工具启动即自动启动内嵌本机桥接监听（用户无需命令行 / 额外进程）：
         # 仅生产路径用 ``start_live_listener=True`` 构造；单测 / QA 默认不启动、不占端口。
         if self._start_live_listener:
             self.start_live_listener()
-        self._refresh_data_status()
-        self._env_seq += 1
-        env = self.service.detect_environment(apply=True)
-        self._apply_environment(env)
+        # P1-1：环境探测转后台（then_scan=False：扫描由下面的启动流程按 mode="all" 发起；
+        # then_startup=True：探测落定后补跑「启动时还不知道录像目录」的那一段）。
+        self.start_environment_detect(then_scan=False, then_startup=True)
+        self._run_startup_flow()
+
+    def _run_startup_flow(self) -> None:
+        """启动流程本体（不依赖环境探测结果）：数据状态 → 首启判定 → 扫描 / 名单检查。
+
+        拆成独立方法是为了「环境探测晚于启动流程」时能补跑一次（见
+        ``_maybe_retry_startup_flow``）：探测前 ``config.local.json`` 里可能还没有游戏目录。
+        """
+        self._ensure_data_status()
         flow = self._first_run_flow_state()
         if flow.get("active"):
             # 首启：不自动扫描/更新，等待用户在弹窗里确认。
             self._startup_update_pending = False
             self._start_first_run_flow(flow)
+            # 首启「先扫描」分支若因为录像目录还没探测出来而停在提示上，探测完成后重跑一次。
+            self._startup_flow_retry = bool(flow.get("need_scan")) \
+                and not self.service.replay_dir_available()
             return
+        self._startup_flow_retry = False
         if not self._startup_update_done:
             self._startup_update_pending = True
         if self.service.replay_dir_available():
@@ -1004,14 +1109,47 @@ class MainWindow(
             # 扫描未启动（录像目录不可用）：仍在 auto_start 尾部触发一次名单检查。
             self._schedule_startup_update_check()
 
-    def start_environment_detect(self, then_scan: bool = True) -> None:
-        """后台探测本机环境（游戏目录 / 我的账号），完成后刷新按钮提示与录像区。"""
+    def _maybe_retry_startup_flow(self) -> None:
+        """环境探测落定后补跑被卡住的启动流程（首次安装：探测前还不知道录像目录）。"""
+        if not getattr(self, "_startup_flow_retry", False):
+            return
+        if getattr(self, "_first_run_flow_active", False):
+            # 弹窗①已经答过（扫描在跑 / 已跳过）：不再打断一次。
+            self._startup_flow_retry = False
+            return
+        if not self.service.replay_dir_available():
+            return
+        self._startup_flow_retry = False
+        self._run_startup_flow()
+
+    def _ensure_data_status(self) -> Any:
+        """名单库状态：**启动期只同步读一次**，之后复用 ``_data_status`` 缓存（P1-2）。
+
+        原实现（构造 + ``auto_start`` + 首启判定）会对 32 万行 bans 表连做 3 次
+        ``GROUP BY batch_day, source_type`` 聚合；这里把「已经读过就别再读」显式化。
+        """
+        status = getattr(self, "_data_status", None)
+        if status is not None:
+            return status
+        self._refresh_data_status()
+        return getattr(self, "_data_status", None)
+
+    def start_environment_detect(self, then_scan: bool = True,
+                                 then_startup: bool = False) -> None:
+        """后台探测本机环境（游戏目录 / 我的账号），完成后刷新按钮提示与录像区。
+
+        2026-12-10（P1-1）：这条后台路径原先只有定义、全仓库无调用（``auto_start`` 直接
+        同步调 ``service.detect_environment``），现在由 ``auto_start`` 真正接活。
+
+        ``then_scan=True`` ⇒ 探测成功后按「刷新录像」（latest）扫一次（手动入口语义）；
+        ``then_startup=True`` ⇒ 探测成功后补跑/续跑启动流程（首次安装场景）。
+        """
         self._env_seq += 1
         seq = self._env_seq
         fn = lambda progress, should_cancel: self.service.detect_environment(apply=True)  # noqa: E731
         self._env_worker = self._start_worker(
             "环境检测", fn,
-            on_success=partial(self._on_environment_detected, seq, then_scan),
+            on_success=partial(self._on_environment_detected, seq, then_scan, then_startup),
             on_error=partial(self._on_environment_failed, seq),
         )
 
@@ -1045,6 +1183,11 @@ class MainWindow(
         available = self.service.replay_dir_available()
         self._sync_action_buttons()
         replay_dir = getattr(self.service.cfg, "replay_dir", None)
+        if self._startup_hint_shown():
+            # P1-1：环境探测改异步后，它可能在首启流程刚写下「首次使用：…」之后才回来；
+            # 后台刷新不得覆盖这条正在等用户确认的提示（否则界面上就看不到「已跳过扫描」等
+            # 状态，用户不知道下一步该点哪里）。
+            return
         if not available:
             self.progress_label.setText(
                 "未找到录像目录：请点击「手动选择游戏目录」指定（当前：%s）"
@@ -1053,12 +1196,24 @@ class MainWindow(
         elif not self._worker_running(self._scan_worker):
             self.progress_label.setText("录像目录：%s" % replay_dir)
 
-    def _on_environment_detected(self, seq: int, then_scan: bool, env: Any) -> None:
+    def _startup_hint_shown(self) -> bool:
+        """录像区提示当前是否是首启流程写下的（``首次使用：…``）。"""
+        try:
+            text = str(self.progress_label.text() or "")
+        except (AttributeError, RuntimeError):
+            return False
+        return text.startswith(FIRST_RUN_HINT_PREFIX)
+
+    def _on_environment_detected(self, seq: int, then_scan: bool,
+                                 then_startup: bool, env: Any) -> None:
         if seq != self._env_seq:
             return
         self._apply_environment(env)
         message = getattr(env, "message", "") or "环境检测完成"
         self.statusBar().showMessage(message, 10000)
+        if then_startup:
+            self._maybe_retry_startup_flow()
+            return
         if then_scan and self.service.replay_dir_available():
             self.start_scan("latest")
 
@@ -1114,6 +1269,10 @@ class MainWindow(
         必须在 ``app.exec()`` 返回后、进程退出前调用；配合 ``os._exit(0)`` 跳过
         Python 解释器退出阶段的 Qt 全局析构（实测偶发 Qt6Core.dll 0xc0000409）。
         """
+        # 列布局去抖（P1-5 尾巴，2026-12-10）：拖动列边界 → 150ms 列宽去抖 + 300ms 保存
+        # 去抖，450ms 内关窗会丢最后一次调整。这里在任何页面 / worker 收尾之前先 flush
+        # 两页（录像结果表 / 实时双队表）的 ``ColumnLayoutBinder``。
+        self._flush_pending_column_layouts()
         # T21：先停实时对局页的匹配线程与本机桥接监听（优雅停止，不留后台线程）。
         try:
             self.live_battle_page.shutdown()
@@ -1138,15 +1297,56 @@ class MainWindow(
                 worker.cancel()
             except Exception:  # noqa: BLE001
                 pass
+        # P1-6：等待上限从「每个 worker 固定 1.5s、无论是否结束都丢引用」改为**总预算**内
+        # 逐个等待；到点仍未结束的只记日志（生产入口靠 os._exit 掩盖，但测试 / 脚本入口会
+        # 踩「QThread: Destroyed while thread is still running」崩溃）。
+        deadline = time.monotonic() + SHUTDOWN_WAIT_TOTAL_S
         for worker in workers:
             try:
-                if worker.isRunning():
-                    worker.wait(1500)
+                if not worker.isRunning():
+                    continue
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    _LOGGER.warning("关闭窗口时后台线程仍未结束（总等待预算已用尽）：%r",
+                                    getattr(worker, "_title", worker))
+                    continue
+                if not worker.wait(int(min(SHUTDOWN_WAIT_PER_WORKER_S, remaining) * 1000)):
+                    _LOGGER.warning("关闭窗口时后台线程超时未结束：%r（已等待 %.1fs）",
+                                    getattr(worker, "_title", worker),
+                                    min(SHUTDOWN_WAIT_PER_WORKER_S, remaining))
+            except Exception:  # noqa: BLE001 - 退出阶段不得抛异常
+                pass
+        # worker 是窗口的子对象：清引用后统一 deleteLater（不再只是丢掉 Python 引用）。
+        for worker in workers:
+            try:
+                worker.deleteLater()
             except Exception:  # noqa: BLE001
                 pass
         self._workers.clear()
         for name in WORKER_ATTR_NAMES:
             setattr(self, name, None)
+
+    def _flush_pending_column_layouts(self) -> None:
+        """立刻结算两页的列布局去抖并落盘（关窗前调用；失败只记日志，不影响退出）。
+
+        页面键：录像结果表 ``replay_result``（``self.table_panel._layout``）/
+        实时双队表 ``live_teams``（``self.live_battle_page.teams_panel._layout``）。
+        ``ColumnLayoutBinder.flush()`` 会同时停掉列宽去抖与保存去抖，并立即
+        ``persist_now()`` —— 拖完列宽 450ms 内关窗不再丢最后一次。
+        """
+        candidates = (
+            getattr(self, "table_panel", None),
+            getattr(getattr(self, "live_battle_page", None), "teams_panel", None),
+        )
+        for owner in candidates:
+            binder = getattr(owner, "_layout", None) if owner is not None else None
+            flush = getattr(binder, "flush", None)
+            if not callable(flush):
+                continue
+            try:
+                flush()
+            except Exception:  # noqa: BLE001 - 退出阶段不得抛异常
+                _LOGGER.warning("关闭窗口时结算列布局失败（%r）", owner)
 
     def closeEvent(self, event: Any) -> None:  # noqa: N802 - Qt 命名
         """关闭窗口 = **直接退出进程**（用户 2026-12-01 拍板，不做最小化到托盘）。

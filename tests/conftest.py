@@ -353,6 +353,33 @@ if pytest is not None:
             "config_path": REAL_CONFIG_PATH,
         }
 
+    # ------------------------------------------------------------ 真实游戏本地化守卫
+    @pytest.fixture(scope="session")
+    def real_game_localization():
+        """需要真实游戏客户端本地化（地图 / 车辆 ``.mo``）的用例：探测不到就 **skip**。
+
+        为什么要有它：这类用例断言的是**中文名**（``99_poland`` → ``斯杜季昂奇``、
+        ``japan:J20_Type_2605`` → ``五式重战``），干净克隆 / CI 上没有游戏客户端 ⇒ 只能
+        拿到原始英文代号 ⇒ 必然红。此前 ``.github/workflows/ci.yml`` 用 4 条 ``--deselect``
+        把这 4 条挖掉（永久盲区），现改为按 ``tests/test_game_names.py`` 的既有写法在用例侧
+        skip：**只跳过、不静默 pass**，本机有游戏目录时照常跑（覆盖不降）。
+
+        判据同 ``src/game_names.py``：``map_name()`` / ``vehicle_name()`` 拿不到中文名即视为
+        「本机没有可用的官方本地化资源」（该模块失败一律返回 ``None``，本身不抛异常）。
+        """
+        try:
+            from src import game_names
+        except ImportError:  # pragma: no cover - 仓库内恒定可导入
+            pytest.skip("src.game_names 不可用：跳过需要游戏本地化的用例")
+        game_dir = game_names.resolve_game_dir()
+        if game_dir is None or not Path(game_dir).is_dir():
+            pytest.skip("未检测到本机游戏安装目录：跳过需要游戏本地化的用例")
+        if game_names.map_name("99_poland", game_dir) is None:
+            pytest.skip("游戏目录缺官方地图本地化（arenas.mo）：跳过需要游戏本地化的用例")
+        if game_names.vehicle_name("japan:J20_Type_2605", game_dir) is None:
+            pytest.skip("游戏目录缺官方车辆本地化（*_vehicles.mo）：跳过需要游戏本地化的用例")
+        return Path(game_dir)
+
     def pytest_configure(config):
         config.addinivalue_line(
             "markers",

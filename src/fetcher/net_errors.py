@@ -50,6 +50,7 @@
 from __future__ import annotations
 
 import errno as errno_module
+import http.client
 import os
 import re
 import socket
@@ -69,6 +70,7 @@ KIND_CONN_REFUSED = "conn_refused"
 KIND_CONNECTION = "connection"
 KIND_HTTP_RISK = "http_risk"
 KIND_HTTP = "http"
+KIND_HTTP_PROTOCOL = "http_protocol"
 KIND_UNKNOWN = "unknown"
 
 #: 风控状态码默认值（与 ``Config.abort_status_codes`` 一致；调用方应传入配置真实值）
@@ -87,6 +89,7 @@ KIND_LABELS = {
     KIND_CONNECTION: "网络连接失败",
     KIND_HTTP_RISK: "接口风控拦截",
     KIND_HTTP: "接口返回异常状态码",
+    KIND_HTTP_PROTOCOL: "响应被截断/格式异常",
     KIND_UNKNOWN: "未知网络错误",
 }
 
@@ -143,6 +146,11 @@ KIND_SUGGESTIONS = {
     KIND_HTTP: (
         "稍后重试一次（多为对方服务临时故障或接口变更）",
         "检查网络/代理是否正常",
+        LOG_HINT,
+    ),
+    KIND_HTTP_PROTOCOL: (
+        "稍后重试一次（多为响应体被截断 / 连接中途断开，属可重试错误）",
+        "检查网络稳定性与代理/VPN 状态（代理断流会造成半截响应）",
         LOG_HINT,
     ),
     KIND_UNKNOWN: (
@@ -362,6 +370,11 @@ def _detect_kind(chain: tuple, text: str, status: Optional[int],
             or _matches_any(names, _REFUSED_CLASS_MARKERS)
             or _matches_any(text, _REFUSED_TEXT_MARKERS)):
         return KIND_CONN_REFUSED
+    # http.client.HTTPException 家族（IncompleteRead / BadStatusLine / LineTooLong / …）：
+    # urllib 的 do_open 只把 OSError 包成 URLError，这些异常会**原样冒出**（审计 P1-5）。
+    # 放在重置/拒绝之后：RemoteDisconnected 同时是 ConnectionResetError，归「连接被重置」更准。
+    if any(isinstance(item, http.client.HTTPException) for item in chain):
+        return KIND_HTTP_PROTOCOL
     if (_matches_any(names, _CONNECTION_CLASS_MARKERS)
             or any(isinstance(item, (ConnectionError, OSError)) for item in chain)):
         return KIND_CONNECTION
@@ -391,6 +404,9 @@ def _build_conclusion(kind: str, host: str, status: Optional[int],
         return "对方接口返回风控状态码 %s（已按合规要求立即中止，不重试、不绕过）" % status
     if kind == KIND_HTTP:
         return "对方服务返回 HTTP %s（临时故障或接口变更，可稍后重试）" % status
+    if kind == KIND_HTTP_PROTOCOL:
+        top = type(chain[0]).__name__ if chain else "HTTPException"
+        return "对方返回的响应不完整或格式异常（%s；连接中途断开或响应被截断，属可重试错误）" % top
     return "请求 %s 时出现未分类异常（%s）" % (target, top_class)
 
 

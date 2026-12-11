@@ -137,7 +137,17 @@ def main(argv: list) -> int:
     base_path = "."
     ensure_console_streams()
     args = parse_args(argv)
-    cfg = load_config(args.config) if args.config else load_config()
+
+    # P0-3（2026-12-10）：配置加载曾经在 try 之外 —— 一旦 config.local.json 半写/损坏，
+    # 未捕获异常直接把程序打死（英文 traceback，用户只能自己找文件删）。现在纳入 try，
+    # 给一句中文提示 + 落日志；``load_config`` 自身也已对坏 JSON 兜错（按空配置继续）。
+    try:
+        cfg = load_config(args.config) if args.config else load_config()
+    except Exception:  # noqa: BLE001 - 配置加载失败也必须给中文提示，不能裸崩
+        print("[error] 读取配置失败：请检查 config.local.json 是否是合法 JSON")
+        print("        也可以先把它改名备份，程序会按默认配置启动。")
+        print(traceback.format_exc())
+        return 1
 
     if args.version:
         print("%s v%s" % (cfg.app_name, cfg.app_version))

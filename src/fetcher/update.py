@@ -22,7 +22,10 @@
 2. 距上次检查不足 ``Config.update_interval_hours``（6h）且非 force → 直接返回「无需检查」；
 3. 抓官方 JSON 接口 → 比较 ``data.date`` / ``days`` 白名单 → 新批次日 = 差集；
 4. 最新一期先把 wgid 存 ``wgid/<date>.json``（前向滚存，不可回补）→ 入库补 ID；
-5. 新批次按 ``days`` 差集逐期：归档已有 CSV 直接导入，否则下载（≥2s 限流）→ 存 ``csv/<date>.csv`` → 入库；
+5. 新批次按 ``days`` 差集逐期：归档已有 CSV 直接导入，否则下载（≥2s 限流）→ **先解析校验**
+   （表头正确且至少 1 条记录）→ 才存 ``csv/<date>.csv`` → 入库；
+   ⚠️ 校验不过时**不落盘**并报「更新失败」（旧顺序是先落盘后解析 ⇒ 一页 HTML 会被永久当成该期名单，
+   之后每次更新都复用坏文件、永不重下；见 2026-12-10 审计 P1-6）；
 6. 写 meta：``last_check_at`` / ``days_json`` / ``latest_day`` / ``wgid_coverage`` / ``last_update_at``；
 7. 遇 403/412/429/503 立即中止（不重试、不绕行），不更新 ``last_check_at``；
 8. 超过 24 小时未检查给出提示（``Config.update_stale_hours``）。
@@ -31,6 +34,7 @@
 """
 from __future__ import annotations
 
+import http.client
 import json
 import sys
 import time
@@ -55,7 +59,7 @@ try:
         msg_update_failed,
         msg_update_ok,
     )
-    from .parsers import parse_index_payload
+    from .parsers import parse_csv_text, parse_index_payload
 except ImportError:  # 直接以脚本方式运行（python src/fetcher/update.py）时的兜底
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     from src.config import Config, load_config
@@ -74,7 +78,7 @@ except ImportError:  # 直接以脚本方式运行（python src/fetcher/update.p
         msg_update_failed,
         msg_update_ok,
     )
-    from src.fetcher.parsers import parse_index_payload
+    from src.fetcher.parsers import parse_csv_text, parse_index_payload
 
 META_LAST_CHECK = "last_check_at"
 META_DAYS = "days_json"
@@ -187,12 +191,15 @@ def _known_days(conn) -> list:
     return [row["batch_day"] for row in rows]
 
 
-def _wgid_coverage(conn) -> dict:
+def _wgid_coverage(conn, latest_day: Optional[str] = None) -> dict:
     rows = conn.execute(
         "SELECT batch_day, COUNT(*) AS n, SUM(CASE WHEN wgid IS NOT NULL THEN 1 ELSE 0 END) AS with_id "
         "FROM bans GROUP BY batch_day HAVING with_id > 0 ORDER BY batch_day DESC").fetchall()
+    if latest_day is None:
+        days = _known_days(conn)  # 只取一次（旧写法同一次调用里取了两次，P2-8）
+        latest_day = days[0] if days else ""
     return {
-        "latest_day": _known_days(conn)[0] if _known_days(conn) else "",
+        "latest_day": latest_day,
         "days": [row["batch_day"] for row in rows],
         "items": sum(int(row["n"] or 0) for row in rows),
         "with_wgid": sum(int(row["with_id"] or 0) for row in rows),
@@ -203,10 +210,9 @@ def _write_check_meta(conn, now: datetime, days: list) -> None:
     ordered = sorted({str(day) for day in days if day}, reverse=True)
     db.set_meta(conn, META_LAST_CHECK, iso_time(now))
     db.set_meta(conn, META_DAYS, ordered)
-    db.set_meta(conn, META_LATEST_DAY, ordered[0] if ordered else "")
-    coverage = _wgid_coverage(conn)
-    coverage["latest_day"] = ordered[0] if ordered else ""
-    db.set_meta(conn, META_WGID_COVERAGE, coverage)
+    latest_day = ordered[0] if ordered else ""
+    db.set_meta(conn, META_LATEST_DAY, latest_day)
+    db.set_meta(conn, META_WGID_COVERAGE, _wgid_coverage(conn, latest_day=latest_day))
 
 
 # ---------------------------------------------------------------- 主流程
@@ -228,8 +234,24 @@ def bootstrap_from_archive(conn, cfg: Config, progress_cb=None) -> int:
     return report.inserted_total
 
 
+def _reject_reason(parsed) -> str:
+    """CSV 被判定为「不是名单」时给用户看的短原因（取解析器记录的 first issue）。"""
+    for issue in parsed.issues or ():
+        text = " ".join(str(issue).split())
+        if text:
+            return text[:120]
+    return "没有可导入的数据行"
+
+
 def _import_new_day(conn, cfg: Config, client, day: str, result: UpdateResult, progress_cb=None) -> int:
-    """导入一个新批次：优先复用归档 CSV，否则下载（≥2s 限流）→ 存盘 → 入库。"""
+    """导入一个新批次：优先复用归档 CSV，否则下载 → **校验** → 落盘 → 入库。
+
+    审计 P1-6：旧顺序是「下载 → 落盘 → 解析」。官方返回 200 + 风控页 / 维护页 / 空 body 时，
+    坏内容会被**永久归档**，``period.inserted=0`` 被当成成功；之后每次更新都命中
+    ``csv_path.is_file()`` 直接复用坏文件 —— 永不重下、无法自愈（一期名单永久缺失且静默）。
+    现在：下载内容先解析，只有「表头正确且至少 1 条记录」才落盘；归档里的既有文件同样先验，
+    坏文件明确报错（不自愈就明说，让用户能删掉重下）。
+    """
     archive_dir = Path(cfg.archive_dir)
     csv_path = archive_dir / "csv" / ("%s.csv" % day)
     url = "%s?day=%s" % (cfg.official_csv_url, day)
@@ -237,7 +259,17 @@ def _import_new_day(conn, cfg: Config, client, day: str, result: UpdateResult, p
         raw = client.get_bytes(url)
         if not raw:
             raise FetchError("批次 %s 的 CSV 内容为空" % day)
-        save_csv_bytes(archive_dir, day, raw, source_url=url, fetched_at=iso_time())
+        fetched_at = iso_time()
+        parsed = parse_csv_text(raw, day, source_url=url, fetched_at=fetched_at)
+        if not parsed.rows:
+            raise FetchError("批次 %s 的 CSV 解析为 0 条，未写入归档（内容可能不是名单：%s）"
+                             % (day, _reject_reason(parsed)))
+        save_csv_bytes(archive_dir, day, raw, source_url=url, fetched_at=fetched_at)
+    else:
+        parsed = parse_csv_text(csv_path.read_bytes(), day, source_url=url)
+        if not parsed.rows:
+            raise FetchError("本地归档 CSV 不可用（解析为 0 条，内容可能不是名单）：%s；"
+                             "请删除该文件后重试（%s）" % (csv_path, _reject_reason(parsed)))
     period = bans_store.import_csv_file(conn, csv_path, day, source_url=url)
     if day not in result.downloaded_csv:
         result.downloaded_csv.append(day)
@@ -266,8 +298,10 @@ def ensure_fresh(conn=None, now=None, force: bool = False, cfg: Optional[Config]
     cfg = cfg or load_config()
     if archive_dir is not None:
         cfg.archive_dir = Path(archive_dir)
+    owns_conn = False
     if conn is None:
         conn = db.connect(cfg.db_path)
+        owns_conn = True
     current = parse_time(now) or datetime.now().astimezone()
     result = UpdateResult(checked_at=iso_time(current))
     try:
@@ -345,11 +379,19 @@ def ensure_fresh(conn=None, now=None, force: bool = False, cfg: Optional[Config]
         result.message = msg_update_aborted(exc.status_code)
         _progress(progress_cb, 100, result.message)
         return result
-    except (FetchError, OSError, ValueError) as exc:
+    except (FetchError, OSError, ValueError, http.client.HTTPException) as exc:
+        # http.client.HTTPException（IncompleteRead / BadStatusLine / LineTooLong…）不是 OSError：
+        # urllib 只把 OSError 包成 URLError，半截响应会原样冒出（审计 P1-5）。这里接住并归类成
+        # 与其它网络失败一致的中文提示，而不是「转圈后报英文异常」。
         result.add_error(msg_update_failed(exc))
         result.message = msg_update_failed(exc)
         _progress(progress_cb, 100, result.message)
         return result
+    finally:
+        # 自建连接必须关（审计 P1-4：旧实现只有 except 分支，默认参数调用会漏一个连接，
+        # 而 db.connect 内含建表 / 写事务，长期运行会累积 WAL 与句柄）。
+        if owns_conn and conn is not None:
+            conn.close()
 
 
 # 应用层候选名（service.py 会依次尝试）

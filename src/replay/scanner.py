@@ -76,7 +76,7 @@ class ScanStats:
     failed: int = 0         # 损坏/读取失败跳过数
     partial: int = 0        # 解析结果中 partial 数
     complete: int = 0       # 解析结果中完整局数
-    aliases_written: int = 0  # 本次写入 aliases 的 (account_id,nickname) upsert 条数
+    aliases_written: int = 0  # 本次确保就绪的 aliases (account_id,nickname) 条数（缓存命中的局只补缺口、不重写）
     elapsed_s: float = 0.0
     cancelled: bool = False
     errors: list = field(default_factory=list)   # [(path, message)]
@@ -146,7 +146,8 @@ def _load_players(conn, replay_id: int) -> list:
 
 
 def load_detail(conn, replay_id: int) -> Optional[models.ReplayDetail]:
-    """从 ``replays`` + ``battle_players`` 还原一个 ReplayDetail（缓存命中路径）。"""
+    """从 ``replays`` + ``battle_players`` 还原一个 ReplayDetail（按主键；缓存命中路径优先用
+    ``load_cached_detail``）。"""
     row = conn.execute("SELECT * FROM replays WHERE id = ?", (replay_id,)).fetchone()
     if row is None:
         return None
@@ -170,15 +171,68 @@ def load_detail(conn, replay_id: int) -> Optional[models.ReplayDetail]:
     return detail
 
 
+#: 缓存命中：**一条** JOIN 查询取回整局 + 玩家行。
+#  审计 P1-8：旧实现是 3 条 SQL/文件（SELECT id → SELECT * FROM replays → SELECT battle_players），
+#  13,256 个录像每次进入/刷新录像页 ≈ 4 万条查询。玩家行顺序与原 ``_load_players`` 一致
+#  （team, nickname），并给 battle_players 的列加 ``p_`` 前缀避免与 replays 同名列冲突。
+_CACHED_DETAIL_SQL = """
+SELECT r.*,
+       p.dbid            AS p_dbid,
+       p.nickname        AS p_nickname,
+       p.clan_abbrev     AS p_clan_abbrev,
+       p.clan_id         AS p_clan_id,
+       p.team            AS p_team,
+       p.tank            AS p_tank,
+       p.name_resolution AS p_name_resolution
+  FROM replays r
+  LEFT JOIN battle_players p ON p.replay_id = r.id
+ WHERE r.path = ? AND r.size = ? AND r.mtime = ?
+ ORDER BY p.team, p.nickname
+"""
+
+
+def load_cached_detail(conn, path: Any, size: int, mtime: float) -> Optional[models.ReplayDetail]:
+    """按 ``(path, size, mtime)`` 精确命中增量缓存；命中返回 ReplayDetail（单条 SQL）。"""
+    rows = conn.execute(_CACHED_DETAIL_SQL, (str(path), int(size), float(mtime))).fetchall()
+    if not rows:
+        return None
+    first = rows[0]
+    players = []
+    for row in rows:
+        if (_row_value(row, "p_nickname") is None and _row_value(row, "p_dbid") is None
+                and _row_value(row, "p_team") is None):
+            continue  # LEFT JOIN 的占位行（该局没有玩家行）
+        players.append(models.ReplayPlayer(
+            nickname=row["p_nickname"],
+            dbid=row["p_dbid"],
+            clan_abbrev=row["p_clan_abbrev"],
+            clan_id=row["p_clan_id"],
+            team=row["p_team"],
+            tank=row["p_tank"],
+            name_resolution=row["p_name_resolution"],
+        ))
+    detail = models.ReplayDetail(
+        file_path=first["path"],
+        file_name=Path(first["path"]).name,
+        file_size=first["size"] or 0,
+        mtime=first["mtime"] or 0.0,
+        battle_time=first["battle_time"],
+        map_name=first["map"],
+        client_version=first["client_version"],
+        block_count=first["block_count"] or 1,
+        parse_status=first["parse_status"] or models.PARSE_STATUS_PARTIAL,
+        players=players,
+        battle_type=_row_value(first, "battle_type"),
+        gameplay_id=_row_value(first, "gameplay_id"),
+        arena_type_id=_row_value(first, "arena_type_id"),
+    )
+    detail.notes.append("cached: loaded from replays/battle_players")
+    return detail
+
+
 def find_cached(conn, path: Any, size: int, mtime: float) -> Optional[models.ReplayDetail]:
     """按 ``(path, size, mtime)`` 精确匹配增量缓存；命中返回 ReplayDetail。"""
-    row = conn.execute(
-        "SELECT id FROM replays WHERE path = ? AND size = ? AND mtime = ?",
-        (str(path), int(size), float(mtime)),
-    ).fetchone()
-    if row is None:
-        return None
-    return load_detail(conn, row["id"])
+    return load_cached_detail(conn, path, size, mtime)
 
 
 def save_detail(conn, detail: models.ReplayDetail) -> int:
@@ -230,13 +284,19 @@ def save_detail(conn, detail: models.ReplayDetail) -> int:
     return replay_id
 
 
-def upsert_aliases(conn, detail: models.ReplayDetail) -> int:
-    """把完整局玩家写入 ``aliases`` 表（改名链考古，计划 §6.4），返回本次 upsert 条数。
+def upsert_aliases(conn, detail: models.ReplayDetail, update_existing: bool = True) -> int:
+    """把完整局玩家写入 ``aliases`` 表（改名链考古，计划 §6.4），返回本次确保的条数。
 
     - 只处理 **完整局**（``block_count>=2``）中 **有 dbid + 昵称** 的玩家；partial 无 dbid 不写；
     - 键 ``(account_id, nickname)``：``first_seen`` 取 min、``last_seen`` 取 max，
       ``source='replay'``；时间取该局 ``battle_time``（缺失时用当前时间）；
     - **幂等**：重复扫描同一局不产生新行、不改变已写入的 min/max。
+
+    ``update_existing=False``（增量缓存命中的局）：用 ``ON CONFLICT DO NOTHING``，
+    不再重写同一批 min/max。审计 P1-8：缓存命中说明该局 size/mtime 未变、上次解析时
+    已经写过 aliases，旧实现每次扫描都对 15 名玩家重跑一遍 upsert（真实库约 8.4 万条
+    /次，纯写放大、把 WAL 撑大）。DO NOTHING 不产生任何 WAL 写入，但仍能在 aliases 缺失
+    （历史库 / 用户清表）时把行补回来，语义比「缓存命中直接跳过」更稳。
     """
     if (detail.block_count or 0) < 2:
         return 0
@@ -248,23 +308,32 @@ def upsert_aliases(conn, detail: models.ReplayDetail) -> int:
         rows.append((int(player.dbid), str(player.nickname), seen_at, seen_at))
     if not rows:
         return 0
-    conn.executemany(
-        "INSERT INTO aliases(account_id, nickname, first_seen, last_seen, source) "
-        "VALUES(?, ?, ?, ?, 'replay') "
-        "ON CONFLICT(account_id, nickname) DO UPDATE SET "
-        "first_seen = CASE WHEN aliases.first_seen IS NULL "
-        "OR excluded.first_seen < aliases.first_seen "
-        "THEN excluded.first_seen ELSE aliases.first_seen END, "
-        "last_seen = CASE WHEN aliases.last_seen IS NULL "
-        "OR excluded.last_seen > aliases.last_seen "
-        "THEN excluded.last_seen ELSE aliases.last_seen END, "
-        "source = 'replay'",
-        rows,
-    )
+    conn.executemany(_ALIAS_UPSERT_SQL if update_existing else _ALIAS_INSERT_ONLY_SQL, rows)
     return len(rows)
 
 
 # ---------------------------------------------------------------- 单文件解析（缓存优先）
+#: aliases 写入（新解析的局）：min/max 聚合更新。
+_ALIAS_UPSERT_SQL = (
+    "INSERT INTO aliases(account_id, nickname, first_seen, last_seen, source) "
+    "VALUES(?, ?, ?, ?, 'replay') "
+    "ON CONFLICT(account_id, nickname) DO UPDATE SET "
+    "first_seen = CASE WHEN aliases.first_seen IS NULL "
+    "OR excluded.first_seen < aliases.first_seen "
+    "THEN excluded.first_seen ELSE aliases.first_seen END, "
+    "last_seen = CASE WHEN aliases.last_seen IS NULL "
+    "OR excluded.last_seen > aliases.last_seen "
+    "THEN excluded.last_seen ELSE aliases.last_seen END, "
+    "source = 'replay'"
+)
+#: aliases 写入（缓存命中的局）：只补缺口、不重写（不产生 WAL 写入，见审计 P1-8）。
+_ALIAS_INSERT_ONLY_SQL = (
+    "INSERT INTO aliases(account_id, nickname, first_seen, last_seen, source) "
+    "VALUES(?, ?, ?, ?, 'replay') "
+    "ON CONFLICT(account_id, nickname) DO NOTHING"
+)
+
+
 def parse_one(conn, path: Any, persist: bool = True) -> tuple:
     """解析一个文件（缓存优先）。返回 ``(detail, from_cache)``；异常向上抛给调用方。"""
     stat = Path(path).stat()
@@ -345,7 +414,9 @@ def scan_replays(config: Optional[Config] = None, conn=None, days: Optional[floa
                 elif detail.parse_status == models.PARSE_STATUS_PARTIAL:
                     result.stats.partial += 1
                 if persist and conn is not None:
-                    result.stats.aliases_written += upsert_aliases(conn, detail)
+                    # 缓存命中的局：aliases 只补缺口、不重写（审计 P1-8 的写放大修复）
+                    result.stats.aliases_written += upsert_aliases(
+                        conn, detail, update_existing=not from_cache)
                 if not complete_only or (detail.block_count or 0) >= 2:
                     result.replays.append(detail)
             _report(progress_cb, index + 1, len(paths), str(path), detail)
@@ -394,14 +465,14 @@ def _find_latest_in_window(cfg: Config, conn, days: Optional[float], recursive: 
                 break
             detail = None
             try:
-                detail, _from_cache = parse_one(conn, path, persist=persist)
+                detail, from_cache = parse_one(conn, path, persist=persist)
             except (OSError, ValueError):
                 _report(progress_cb, index + 1, len(paths), str(path), None)
                 continue
             _report(progress_cb, index + 1, len(paths), str(path), detail)
             if (detail.block_count or 0) >= 2:
                 if persist and conn is not None:
-                    upsert_aliases(conn, detail)
+                    upsert_aliases(conn, detail, update_existing=not from_cache)
                 found = detail
                 break
         if persist and conn is not None:

@@ -277,7 +277,8 @@ def test_mismatch_reason_shows_install_button_and_fixes(qapp, tmp_path, monkeypa
             dist_dir="", dist_files=(PLUGIN_NAME,),
             message=mismatch_message, can_install=True, reason=PLUGIN_REASON_MISMATCH)
 
-    def fake_install(cfg=None, project_root=None, logger=None, timeout_s=30.0):
+    def fake_install(cfg=None, project_root=None, logger=None, timeout_s=30.0,
+                     cancel_cb=None):
         install_calls.append(1)
         fixed["done"] = True  # 安装成功后重检变 ok
         return {"ok": True, "message": "实时对局插件安装完成", "game_version": GAME_VERSION,
@@ -379,7 +380,8 @@ def test_install_success_hides_button_and_shows_success_message(qapp, tmp_path, 
 
     calls = []
 
-    def fake_install(cfg=None, project_root=None, logger=None, timeout_s=30.0):
+    def fake_install(cfg=None, project_root=None, logger=None, timeout_s=30.0,
+                     cancel_cb=None):
         calls.append(cfg)
         target = Path(cfg.game_dir) / "mods" / GAME_VERSION / PLUGIN_NAME
         return {
@@ -434,7 +436,8 @@ def test_install_failure_shows_chinese_reason_and_button_can_retry(qapp, tmp_pat
 
     calls = []
 
-    def fake_install(cfg=None, project_root=None, logger=None, timeout_s=30.0):
+    def fake_install(cfg=None, project_root=None, logger=None, timeout_s=30.0,
+                     cancel_cb=None):
         calls.append(1)
         return {
             "ok": False,
@@ -533,7 +536,8 @@ def test_install_worker_does_not_block_battle_rendering(qapp, tmp_path, monkeypa
     """
     import src.plugin_install as plugin_install
 
-    def slow_install(cfg=None, project_root=None, logger=None, timeout_s=30.0):
+    def slow_install(cfg=None, project_root=None, logger=None, timeout_s=30.0,
+                     cancel_cb=None):
         time.sleep(0.2)  # 模拟后台耗时（不联网）
         return {"ok": True, "message": "实时对局插件安装完成",
                 "game_version": GAME_VERSION, "target": "", "installed": True,

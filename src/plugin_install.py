@@ -79,6 +79,7 @@ from __future__ import annotations
 import argparse
 import binascii
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -703,7 +704,14 @@ def _entry_sort_key(entry: dict) -> tuple:
 
 
 def build_plugin_index(entries: list, updated_at: Any = None) -> dict:
-    """由条目列表生成 index.json 内容（文件名解析出 mod/game 版本，按版本排序）。"""
+    """由条目列表生成 index.json 内容（文件名解析出 mod/game 版本，按版本排序）。
+
+    **缺失值不许物化**（P1-1，2026-12-10）：修复前 ``size`` 兜 ``0``、``sha256`` 兜 ``""``，
+    于是一次「登记另一个文件」的全表回写会把「只有文件名」的老条目写成 ``size: 0``；
+    之后 ``_verify_local_candidate`` 按 size 严格比较 ⇒ 该本地包永远校验失败、每次安装都
+    走远端（离线环境直接装不上）。现在：缺失/非法的 ``size`` / ``sha256`` **不写该键**
+    （等价于「未知」，``_entry_size`` 返回 ``-1``、``_entry_sha256`` 返回 ``""``，都不参与校验）。
+    """
     plugins = []
     for raw in entries or []:
         if not isinstance(raw, dict):
@@ -713,19 +721,18 @@ def build_plugin_index(entries: list, updated_at: Any = None) -> dict:
         if parsed is None:
             continue
         mod_version, game_version = parsed
-        try:
-            size = int(raw.get("size"))
-        except (TypeError, ValueError):
-            size = 0
-        plugins.append(
-            {
-                "file": file_name,
-                "mod_version": mod_version,
-                "game_version": game_version,
-                "sha256": str(raw.get("sha256") or "").strip().lower(),
-                "size": size,
-            }
-        )
+        entry = {
+            "file": file_name,
+            "mod_version": mod_version,
+            "game_version": game_version,
+        }
+        sha256 = str(raw.get("sha256") or "").strip().lower()
+        if sha256:
+            entry["sha256"] = sha256
+        size = _entry_size(raw)
+        if size >= 0:
+            entry["size"] = size
+        plugins.append(entry)
     plugins.sort(key=_entry_sort_key)
     return {
         "schema": PLUGIN_INDEX_SCHEMA,
@@ -757,6 +764,9 @@ def record_downloaded_entry(dist_dir: Any, file_name: str, sha256: str, size: in
 
     保留 index 里的其它条目（按文件名去重、新条目覆盖同名旧条目）；写失败只记日志、
     返回 ``""``（下载本身已校验通过，不因索引写失败回滚安装）。
+
+    P1-1（2026-12-10）：其它条目**原样保留**（不再整表重新规范化），所以「缺 size 的老条目」
+    不会被一次无关回写改写成 ``size: 0``（那会让该本地包此后永远校验失败）。
     """
     target_dir = _safe_path(dist_dir)
     if target_dir is None or not file_name:
@@ -769,7 +779,7 @@ def record_downloaded_entry(dist_dir: Any, file_name: str, sha256: str, size: in
                 continue
             if str(entry.get("file") or "") == file_name:
                 continue
-            raw_entries.append(entry)
+            raw_entries.append(dict(entry))
     raw_entries.append({"file": file_name, "sha256": sha256, "size": int(size)})
     try:
         written = write_plugin_index(target_dir, raw_entries)
@@ -806,8 +816,22 @@ def _import_config_module() -> Any:
 
 
 def _load_default_config() -> Any:
-    """无 cfg 传入时按默认配置加载（含自动探测；verbose=False 不打印）。"""
-    return _import_config_module().load_config(verbose=False)
+    """无 cfg 传入时按默认配置加载（含自动探测；verbose=False 不打印）。
+
+    P1-7（2026-12-10）：``persist_cleanup=False`` —— 插件状态检测 / ``resolve_bridge_token`` /
+    dry-run 都走这里，必须**真的只读**（旧版会经由 ``strip_app_constants_from_file`` 写
+    ``config.local.json``，让「只读探测」和「dry-run 零写入」两个承诺都不成立）。
+    兼容被包装过的 ``load_config``（嵌入方/测试替身可能只接受老参数）：签名里没有该参数时
+    退回老调用方式，绝不因此让状态检测失败。
+    """
+    loader = _import_config_module().load_config
+    try:
+        parameters = inspect.signature(loader).parameters
+    except (TypeError, ValueError):  # pragma: no cover - 极端内建/替身
+        parameters = {}
+    if "persist_cleanup" in parameters:
+        return loader(verbose=False, persist_cleanup=False)
+    return loader(verbose=False)
 
 
 def _resolve_environment(cfg: Any = None, project_root: Any = None) -> tuple:
@@ -901,7 +925,8 @@ def _build_plugin_state(cfg: Any, project_root: Any) -> PluginState:
             return _make_state(
                 state,
                 message="已安装的实时对局插件与当前游戏版本（%s）不匹配：已装 %s；"
-                        "点击「安装插件」可安装适配版本" % (version, "、".join(unmatched)),
+                        "点击「安装插件」可安装适配版本%s"
+                        % (version, "、".join(unmatched), warning_suffix),
                 reason=REASON_MISMATCH,
             )
         if best_release and best_release not in matched:
@@ -959,7 +984,9 @@ def _build_plugin_state(cfg: Any, project_root: Any) -> PluginState:
     if old_version:
         # A1（2026-12-02）：游戏版本更新后新目录没插件、旧目录装过 ⇒ 明确说「版本已更新，
         # 请安装新版本插件」，不能只报「未安装」让用户以为是第一次装。
-        message = "检测到游戏版本已更新（%s → %s），请安装新版本插件。%s" % (
+        # 2026-12-10（主人定稿）：句尾固定带「游戏更新后重装一次即可」（视频稿画面 D 的语义），
+        # 用户不该以为每次启动都要重装。
+        message = "检测到游戏版本已更新（%s → %s），请安装新版本插件（游戏更新后重装一次即可）。%s" % (
             old_version, version, hint)
         return _make_state(
             state,
@@ -1118,12 +1145,47 @@ def _verify_local_candidate(path: Path, index: Optional[dict]) -> tuple:
     return True, ""
 
 
-def _download_to_part(url: str, part_path: Path, timeout_s: float, logger: Any = None) -> tuple:
-    """把 URL 下载到 ``.part`` 临时文件，返回 (ok, error_chinese)。"""
+#: 取消标记文案（P1-6，2026-12-10）：下载 / 复制中途被取消时统一返回这一句。
+#: 调用方（``ServiceWorker`` 的 ``fn``）按「取消标记已置位」发 ``cancelled`` 信号，
+#: 不把「没装完」当成 ``succeeded``；取消路径必须**零写入**（``.part`` 已清理）。
+CANCEL_MESSAGE = "已取消安装（未写入任何文件）"
+
+
+def _is_cancelled(cancel_cb: Any) -> bool:
+    """协作式取消判定：``cancel_cb`` 不可调用 / 自己抛异常时一律视为「未取消」。
+
+    ``cancel_cb`` 由界面线程的 ``ServiceWorker.is_cancelled`` 传入（只读一个 Event），
+    这里不得让它把安装链路打断。
+    """
+    if not callable(cancel_cb):
+        return False
+    try:
+        return bool(cancel_cb())
+    except Exception:  # noqa: BLE001 - 取消回调异常不得影响安装
+        return False
+
+
+def _ensure_cancel_failure() -> dict:
+    """``ensure_plugin_file`` 的「被取消」返回值（带 ``cancelled`` 标记，区别于普通失败）。"""
+    result = _ensure_failure(CANCEL_MESSAGE)
+    result["cancelled"] = True
+    return result
+
+
+def _download_to_part(url: str, part_path: Path, timeout_s: float, logger: Any = None,
+                      cancel_cb: Any = None) -> tuple:
+    """把 URL 下载到 ``.part`` 临时文件，返回 (ok, error_chinese)。
+
+    P1-6（2026-12-10）：每读完一个 ``DOWNLOAD_CHUNK_SIZE`` 分块检查一次 ``cancel_cb``；
+    被取消时返回 ``(False, CANCEL_MESSAGE)``，由调用方清理 ``.part``（不留半截文件）。
+    """
     try:
         with open_url(url, timeout_s=timeout_s) as response:
             with part_path.open("wb") as handle:
                 while True:
+                    if _is_cancelled(cancel_cb):
+                        _log(logger, "info", "[plugin_install] 下载被取消：%s" % url)
+                        return False, CANCEL_MESSAGE
                     chunk = response.read(DOWNLOAD_CHUNK_SIZE)
                     if not chunk:
                         break
@@ -1159,7 +1221,8 @@ def _ensure_failure(message: str, source: str = "none") -> dict:
 def ensure_plugin_file(game_version: Any, project_root: Any = None, dist_dir: Any = None,
                        index_url: Any = None, base_url: Any = None,
                        timeout_s: float = DEFAULT_TIMEOUT_S, logger: Any = None,
-                       allow_compatible: bool = False, game_dir: Any = None) -> dict:
+                       allow_compatible: bool = False, game_dir: Any = None,
+                       cancel_cb: Any = None) -> dict:
     """确保 ``plugin_dist`` 里有适配指定游戏版本的插件文件，返回结果 dict。
 
     返回
@@ -1180,7 +1243,7 @@ def ensure_plugin_file(game_version: Any, project_root: Any = None, dist_dir: An
         return _ensure_plugin_file(
             game_version, project_root=project_root, dist_dir=dist_dir,
             index_url=index_url, base_url=base_url, timeout_s=timeout_s, logger=logger,
-            allow_compatible=allow_compatible, game_dir=game_dir,
+            allow_compatible=allow_compatible, game_dir=game_dir, cancel_cb=cancel_cb,
         )
     except Exception as exc:  # noqa: BLE001 - 后台线程调用不能崩
         return _ensure_failure("获取实时对局插件文件失败：%s" % exc)
@@ -1189,11 +1252,13 @@ def ensure_plugin_file(game_version: Any, project_root: Any = None, dist_dir: An
 def _ensure_plugin_file(game_version: Any, project_root: Any, dist_dir: Any,
                         index_url: Any, base_url: Any, timeout_s: float,
                         logger: Any, allow_compatible: bool = False,
-                        game_dir: Any = None) -> dict:
+                        game_dir: Any = None, cancel_cb: Any = None) -> dict:
     """ensure_plugin_file 的实现（外层兜底异常）。"""
     version = str(game_version or "").strip()
     if not version or not _MODS_VERSION_NAME_RE.match(version):
         return _ensure_failure("游戏版本号无效：%r（应为 X.Y.Z.W）" % (game_version,))
+    if _is_cancelled(cancel_cb):
+        return _ensure_cancel_failure()
 
     if dist_dir is not None:
         target_dir = _safe_path(dist_dir)
@@ -1273,6 +1338,8 @@ def _ensure_plugin_file(game_version: Any, project_root: Any, dist_dir: Any,
             _log(logger, "warning", "[plugin_install] " + local_error)
 
     # ---------- 2) 本地没有 -> 远端 index.json + wotmod ----------
+    if _is_cancelled(cancel_cb):
+        return _ensure_cancel_failure()
     remote_index_url = str(index_url or PLUGIN_REMOTE_INDEX_URL)
     remote_base_url = str(base_url or PLUGIN_REMOTE_BASE_URL)
     remote_index, fetch_error = _fetch_remote_index(remote_index_url, timeout_s, logger)
@@ -1315,9 +1382,12 @@ def _ensure_plugin_file(game_version: Any, project_root: Any, dist_dir: Any,
 
     with _DOWNLOAD_LOCK:
         _cleanup_part(part_path)
-        ok, download_error = _download_to_part(download_url, part_path, timeout_s, logger)
+        ok, download_error = _download_to_part(download_url, part_path, timeout_s, logger,
+                                               cancel_cb=cancel_cb)
         if not ok:
             _cleanup_part(part_path)
+            if download_error == CANCEL_MESSAGE:
+                return _ensure_cancel_failure()
             return _ensure_failure("从远端下载插件文件失败：%s" % download_error)
 
         actual_size = _file_size(part_path)
@@ -1477,22 +1547,62 @@ def resolve_bridge_token(cfg: Any = None, project_root: Any = None) -> str:
 
     监听服务（``src/live/server.py``）用它把「插件手里的 token」拿到手里做比对；
     返回 ``""`` 表示没有 token（调用方必须按「无鉴权模式」显式降级，不得静默放行）。
+
+    ⚠️ 本函数内含一次完整环境探测（游戏版本 + mods 目录），**不要在监听线程里每连接调一次**；
+    监听服务改用 :func:`resolve_bridge_token_path`（启动时解析一次路径）+ 重读文件（P1-2）。
+    """
+    path = resolve_bridge_token_path(cfg=cfg, project_root=project_root)
+    if path is None:
+        return ""
+    return read_bridge_token(path)
+
+
+def resolve_bridge_token_path(cfg: Any = None, project_root: Any = None) -> Optional[Path]:
+    """解析 ``<游戏目录>/mods/<版本>/wotban_bridge.token`` 的路径（**只读**，不生成、不写盘）。
+
+    返回 ``None`` 表示定位不到（没有游戏目录 / 版本未知）。路径只取决于「游戏目录 + 版本」，
+    与 token 文件是否存在无关 ⇒ 调用方可以启动时解析一次、之后每次只重读该文件（P1-2）。
     """
     try:
         state = detect_plugin_state(cfg=cfg, project_root=project_root)
-    except Exception:  # noqa: BLE001 - 探测失败按无 token 降级
-        return ""
+    except Exception:  # noqa: BLE001 - 探测失败按「定位不到」处理
+        return None
     if not state.game_dir or not state.game_version:
-        return ""
-    return read_bridge_token(bridge_token_path(state.game_dir, state.game_version))
+        return None
+    return bridge_token_path(state.game_dir, state.game_version)
 
 
 # ============================================================ 复制安装
-def _copy_file_atomic(source: Path, target: Path) -> tuple:
-    """复制文件（先写 ``.part`` 再 os.replace 原子落盘），返回 (ok, error_chinese)。"""
+def _copy_file_atomic(source: Path, target: Path, cancel_cb: Any = None) -> tuple:
+    """复制文件（先写 ``.part`` 再 os.replace 原子落盘），返回 (ok, error_chinese)。
+
+    P1-6（2026-12-10）：传了 ``cancel_cb`` 时改成分块复制（每块检查一次取消），
+    中途取消返回 ``(False, CANCEL_MESSAGE)`` 并删掉 ``.part`` —— 游戏目录零残留。
+    ``cancel_cb`` 为空时保持原来的 ``shutil.copy2``（连元数据一起复制，行为不变）。
+    """
     part_path = target.with_name(target.name + ".part")
+    if cancel_cb is None:
+        try:
+            shutil.copy2(str(source), str(part_path))
+            os.replace(str(part_path), str(target))
+        except OSError as exc:
+            _cleanup_part(part_path)
+            return False, "复制插件文件失败：%s" % exc
+        return True, ""
     try:
-        shutil.copy2(str(source), str(part_path))
+        with source.open("rb") as read_handle, part_path.open("wb") as write_handle:
+            while True:
+                if _is_cancelled(cancel_cb):
+                    _cleanup_part(part_path)
+                    return False, CANCEL_MESSAGE
+                chunk = read_handle.read(DOWNLOAD_CHUNK_SIZE)
+                if not chunk:
+                    break
+                write_handle.write(chunk)
+        try:
+            shutil.copystat(str(source), str(part_path))
+        except OSError:  # 元数据复制失败不影响内容（.wotmod 由客户端按内容加载）
+            pass
         os.replace(str(part_path), str(target))
     except OSError as exc:
         _cleanup_part(part_path)
@@ -1501,9 +1611,9 @@ def _copy_file_atomic(source: Path, target: Path) -> tuple:
 
 
 def _install_failure(message: str, game_version: Any = "", installed: bool = False,
-                     source: str = "none") -> dict:
+                     source: str = "none", cancelled: bool = False) -> dict:
     """构造 install_plugin 失败返回值。"""
-    return {
+    payload = {
         "ok": False,
         "message": message,
         "game_version": str(game_version or ""),
@@ -1511,29 +1621,66 @@ def _install_failure(message: str, game_version: Any = "", installed: bool = Fal
         "installed": bool(installed),
         "source": source,
     }
+    if cancelled:
+        payload["cancelled"] = True
+    return payload
+
+
+def _ensure_token_payload(game_dir: Any, version: Any, logger: Any = None) -> tuple:
+    """写/沿用回环鉴权 token，返回 ``(token_result, 中文后缀, payload 片段)``。
+
+    P1-4（2026-12-10）：**只在 wotmod 复制成功之后**调用（失败路径不得在游戏目录留下
+    token）；幂等路径（wotmod 已存在、内容一致）也调它，用于补上被用户删掉的 token。
+    """
+    token_result = ensure_bridge_token(game_dir, version)
+    if token_result.get("ok"):
+        if token_result.get("created"):
+            suffix = "；已生成回环鉴权 token（%s）" % BRIDGE_TOKEN_FILE_NAME
+        elif token_result.get("rotated"):
+            suffix = "；原 token 文件损坏，已重建（%s）" % BRIDGE_TOKEN_FILE_NAME
+        else:
+            suffix = "；沿用已有回环鉴权 token"
+    else:
+        suffix = "；⚠️ token 写入失败：%s（将按无鉴权模式运行）" % token_result.get("message", "")
+        _log(logger, "warning",
+             "[plugin_install] token 写入失败：%s" % token_result.get("message", ""))
+    payload = {
+        "token_path": str(token_result.get("path") or ""),
+        "token_present": bool(token_result.get("ok")),
+        "token_created": bool(token_result.get("created")),
+    }
+    return token_result, suffix, payload
 
 
 def install_plugin(cfg: Any = None, project_root: Any = None, logger: Any = None,
-                   timeout_s: float = DEFAULT_TIMEOUT_S) -> dict:
+                   timeout_s: float = DEFAULT_TIMEOUT_S, cancel_cb: Any = None) -> dict:
     """安装对局中插件到 ``<游戏目录>/mods/<游戏版本>/``，返回结果 dict。
 
     返回
     ----
     ``{"ok": bool, "message": 中文, "game_version": str, "target": str,
     "installed": bool, "source": "local"|"remote"|"none"}``
+    （被取消时额外带 ``"cancelled": True``，``"ok"`` 仍为 ``False``）
 
     流程：detect_plugin_state -> ensure_plugin_file（本地优先，缺则远端）
     -> 复制到游戏 mods 版本目录。**幂等**：目标已存在且内容一致时直接返回已安装；
     只复制目标插件文件，不删除任何文件、不覆盖无关文件。
+
+    ``cancel_cb``（P1-6，2026-12-10）：协作式取消回调（无参、返回 bool）。传了就每读一个
+    下载/复制分块检查一次：取消时返回 ``cancelled=True`` 的结果、清掉 ``.part``、
+    **不在游戏目录留任何文件**；``ServiceWorker`` 会把这类返回当 ``cancelled`` 信号发。
     """
     try:
-        return _install_plugin(cfg, project_root, logger, timeout_s)
+        return _install_plugin(cfg, project_root, logger, timeout_s, cancel_cb=cancel_cb)
     except Exception as exc:  # noqa: BLE001 - 后台线程调用不能崩
         return _install_failure("安装实时对局插件失败：%s（详细信息见日志）" % exc)
 
 
-def _install_plugin(cfg: Any, project_root: Any, logger: Any, timeout_s: float) -> dict:
+def _install_plugin(cfg: Any, project_root: Any, logger: Any, timeout_s: float,
+                    cancel_cb: Any = None) -> dict:
     """install_plugin 的实现（外层兜底异常）。"""
+    if _is_cancelled(cancel_cb):
+        return _install_failure(CANCEL_MESSAGE, cancelled=True)
     state = detect_plugin_state(cfg=cfg, project_root=project_root)
     if state.reason == REASON_ERROR:
         return _install_failure(state.message)
@@ -1553,13 +1700,17 @@ def _install_plugin(cfg: Any, project_root: Any, logger: Any, timeout_s: float) 
     ensure_result = ensure_plugin_file(
         version, dist_dir=state.dist_dir or None,
         timeout_s=timeout_s, logger=logger,
-        allow_compatible=True, game_dir=game_dir,
+        allow_compatible=True, game_dir=game_dir, cancel_cb=cancel_cb,
     )
     source = str(ensure_result.get("source") or "none")
     if not ensure_result.get("ok"):
         return _install_failure(
             str(ensure_result.get("message") or "获取实时对局插件文件失败"),
-            game_version=version, installed=state.installed, source=source)
+            game_version=version, installed=state.installed, source=source,
+            cancelled=bool(ensure_result.get("cancelled")))
+    if _is_cancelled(cancel_cb):
+        return _install_failure(CANCEL_MESSAGE, game_version=version,
+                                installed=state.installed, source=source, cancelled=True)
 
     source_path = _safe_path(ensure_result.get("path"))
     if source_path is None or not _is_file(source_path):
@@ -1590,32 +1741,15 @@ def _install_plugin(cfg: Any, project_root: Any, logger: Any, timeout_s: float) 
     if source == "compatible" and compat_source and compat_source != target_name:
         compat_suffix = "；兼容复制：%s 改名为 %s" % (compat_source, target_name)
 
-    # 回环鉴权 token：与插件同目录（<游戏目录>/mods/<版本>/wotban_bridge.token）。
-    # 必须在「幂等提前返回」之前做：用户可能删掉了 token 文件但要重装插件，
-    # 那时不能因为 wotmod 已存在就跳过 token，否则插件起来只能走无鉴权降级。
-    token_result = ensure_bridge_token(game_dir, version)
-    token_suffix = ""
-    if token_result.get("ok"):
-        if token_result.get("created"):
-            token_suffix = "；已生成回环鉴权 token（%s）" % BRIDGE_TOKEN_FILE_NAME
-        elif token_result.get("rotated"):
-            token_suffix = "；原 token 文件损坏，已重建（%s）" % BRIDGE_TOKEN_FILE_NAME
-        else:
-            token_suffix = "；沿用已有回环鉴权 token"
-    else:
-        token_suffix = "；⚠️ token 写入失败：%s（将按无鉴权模式运行）" % token_result.get("message", "")
-        _log(logger, "warning", "[plugin_install] token 写入失败：%s" % token_result.get("message", ""))
-    token_payload = {
-        "token_path": str(token_result.get("path") or ""),
-        "token_present": bool(token_result.get("ok")),
-        "token_created": bool(token_result.get("created")),
-    }
-
     # 幂等：目标已存在且内容一致 -> 已安装（不重复写盘）。
     source_sha = sha256_file(source_path)
     if _is_file(target_path):
         target_sha = sha256_file(target_path)
         if source_sha and target_sha and source_sha == target_sha:
+            # 幂等路径仍补 token（用户可能删了 token 文件但 wotmod 还在，A4）：这里不写
+            # 游戏目录里的任何**插件文件**，只在缺 token 时补一个 33 B 的凭据文件。
+            token_result, token_suffix, token_payload = _ensure_token_payload(
+                game_dir, version, logger)
             message = "实时对局插件已安装：%s（无需重复安装）%s%s" % (
                 target_path.name, token_suffix, compat_suffix)
             _log(logger, "info", "[plugin_install] " + message)
@@ -1630,12 +1764,26 @@ def _install_plugin(cfg: Any, project_root: Any, logger: Any, timeout_s: float) 
             payload.update(token_payload)
             return payload
 
+    # P1-4（2026-12-10）：token **必须在复制成功之后**才写 —— 修复前先写 token 再复制，
+    # 复制失败（只读目录/文件被占用/磁盘满）会在游戏目录里留下一个孤儿 token 文件，
+    # 破坏「失败路径零写入」的验收口径。
     existed_before = _is_file(target_path)
-    ok, copy_error = _copy_file_atomic(source_path, target_path)
+    if _is_cancelled(cancel_cb):
+        return _install_failure(CANCEL_MESSAGE, game_version=version,
+                                installed=state.installed, source=source, cancelled=True)
+    if cancel_cb is None:
+        # 未传取消回调：保持原调用形态（测试用 monkeypatch 的 2 参替身也因此不受影响）。
+        ok, copy_error = _copy_file_atomic(source_path, target_path)
+    else:
+        ok, copy_error = _copy_file_atomic(source_path, target_path, cancel_cb=cancel_cb)
     if not ok:
         return _install_failure(
             "%s（目标：%s；游戏目录是否只读/被占用？）" % (copy_error, target_dir),
-            game_version=version, installed=state.installed, source=source)
+            game_version=version, installed=state.installed, source=source,
+            cancelled=(copy_error == CANCEL_MESSAGE))
+
+    # 插件文件已就位 ⇒ 再写/沿用回环鉴权 token（与插件同目录）。
+    token_result, token_suffix, token_payload = _ensure_token_payload(game_dir, version, logger)
 
     if existed_before:
         message = "已更新实时对局插件：%s -> %s%s%s" % (

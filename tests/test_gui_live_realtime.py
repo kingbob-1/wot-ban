@@ -1018,12 +1018,13 @@ def test_page_scope_note_moved_to_footer_and_consent(qapp):
         assert "不抓" in DETAIL_SCOPE_NOTE, DETAIL_SCOPE_NOTE
         assert "历史封禁" in DETAIL_SCOPE_NOTE, DETAIL_SCOPE_NOTE
         assert "只展示" in DETAIL_SCOPE_NOTE, DETAIL_SCOPE_NOTE
-        # ② 安装同意弹窗：不承诺零风险 + 不做 overlay（安装前的知情说明）
+        # ② 安装同意弹窗：合规边界（不承诺零风险的旧口径已换）+ 不做 overlay
         body = PluginConsentDialog(page).body_text()
-        for claim in ("只读", "不写内存", "不注入", "overlay", "不发外网", "不承诺零风险"):
+        for claim in ("只读", "不写内存", "不注入", "overlay", "不发外网",
+                      "不违反官方准则", "不提供任何战斗优势"):
             assert claim in body, (claim, body)
-        # ③ 窗口页脚免责声明：历史封禁 / 不代表当前违规 / 非官方口径
-        for claim in ("历史封禁记录", "不代表当前违规", "非官方", "不得用于挂人"):
+        # ③ 窗口页脚免责声明：历史封禁记录 / 不代表该玩家当前仍在违规 / 非官方口径
+        for claim in ("历史封禁记录", "不代表该玩家当前仍在违规", "非官方", "不得用于挂人"):
             assert claim in theme.DISCLAIMER_TEXT, (claim, theme.DISCLAIMER_TEXT)
         # 空态提示文案（未变）
         assert "待插件" in page.empty_hint.text()  # 初始空态提示（字面量片段，替代恒真 or True 死断言）

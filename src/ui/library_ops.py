@@ -18,7 +18,7 @@
 本模块只承载「名单库生命周期」这两类动作，**不含界面装配**（外壳、页面栈、导航都在
 ``main_window.py``）：
 
-1. **首次使用流程**：空库首启时弹软件内自绘弹窗①（扫描录像）→ 弹窗②（下载官方名单），
+1. **首次使用流程**：空库首启时弹软件内自绘弹窗①（扫描录像）→ 弹窗②（导入官方名单），
    完成标记持久化在 ``data/wotban.db`` 的 meta 表（``FIRST_RUN_FLOW_META_KEY``）；
 2. **名单库数据管理**：数据状态读取辅助、清空 / 重建名单库（二次确认 + 后台 worker +
    进度 + 中文结果）、在资源管理器打开数据 / 日志目录；
@@ -202,7 +202,17 @@ class LibraryOpsMixin:
         QMessageBox.warning(self, "%s失败" % title, message)
 
     def _safe_data_status(self) -> Any:
-        """读取名单库状态；失败返回 None（首次使用判定降级为老用户流程）。"""
+        """读取名单库状态；失败返回 None（首次使用判定降级为老用户流程）。
+
+        P1-2（2026-12-10，第三处）：**优先复用宿主 ``_data_status`` 缓存** —— 启动期
+        ``_refresh_data_status()`` 已经读过一次（32 万行 GROUP BY + SUM），首启判定不必再
+        聚合一遍。缓存为 ``None``（构造期读取失败 / 还没读过）时才真去问 service；
+        名单更新结束后 ``_on_update_finished`` 会先 ``_refresh_data_status()`` 再复核，
+        所以这里的「缓存」不会拿到导入前的旧结论。
+        """
+        cached = getattr(self, "_data_status", None)
+        if cached is not None:
+            return cached
         try:
             return self.service.get_data_status()
         except Exception:  # noqa: BLE001 - 状态读取失败不得阻断启动
@@ -269,7 +279,7 @@ class LibraryOpsMixin:
         if flow.get("need_scan"):
             self._show_empty(
                 "首次使用",
-                "首次使用需要先扫描录像并下载官方封禁名单：请按弹窗提示操作。",
+                "首次使用需要先扫描录像并导入官方封禁名单：请按弹窗提示操作。",
             )
             self.progress_label.setText("首次使用：等待确认开始扫描录像…")
             if not self.service.replay_dir_available():
@@ -285,14 +295,14 @@ class LibraryOpsMixin:
             return
         self._show_empty(
             "首次使用",
-            "首次使用还需要下载官方公开封禁名单：请按弹窗提示操作。",
+            "首次使用还需要导入官方公开封禁名单：请按弹窗提示操作。",
         )
-        self.progress_label.setText("首次使用：等待确认下载官方封禁名单…")
+        self.progress_label.setText("首次使用：等待确认导入官方封禁名单…")
         self._first_run_flow_active = False
         self._show_first_run_update_dialog()
 
     def _show_first_run_update_dialog(self, error_message: str = "") -> None:
-        """弹窗②：名单库仍为空时提示下载官方名单；点击后执行更新（失败可重试）。"""
+        """弹窗②：名单库仍为空时提示导入官方名单；点击后执行更新（失败可重试）。"""
         status = self._safe_data_status()
         if status is not None and int(getattr(status, "record_count", 0) or 0) > 0:
             self._mark_first_run_flow_done()
@@ -300,11 +310,11 @@ class LibraryOpsMixin:
         if self._ask_first_run_update(error_message=error_message):
             self._first_run_update_active = True
             self.progress_label.setText(
-                "首次使用：正在下载官方封禁名单（约 5–6 分钟，只读低频）…")
+                "首次使用：正在从包内归档导入官方名单（本地读取，不联网）…")
             self._start_update_check(silent=True, force=True)
         else:
             self._first_run_update_active = False
-            self.progress_label.setText("首次使用：已跳过名单下载（下次启动会再次提示）")
+            self.progress_label.setText("首次使用：已跳过名单导入（下次启动会再次提示）")
 
     def _mark_first_run_flow_done(self) -> None:
         """首启流程完成：持久化标记（名单更新成功且 bans>0 后写入）。"""

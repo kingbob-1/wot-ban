@@ -1064,22 +1064,28 @@ class FirstRunScanDialog(_FirstRunDialogBase):
 
 
 class FirstRunUpdateDialog(_FirstRunDialogBase):
-    """首次使用弹窗②：说明下载 360 官方公开封禁名单（只读低频）+ 开始更新名单。"""
+    """首次使用弹窗②：说明**包内归档本地导入** 360 官方公开封禁名单 + 开始更新名单。
+
+    2026-12-10（主人定稿，以视频稿为准）：口径从「去官方接口下载、要等好几分钟」改成
+    「先从包内 data\\archive\\ 的官方名单归档本地导入全部期次（约 16 MB，不联网、几秒到
+    十几秒），导入完成后才去官方接口做增量检查」——用户先拿到可用的名单库，再联网补差。
+    """
 
     def __init__(self, parent: Any = None, error_message: str = "") -> None:
         super().__init__(
             parent,
-            title="首次使用 · 下载官方封禁名单",
-            heading="名单库为空：需要下载 360 官方公开封禁名单",
+            title="首次使用 · 导入官方封禁名单",
+            heading="名单库为空：需要导入 360 官方公开封禁名单",
             body=(
-                "将从 360 官方公开接口只读、低频下载历史封禁名单（约 5–6 分钟）；"
+                "将先从包内 data\\archive\\ 的官方名单归档本地导入全部期次"
+                "（约 16 MB，不用联网、几秒到十几秒）；导入完成后才去官方接口做增量检查；"
                 "遇官方风控（403/412/429/503）会立即中止并给出中文提示，不绕过风控。\n\n"
                 "名单数据只保存在本机，不上传、不导出；历史记录不代表当前违规，"
                 "非官方处罚依据。"
             ),
             primary_text="开始更新名单",
             secondary_text="稍后再说",
-            consent_text="下载完成前请保持网络畅通；更新期间可点「取消」中止。",
+            consent_text="导入期间可点「取消」中止；之后的增量检查需要网络。",
         )
         self.dialog_kind = "first_run_update"
         if error_message:

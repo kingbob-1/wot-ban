@@ -17,12 +17,18 @@
 数据口径（对齐计划文档 §2.4 / §6.1 / §6.5 / §9 #2-#4）：
 - 源 = 96 期 CSV（255,905 条物理数据行）+ 18 期 xlsx（66,936 条）+ 最新一期 wgid JSON（100 条）
   = 源记录 **322,941** 条；
-- 去重键 ``(batch_day, nickname, reason, duration)``（``ux_bans_dedup`` 唯一索引兜底）；
+- 去重键 ``(batch_day, nickname, reason, duration)`` 由 ``ux_bans_dedup`` 唯一索引兜底，
+  但**业务键是规范化后的** ``normalized_dedupe_key``（``reason: normalize_reason`` /
+  ``duration: normalize_duration``；2026-12-10 审计 P0-1）：写库即写归一值，导入前再按存量行
+  的归一值预筛，因此「永久」与「永久封禁」这类措辞差异不会再各占一行（同一次封禁只留 1 行）；
 - 库内条数与 322,941 的差 = 三笔可解释口径差（导入报告逐笔列出）：
   1. CSV 物理拆行合并：1（2021-10-25 含换行昵称被导出成两行，见 P2-2 ±1 口径差）；
   2. CSV 同批完全重复记录：见 ``duplicate_rows``（唯一索引只留一行）；
   3. 最新 JSON 的 100 条 wgid 合并进同批 CSV 行（只补 ``wgid``，不新增行）；
 - 每条记录保留来源批次 / 来源 URL / 抓取时间 / 原始脏值；xlsx 期来源 URL 指向公告页。
+- wgid 回补（``import_wgid_file``）：在 Python 里按归一键定位到具体主键再 UPDATE，
+  **不**再用 ``reason IS ? AND duration IS ?`` 绑定 ``None``（`'' IS NULL` 为假 ⇒ 永远补不上）；
+  无法唯一定位的条目计入 ``PeriodImport.ambiguous``（不补 ID、也不插新行）。
 """
 from __future__ import annotations
 
@@ -104,21 +110,27 @@ except ImportError:  # 直接以脚本方式运行（python src/store/bans.py）
     from src.store import db
 
 WHITESPACE_RE = re.compile(r"\s+")
+#: 写入语句：只忽略**唯一键冲突**（``ux_bans_dedup``），其余错误（类型 / 约束）照常抛。
+#  （原 ``INSERT OR IGNORE`` 会把任何错误一起吞掉，见审计 P2-12。）
 INSERT_SQL = """
-INSERT OR IGNORE INTO bans
+INSERT INTO bans
     (batch_day, source_type, source_url, nickname, reason, duration, ban_times,
      wgid, raw_sheet, raw_nickname, fetched_at, credibility)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(batch_day, nickname, reason, duration) DO NOTHING
 """
 SNAPSHOT_SQL = """
 INSERT INTO source_snapshots (url, kind, status, bytes, fetched_at, batch_day)
 VALUES (?, ?, ?, ?, ?, ?)
 """
+#: wgid 回补语句：**按主键更新**（匹配在 Python 里按规范化键完成，见 import_wgid_file）。
+#  旧实现用 ``reason IS ? AND duration IS ?`` 绑定 Python None：SQLite 里 ``'' IS NULL`` 为假，
+#  于是「CSV 空时长行 + JSON duration=None」永远匹配不上（审计 P0-1 A 型）；同时唯一键用原始
+#  文本（「永久」/「永久封禁」各算一键）会把同一次封禁插成两行（B 型，黄变红）。
 WGID_UPDATE_SQL = """
 UPDATE bans SET wgid = ?, raw_nickname = COALESCE(raw_nickname, ?),
                 source_url = COALESCE(source_url, ?), fetched_at = COALESCE(fetched_at, ?)
- WHERE batch_day = ? AND nickname = ? AND reason IS ? AND duration IS ?
-   AND (wgid IS NULL OR wgid <> ?)
+ WHERE id = ?
 """
 
 
@@ -139,6 +151,7 @@ class PeriodImport:
     merged_split_lines: int = 0
     wgid_updated: int = 0
     wgid_merged: int = 0
+    ambiguous: int = 0        # wgid 记录无法唯一定位到名单行（不补 ID、也不插新行，见 P0-1）
 
     def to_dict(self) -> dict:
         return {
@@ -147,7 +160,7 @@ class PeriodImport:
             "line_artifacts": self.line_artifacts, "records": self.records,
             "inserted": self.inserted, "duplicates": self.duplicates,
             "merged_split_lines": self.merged_split_lines, "wgid_updated": self.wgid_updated,
-            "wgid_merged": self.wgid_merged,
+            "wgid_merged": self.wgid_merged, "ambiguous": self.ambiguous,
         }
 
 
@@ -348,6 +361,32 @@ def duration_sort_key(duration: Any) -> tuple:
     return (DURATION_ORDER_UNKNOWN, 0, text)
 
 
+def normalize_reason(value: Any) -> str:
+    """封禁原因归一化（去重键用）：NFKC + 空白压缩 + 去首尾；``None`` / 空串返回 ""。
+
+    真实库 322,957 行实测：本函数对既有 ``reason`` **零改写**（无格式变体），
+    因此把它并入去重键不会改变任何存量行；作用只是防止新批次里「同一原因多写一个空格 /
+    全半角混排」再长出一行（与 ``normalize_duration`` 组成规范化去重键，见审计 P0-1）。
+    """
+    if value is None:
+        return ""
+    text = unicodedata.normalize("NFKC", str(value))
+    return WHITESPACE_RE.sub(" ", text).strip()
+
+
+def normalized_dedupe_key(batch_day: Any, nickname: Any, reason: Any, duration: Any) -> tuple:
+    """名单去重键（规范化）：``(batch_day, nickname, reason_norm, duration_norm)``。
+
+    **这是名单导入唯一的业务去重键**（审计 P0-1）：``duration`` 走 ``normalize_duration``
+    （「永久」/「永久封禁」/「永封」/乱码变体 -> 「永久」，「封禁7天」/「7日」 -> 「7天」），
+    ``reason`` 走 ``normalize_reason``。写库时也用规范化值（``_insert_records``），
+    因此唯一索引 ``ux_bans_dedup`` 的键与业务键一致；存量库里的历史原始写法由
+    ``_existing_normalized_keys`` 归一后比对（升级后重复导入不会新增重复行）。
+    """
+    return (str(batch_day or ""), str(nickname or ""),
+            normalize_reason(reason), normalize_duration(duration))
+
+
 
 # ---------------------------------------------------------------- 归档清单
 def _read_jsonl(path: Path) -> list:
@@ -404,25 +443,71 @@ def _db_text(value) -> str:
     return "" if value is None else str(value)
 
 
-def _insert_records(conn: sqlite3.Connection, records: Iterable[dict], batch_day: str = "") -> int:
-    """批量插入（唯一索引去重），返回实际新增条数。
+def _existing_normalized_keys(conn: sqlite3.Connection, days: Iterable[str]) -> set:
+    """取这些批次里**已入库**记录的规范化去重键（供导入前预筛，避免重复行）。
 
-    ``reason`` / ``duration`` 为空时统一存空串 ``''``：db.py 明确约定「写入方需先清洗
-    空值」，否则唯一索引对 NULL 不去重（xlsx 期无时长档位时会出现重复行）。
+    存量库里的 ``reason``/``duration`` 是原始写法（「永久封禁」「封禁7天」等），这里按
+    ``normalized_dedupe_key`` 归一后比对 ⇒ 升级后重复导入不会因为「写库值从原文变成归一值」
+    而新增一批重复行（审计 P0-1 的升级兼容点）。
     """
-    rows = [
-        (record["batch_day"], record["source_type"], record.get("source_url"), record["nickname"],
-         _db_text(record.get("reason")), _db_text(record.get("duration")), int(record.get("ban_times") or 1),
-         record.get("wgid"), record.get("raw_sheet"), record.get("raw_nickname"),
-         record.get("fetched_at"), record.get("credibility") or "official")
-        for record in records
-    ]
+    keys = set()
+    for day in sorted({str(item or "") for item in days or ()}):
+        rows = conn.execute(
+            "SELECT nickname, reason, duration FROM bans WHERE batch_day = ?", (day,))
+        for row in rows:
+            keys.add(normalized_dedupe_key(day, row["nickname"], row["reason"], row["duration"]))
+    return keys
+
+
+def dedupe_records_normalized(records: Iterable[dict]) -> tuple:
+    """按规范化键去重（保序）；返回 ``(保留的记录, 被合并条数)``。"""
+    unique, dropped, seen = [], 0, set()
+    for record in records:
+        key = normalized_dedupe_key(record.get("batch_day"), record.get("nickname"),
+                                    record.get("reason"), record.get("duration"))
+        if key in seen:
+            dropped += 1
+            continue
+        seen.add(key)
+        unique.append(record)
+    return unique, dropped
+
+
+def _insert_records(conn: sqlite3.Connection, records: Iterable[dict], batch_day: str = "") -> int:
+    """批量插入（规范化键去重），返回实际新增条数。
+
+    - ``reason`` / ``duration`` 写入前统一归一（``normalize_reason`` / ``normalize_duration``），
+      空值清洗成 ``''``：db.py 约定「写入方需先清洗空值」，否则唯一索引对 NULL 不去重；
+      归一后唯一索引 ``ux_bans_dedup`` 的键 = 业务去重键（「永久」与「永久封禁」不再各算一键）。
+    - 插入前先按 ``_existing_normalized_keys`` 预筛，已存在的规范化键**不再插入**
+      （重复导入幂等；存量库的原始写法也能对上）。
+    - 返回值为 ``cursor.rowcount``（真实新增行数，不再用两次 ``COUNT(*)`` 求差）。
+    """
+    rows, keys, seen = [], [], set()
+    for record in records:
+        day = str(record.get("batch_day") or "") or str(batch_day or "")
+        key = normalized_dedupe_key(day, record.get("nickname"),
+                                    record.get("reason"), record.get("duration"))
+        if key in seen:  # 同一批里规范化后完全相同的记录：唯一索引只会留下 1 行
+            continue
+        seen.add(key)
+        keys.append(key)
+        rows.append((
+            day, record["source_type"], record.get("source_url"), record["nickname"],
+            normalize_reason(record.get("reason")), normalize_duration(record.get("duration")),
+            int(record.get("ban_times") or 1), record.get("wgid"), record.get("raw_sheet"),
+            record.get("raw_nickname"), record.get("fetched_at"),
+            record.get("credibility") or "official",
+        ))
     if not rows:
         return 0
-    before = _count_bans(conn)
-    conn.executemany(INSERT_SQL, rows)
+    existing = _existing_normalized_keys(conn, {row[0] for row in rows})
+    payload = [row for row, key in zip(rows, keys) if key not in existing]
+    if not payload:
+        return 0
+    cursor = conn.executemany(INSERT_SQL, payload)
     conn.commit()
-    return _count_bans(conn) - before
+    return max(0, int(cursor.rowcount or 0))
 
 
 SNAPSHOT_SELECT_SQL = """
@@ -482,11 +567,15 @@ def import_csv_file(conn: sqlite3.Connection, path: Path, batch_day: str = "",
     fetched_at = fetched_at or _file_iso(path)
     raw = path.read_bytes()
     parsed = parse_csv_text(raw, day, source_url=source_url, fetched_at=fetched_at)
+    # 规范化去重（P0-1）：「永久」与「永久封禁」这类只在不同源里出现的措辞差异，
+    # 归一后同键 ⇒ 同一次封禁只留 1 行；被合并的条数记进 duplicates 以保持口径闭合。
+    records, normalized_dropped = dedupe_records_normalized(parsed.rows)
     period = PeriodImport(batch_day=day or parsed.batch_day, source_type="csv", file=path.name,
                           source_rows=parsed.source_lines, physical_lines=max(0, parsed.physical_lines - 1),
-                          line_artifacts=parsed.line_artifacts, records=len(parsed.rows),
-                          duplicates=parsed.duplicate_rows, merged_split_lines=parsed.merged_split_lines)
-    period.inserted = _insert_records(conn, parsed.rows, day)
+                          line_artifacts=parsed.line_artifacts, records=len(records),
+                          duplicates=parsed.duplicate_rows + normalized_dropped,
+                          merged_split_lines=parsed.merged_split_lines)
+    period.inserted = _insert_records(conn, records, day)
     conn.commit()
     _insert_snapshot(conn, source_url, "csv", len(raw), fetched_at, period.batch_day)
     conn.commit()
@@ -501,15 +590,7 @@ def import_xlsx_file(conn: sqlite3.Connection, path: Path, batch_day: str = "",
     day = normalize_day(batch_day, path.stem)
     fetched_at = fetched_at or _file_iso(path)
     records = parse_xlsx_file(path, day, reason=reason, source_url=source_url, fetched_at=fetched_at)
-    deduped, seen = [], set()
-    duplicates = 0
-    for record in records:
-        key = (record["batch_day"], record["nickname"], record.get("reason"), record.get("duration"))
-        if key in seen:
-            duplicates += 1
-            continue
-        seen.add(key)
-        deduped.append(record)
+    deduped, duplicates = dedupe_records_normalized(records)
     period = PeriodImport(batch_day=day or path.stem, source_type="xlsx", file=path.name,
                           source_rows=len(records), records=len(deduped), duplicates=duplicates)
     period.inserted = _insert_records(conn, deduped, period.batch_day)
@@ -519,8 +600,46 @@ def import_xlsx_file(conn: sqlite3.Connection, path: Path, batch_day: str = "",
     return period
 
 
+def _match_wgid_row(item: dict, candidates: list, used_ids: set) -> tuple:
+    """给一条 wgid 记录在「同批同日同昵称」候选行里找唯一目标行。
+
+    返回 ``(row 或 None, ambiguous 条数)``。口径（审计 P0-1）：
+    - ``reason`` / ``duration`` **归一后**比较（``normalize_duration``：永久/永久封禁/永封 同一键）；
+    - 记录里缺失（空）的字段不参与比较 —— 官方 JSON 只带 ID 索引，缺时长不代表「时长必须为空」
+      （旧实现用 ``duration IS NULL`` 绑定 Python ``None``，`'' IS NULL` 为假 ⇒ 永远匹配不上）；
+    - 仍有多行时优先挑「还没补过 wgid」的那行；还是多行 ⇒ 视为无法唯一定位，**不补、不插**。
+    """
+    reason_norm = normalize_reason(item.get("reason"))
+    duration_norm = normalize_duration(item.get("duration"))
+    matched = []
+    for row in candidates:
+        if int(row["id"]) in used_ids:
+            continue
+        if reason_norm and normalize_reason(row["reason"]) != reason_norm:
+            continue
+        if duration_norm and normalize_duration(row["duration"]) != duration_norm:
+            continue
+        matched.append(row)
+    if len(matched) > 1:
+        without_id = [row for row in matched if row["wgid"] is None]
+        if without_id:
+            matched = without_id
+    if len(matched) == 1:
+        return matched[0], 0
+    if not matched:
+        return None, 0
+    return None, len(matched)
+
+
 def import_wgid_file(conn: sqlite3.Connection, path: Path, source_url: Optional[str] = None) -> PeriodImport:
-    """导入一期 wgid JSON：同批 CSV 行补 wgid（不新增行），无对应行才插入。"""
+    """导入一期 wgid JSON：同批同日的名单行补 wgid（不新增重复行），无对应行才插入。
+
+    匹配口径（审计 P0-1 修复）：按 ``normalized_dedupe_key``（``normalize_duration`` +
+    ``normalize_reason``）在 Python 里比对同行候选，再按**主键** UPDATE；只有真的没有对应
+    行才插入，且插入的也是归一后的值。三种结果分别计入 ``wgid_updated`` / ``wgid_merged``
+    （已存在且 ID 相同 = 幂等无写入）/ ``inserted``；无法唯一定位的记 ``ambiguous``
+    （不补 ID、也不插新行，避免制造「同一次封禁两条记录」）。
+    """
     path = Path(path)
     payload = json.loads(path.read_text(encoding="utf-8"))
     meta = payload.get("meta") or {}
@@ -528,31 +647,52 @@ def import_wgid_file(conn: sqlite3.Connection, path: Path, source_url: Optional[
     fetched_at = meta.get("fetched_at") or _file_iso(path)
     source_url = source_url or meta.get("source_url")
     day = normalize_day(snapshot.date or meta.get("date"), path.stem)
-    period = PeriodImport(batch_day=day, source_type="json", file=path.name, source_rows=len(snapshot.items))
-    inserted_records = []
+    period = PeriodImport(batch_day=day, source_type="json", file=path.name,
+                          source_rows=len(snapshot.items))
+    # 该批次现有行按昵称分组（一次查询；同一期 ≤ 数千行，远小于逐条 SELECT）
+    by_nickname: dict = {}
+    for row in conn.execute(
+            "SELECT id, nickname, reason, duration, wgid FROM bans WHERE batch_day = ?", (day,)):
+        by_nickname.setdefault(str(row["nickname"] or ""), []).append(row)
+    used_ids: set = set()
+    inserted_records: list = []
     for item in snapshot.items:
-        key = (day, item["nickname"], item.get("reason"), item.get("duration"))
-        cursor = conn.execute(WGID_UPDATE_SQL, (
-            item.get("wgid"), item.get("nickname"), source_url, fetched_at,
-            key[0], key[1], key[2], key[3], item.get("wgid"),
-        ))
-        if cursor.rowcount:
-            period.wgid_updated += 1
-            period.wgid_merged += 1
+        if item.get("wgid") is None:
+            # 没有账号 ID 的条目对「补 ID」没有意义（旧实现会把它当成一次 NULL 更新 / 新插一行）。
+            period.duplicates += 1
             continue
-        exists = conn.execute(
-            "SELECT 1 FROM bans WHERE batch_day = ? AND nickname = ? AND reason IS ? AND duration IS ?",
-            key,
-        ).fetchone()
-        if exists is not None:
+        nickname = str(item.get("nickname") or "")
+        normalized_nickname = normalize_nickname(nickname)
+        candidates = list(by_nickname.get(nickname, []))
+        if not candidates and normalized_nickname:  # 全半角 / 空白写法差异兜底
+            for key, rows in by_nickname.items():
+                if normalize_nickname(key) == normalized_nickname:
+                    candidates.extend(rows)
+        row, ambiguous = _match_wgid_row(item, candidates, used_ids)
+        if ambiguous:
+            period.ambiguous += 1
+            continue
+        if row is not None:
+            used_ids.add(int(row["id"]))
+            wgid = item.get("wgid")
+            current = row["wgid"]
+            if current is not None and wgid is not None and int(current) == int(wgid):
+                period.wgid_merged += 1        # 幂等：已是同一 ID，不再写库
+                continue
+            cursor = conn.execute(WGID_UPDATE_SQL, (wgid, None, source_url, fetched_at,
+                                                    int(row["id"])))
+            if cursor.rowcount:
+                period.wgid_updated += 1
             period.wgid_merged += 1
             continue
         inserted_records.append({
             "batch_day": day, "source_type": "json", "source_url": source_url,
-            "nickname": item["nickname"], "reason": item.get("reason"), "duration": item.get("duration"),
+            "nickname": nickname, "reason": item.get("reason"), "duration": item.get("duration"),
             "ban_times": 1, "wgid": item.get("wgid"), "raw_sheet": None, "raw_nickname": None,
             "fetched_at": fetched_at, "credibility": "official",
         })
+    inserted_records, dropped = dedupe_records_normalized(inserted_records)
+    period.duplicates += dropped
     period.inserted = _insert_records(conn, inserted_records, day)
     conn.commit()
     _insert_snapshot(conn, source_url, "json", path.stat().st_size, fetched_at, day)
@@ -650,6 +790,10 @@ def import_archive(conn: sqlite3.Connection, archive_dir=None, cfg: Optional[Con
         report.wgid_merged += period.wgid_merged
         report.wgid_inserted += period.inserted
         report.periods.append(period)
+        if period.ambiguous:
+            # 不静默：这批发现在「无法唯一定位到名单行」的 wgid 记录（P0-1 修复后的可观测性）。
+            report.notes.append("批次 %s：%d 条 wgid 记录无法唯一定位到名单行（未补 ID、未插新行）"
+                                % (period.batch_day or path.stem, period.ambiguous))
         advance("wgid 期：%s（%d 条，补 ID %d 条）" % (period.batch_day, period.source_rows, period.wgid_updated))
 
     report.inserted_total = _count_bans(conn) - report.db_rows_before
@@ -719,12 +863,21 @@ class BanIndex:
         self.reload()
 
     def reload(self) -> None:
-        """重建索引（名单库更新后调用）。"""
+        """重建索引（名单库更新后调用）。
+
+        2026-12-10（审计 P1-2 / P2-1）：
+        - **流式遍历**（不再 ``fetchall()`` 把 32 万行整表拉进内存）：构建期峰值内存显著下降
+          （真实库实测见 temp\\audit-20261210\\fix-data.md）；
+        - 批次日集合顺手在同一个游标轮回里累加，省掉一次 ``GROUP BY batch_day`` 全表扫描；
+        - ``wgid_records`` 归零后再累加（旧实现每 reload 一次翻一倍：200 -> 400）。
+        """
         self.by_wgid = {}
         self.by_nickname = {}
         self._cache = {}
-        rows = self.conn.execute("SELECT id, wgid, nickname FROM bans").fetchall()
-        for row in rows:
+        self.wgid_records = 0
+        self.total_records = 0
+        days: set = set()
+        for row in self.conn.execute("SELECT id, wgid, nickname, batch_day FROM bans"):
             record_key = int(row["id"])
             wgid = row["wgid"]
             if wgid is not None:
@@ -733,14 +886,19 @@ class BanIndex:
             key = normalize_nickname(row["nickname"])
             if key:
                 self.by_nickname.setdefault(key, []).append(record_key)
-        self.total_records = len(rows)
-        days = self.conn.execute(
-            "SELECT batch_day FROM bans GROUP BY batch_day ORDER BY batch_day DESC").fetchall()
-        self.days = [row["batch_day"] for row in days]
+            day = row["batch_day"]
+            if day is not None and day != "":
+                days.add(str(day))
+            self.total_records += 1
+        self.days = sorted(days, reverse=True)
         self.latest_day = self.days[0] if self.days else ""
 
     def records(self, ids: Iterable[int]) -> list:
-        """按主键取封禁记录（BanRecord，按封禁日期降序）；带小缓存。"""
+        """按主键取封禁记录（BanRecord，按封禁日期降序）；带小缓存。
+
+        ``ids`` 允许生成器（旧实现迭代两次：传生成器会得到空列表）。
+        """
+        ids = list(ids or ())
         wanted = [record_id for record_id in dict.fromkeys(ids) if record_id not in self._cache]
         for offset in range(0, len(wanted), 500):
             chunk = wanted[offset:offset + 500]

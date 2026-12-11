@@ -58,7 +58,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 try:
-    from PySide6.QtCore import Qt
+    from PySide6.QtCore import QTimer, Qt
     from PySide6.QtGui import QColor, QFont, QFontMetrics
     from PySide6.QtWidgets import (
         QAbstractItemView,
@@ -77,6 +77,7 @@ try:
         QWidget,
     )
 except ImportError:  # 便于无 PySide6 环境下静态检查
+    QTimer = None  # type: ignore[assignment]
     Qt = None  # type: ignore[assignment]
     QColor = QFont = QFontMetrics = None  # type: ignore[assignment]
     QCheckBox = QComboBox = QLabel = QStackedWidget = QTableView = object  # type: ignore[assignment]
@@ -122,6 +123,11 @@ REASON_MIN_WIDTH = 90        # 空间紧张时原因列压到这里为止
 GROWTH_COLUMNS = (("nickname", 200), ("vehicle", 130), ("match_type", 170))
 # 各列可压缩到的最小宽（表头文字 + 内边距）：窗口变窄时先按比例压缩，压到这里为止。
 MIN_COLUMN_FLOOR = 28
+
+# 窗口 resize 后「按可用宽铺满 14 列」的去抖窗口（2026-12-10 收尾：ui-b P1-5）。
+# 拖动窗口时 ``resizeEvent`` 每个像素一次，原来每次都重算 + 14 次 ``setColumnWidth``；
+# 现在停手 150ms 后才铺一次（``show_table`` / 列序变化仍立即铺，见 ``_fit_widths``）。
+FIT_WIDTHS_DEBOUNCE_MS = 150
 
 # 复制昵称后的提示文案（用户可见；点其它列不触发）。
 COPY_NICKNAME_TEMPLATE = "已复制昵称：%s"
@@ -268,7 +274,22 @@ class ResultTablePanel(QFrame):
         # 列布局存储（None = 按宿主窗口的 service.cfg 解析；测试 / 脚本可显式注入）
         self._layout_store = layout_store
         self._default_widths: dict = {}
+        # 字体度量缓存（2026-12-10 P1 修复）：``_min_column_widths`` / ``_header_metrics``
+        # 只依赖「字体 + 列标题」，原来是纯函数却每次都新建 ``QFontMetrics`` 并量 14 列
+        # 表头文字；而它在**每一次窗口 resize** 和**拖列边界的每一个像素**里都会被调。
+        self._header_metrics_cache: Any = None
+        self._min_widths_cache: Any = None
+        # 列宽铺排的去抖（2026-12-10 收尾：ui-b P1-5）：窗口拖动 resize 时每个像素
+        # 都会 ``resizeEvent`` ⇒ 原来每次都按视口宽重算 14 列 + 14 次 ``setColumnWidth``。
+        # 现在只排一个单次定时器，停手 ``FIT_WIDTHS_DEBOUNCE_MS`` 后再铺一次。
+        self._fit_timer: Any = None
+        self._fit_count = 0
         self._build_ui(empty_title, empty_hint)
+        if QTimer is not None:
+            self._fit_timer = QTimer(self)
+            self._fit_timer.setSingleShot(True)
+            self._fit_timer.setInterval(FIT_WIDTHS_DEBOUNCE_MS)
+            self._fit_timer.timeout.connect(self._fit_widths)
 
     # ------------------------------------------------------------ 构建界面
     def _build_ui(self, empty_title: str, empty_hint: str) -> None:
@@ -399,17 +420,26 @@ class ResultTablePanel(QFrame):
 
         必须按粗体算：QSS 里表头是 ``font-weight: 600``，用常规体量出来的文字宽会偏窄，
         「协助盟友造成伤害」这类长标题就会差几个像素被裁。
+
+        2026-12-10（P1 修复）：结果缓存 —— 字体与列标题都是固定常量，没理由每次
+        resize / 拖列边界都重新新建 ``QFontMetrics``（主题切换时由 ``refresh_theme`` 清）。
         """
+        cached = self._header_metrics_cache
+        if cached is not None:
+            return cached
         if QFontMetrics is None:
             return None
+        metrics = None
         if QFont is not None:
             metrics_font = QFont(theme.FONT_FAMILY)
             metrics_font.setPointSizeF(RESULT_FONT_POINT_SIZE)
             metrics_font.setBold(True)
-            return QFontMetrics(metrics_font)
-        if header is not None:
-            return QFontMetrics(header.font())
-        return None
+            metrics = QFontMetrics(metrics_font)
+        elif header is not None:
+            metrics = QFontMetrics(header.font())
+        if metrics is not None:
+            self._header_metrics_cache = metrics
+        return metrics
 
     def _default_column_widths(self) -> dict:
         """恢复默认列宽用的目标宽度（构造时算好的一份拷贝）。"""
@@ -421,7 +451,13 @@ class ResultTablePanel(QFrame):
         2026-12-01：原口径是「默认宽即最小宽」；现在结果表 14 列，窗口拉窄时若不允许
         各列压到「表头刚好放得下」，1280 宽窗口立刻会冒横向滚动条。所以最小宽改成
         **表头文字能完整显示**的宽度（仍不让用户把表头拖成省略号）。
+
+        2026-12-10（P1 修复）：结果按字体缓存；主题切换 / 字号变化时由
+        ``refresh_theme`` 清空（拖列边界逐像素回调也只查一次字典，不再量 14 遍文字）。
         """
+        cached = self._min_widths_cache
+        if cached is not None:
+            return dict(cached)
         defaults = dict(getattr(self, "_default_widths", {}) or {})
         metrics = self._header_metrics()
         floors: dict = {}
@@ -431,10 +467,16 @@ class ResultTablePanel(QFrame):
             if metrics is not None:
                 floor = max(floor, int(metrics.horizontalAdvance(column["title"])) + 8)
             floors[key] = int(max(MIN_COLUMN_FLOOR, min(int(defaults.get(key, floor)), floor)))
-        return floors
+        self._min_widths_cache = dict(floors)
+        return dict(floors)
 
     def _apply_column_widths(self, widths: dict) -> None:
-        """按 key 落列宽（跳过宽度由布局决定的「原因」列）。"""
+        """按 key 落列宽（跳过宽度由布局决定的「原因」列）。
+
+        2026-12-10（P1 修复）：宽度没变的列不再 ``setColumnWidth`` —— 拖列边界时
+        ``ColumnLayoutBinder`` 每像素都会回调这里，14 次没必要的设宽会连带 14 次
+        布局 / 信号。
+        """
         for key, value in (widths or {}).items():
             if key in STRETCH_COLUMN_KEYS:
                 continue
@@ -442,6 +484,8 @@ class ResultTablePanel(QFrame):
             if index is None:
                 continue
             try:
+                if int(self.table.columnWidth(index)) == int(value):
+                    continue
                 self.table.setColumnWidth(index, int(value))
             except (TypeError, ValueError):
                 continue
@@ -464,6 +508,8 @@ class ResultTablePanel(QFrame):
 
         返回实际落下的列宽（key -> px）；表格还没尺寸 / 被隐藏时保持现状并返回 {}。
         整个过程包在 ``binder.suspended()`` 里：这是**程序化**改宽，不能记成「用户拖过」。
+
+        ``_fit_count`` 只统计「真的按视口宽重算过」的次数（去抖判据用）。
         """
         table = getattr(self, "table", None)
         if table is None:
@@ -471,6 +517,7 @@ class ResultTablePanel(QFrame):
         available = int(table.viewport().width())
         if available <= 0:
             return {}
+        self._fit_count += 1
         custom = self._custom_widths()
         base = self._default_column_widths()
         base.update(custom)
@@ -483,17 +530,43 @@ class ResultTablePanel(QFrame):
                 index = COLUMN_INDEX.get(key)
                 if index is None:
                     continue
+                if int(table.columnWidth(index)) == int(value):
+                    continue          # 宽度没变就别再 setColumnWidth（省一次布局 / 信号）
                 table.setColumnWidth(index, int(value))
         return widths
 
+    def _schedule_fit_widths(self) -> None:
+        """把「按可用宽铺满」排到去抖之后（连续 resize 只铺最后一次）。
+
+        2026-12-10 收尾（ui-b P1-5）：拖动窗口时 ``resizeEvent`` 每个像素一次，
+        原来每次都重算 14 列并逐列 ``setColumnWidth``；这里改成
+        ``FIT_WIDTHS_DEBOUNCE_MS`` 内没有新 resize 才结算一次。
+        """
+        timer = getattr(self, "_fit_timer", None)
+        if timer is None:
+            self._fit_widths()
+            return
+        timer.start(FIT_WIDTHS_DEBOUNCE_MS)
+
+    def flush_pending_widths(self) -> dict:
+        """立刻结算排队的列宽重算（测试 / 切页面前用），返回落下的列宽。"""
+        timer = getattr(self, "_fit_timer", None)
+        if timer is not None and timer.isActive():
+            timer.stop()
+        return self._fit_widths()
+
+    def fit_widths_count(self) -> int:
+        """累计「按视口宽重算列宽」次数（去抖判据用；同尺寸重复调用也会 +1）。"""
+        return int(self._fit_count)
+
     def resizeEvent(self, event: Any) -> None:  # noqa: N802 - Qt 命名
         super().resizeEvent(event)
-        self._fit_widths()
+        self._schedule_fit_widths()
 
     def show_table(self) -> None:
         """切换到结果表页（切页后表格才有真实尺寸 ⇒ 重新铺一次列宽）。"""
         self.stack.setCurrentIndex(1)
-        self._fit_widths()
+        self.flush_pending_widths()
 
     def current_column_order(self) -> list:
         """当前视觉列顺序（列 key，左 → 右）。"""
@@ -605,6 +678,9 @@ class ResultTablePanel(QFrame):
 
     def refresh_theme(self) -> None:
         """主题切换后刷新模型颜色（黄/红/本人蓝/组头色均走 theme 动态取值）。"""
+        # 表头字体度量 / 最小列宽按字体缓存，主题切换后作废重算（QSS 字体可能变）。
+        self._header_metrics_cache = None
+        self._min_widths_cache = None
         try:
             self.model.refresh_theme()
         except Exception:  # noqa: BLE001 - 退出阶段不得抛异常

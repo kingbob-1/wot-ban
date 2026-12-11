@@ -40,6 +40,7 @@
 """
 from __future__ import annotations
 
+import http.client
 import json
 import sqlite3
 import sys
@@ -424,6 +425,15 @@ class ClanClient:
             self._log_request(host, "network_error", elapsed_ms, self.request_count)
             raise ClanApiError(
                 "联网失败（超时或连接异常）：%s；请稍后重试（离线时仅可展示已有缓存）" % exc,
+                kind="network") from exc
+        except http.client.HTTPException as exc:
+            # 审计 P1-5：urllib 只把 OSError 包成 URLError，http.client.HTTPException
+            # （IncompleteRead / BadStatusLine / LineTooLong …）会原样冒出 —— 旧 except 链接不住，
+            # 用户看到的是英文异常且不重试、不落诊断日志。
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            self._log_request(host, "protocol_error", elapsed_ms, self.request_count)
+            raise ClanApiError(
+                "联网失败（响应被截断或格式异常：%s）；请稍后重试（离线时仅可展示已有缓存）" % exc,
                 kind="network") from exc
 
     def fetch_clan_info(self, clan_id: Any) -> ClanInfo:

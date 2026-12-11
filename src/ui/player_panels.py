@@ -99,6 +99,23 @@ except ImportError:  # 直接以脚本方式运行时的兜底
     from src.app.workers import ServiceWorker  # type: ignore[no-redef]
     from src.ui import theme  # type: ignore[no-redef]
 
+try:
+    from ..logger import get_logger
+except ImportError:  # 直接以脚本方式运行时的兜底
+    try:
+        from src.logger import get_logger  # type: ignore[no-redef]
+    except ImportError:
+        import logging
+
+        def get_logger(name: Optional[str] = None):  # type: ignore[misc]
+            return logging.getLogger("wotban.%s" % (name or "ui"))
+
+
+# ---------------------------------------------------------------- 生命周期常量
+# 关闭窗口时等待两张卡后台线程结束的上限（毫秒）：P1-6，原实现每个 worker 固定 1500ms
+# （「≥2 秒限流 + 一次只读 HTTP」经常等不到），超时只记日志、不静默丢引用。
+SHUTDOWN_WAIT_MS = 8000
+
 
 # ---------------------------------------------------------------- 口径 / 文案常量
 # F4：综合战绩口径（盒子 index 近 1500 场标准局，非官方数据）。
@@ -282,6 +299,20 @@ def clan_status_message(profile: Any) -> str:
                    int(getattr(profile, "hits", 0) or 0),
                    int(getattr(profile, "permanent_hits", 0) or 0)))
     return str(getattr(profile, "message", "") or "军团档案查询完成")
+
+
+def _release_worker(worker: Any) -> None:
+    """把已结束的后台 worker 交回 Qt 销毁（None / C++ 对象已销毁一律安全跳过）。
+
+    P1-5：``ServiceWorker`` 以宿主控件为 parent，结束只把 Python 引用置 None 的话 C++ 对象
+    仍挂在 parent 下 —— 每刷新一次综合战绩 / 军团档案就攒一个 QThread，长会话必积。
+    """
+    if worker is None:
+        return
+    try:
+        worker.deleteLater()
+    except RuntimeError:  # C++ 对象已经没了
+        pass
 
 
 def _table_item(text: str, align: Any = None, color: Any = None) -> Any:
@@ -1310,6 +1341,8 @@ class PlayerPanelQuery(QObject):
         # 只清自己的引用：旧 worker 的 finished 可能晚于新 worker 的赋值（否则会把新 worker 引用清掉）。
         if worker is None or self._stats_worker is worker:
             self._stats_worker = None
+        # P1-5：结束即回收。QThread 以宿主控件为 parent，不 deleteLater 会随每次刷新累积。
+        _release_worker(worker)
         deferred = self._deferred_stats
         self._deferred_stats = None
         if deferred is not None and self._player is not None \
@@ -1449,6 +1482,8 @@ class PlayerPanelQuery(QObject):
         # 只清自己的引用：旧 worker 的 finished 可能晚于新 worker 的赋值。
         if worker is None or self._clan_worker is worker:
             self._clan_worker = None
+        # P1-5：结束即回收（同上，避免每次军团刷新攒一个 QThread）。
+        _release_worker(worker)
         deferred = self._deferred_clan
         self._deferred_clan = None
         if deferred is None or self._player is None:
@@ -1497,7 +1532,11 @@ class PlayerPanelQuery(QObject):
             pass
 
     def shutdown(self) -> None:
-        """关闭前停掉两张卡的后台线程（QThread 未结束就析构会崩溃）。"""
+        """关闭前停掉两张卡的后台线程（QThread 未结束就析构会崩溃）。
+
+        P1-6：等待上限从 1500ms 拉到 ``SHUTDOWN_WAIT_MS``（两张卡都是「等 ≥2 秒限流 +
+        一次只读 HTTP」，1.5 秒常常等不到），超时只记日志、不静默丢引用，最后统一回收。
+        """
         self._deferred_stats = None
         self._deferred_clan = None
         for attribute_name in ("_stats_worker", "_clan_worker"):
@@ -1510,10 +1549,16 @@ class PlayerPanelQuery(QObject):
             except Exception:  # noqa: BLE001 - 退出路径不得抛异常
                 pass
             try:
-                if worker.isRunning():
-                    worker.wait(1500)
+                if worker.isRunning() and not worker.wait(SHUTDOWN_WAIT_MS):
+                    try:
+                        get_logger("ui.player_panels").warning(
+                            "明细面板关闭时仍有后台线程未结束：%s（已等待 %d ms）",
+                            attribute_name, SHUTDOWN_WAIT_MS)
+                    except Exception:  # noqa: BLE001 - 日志失败同样吞掉
+                        pass
             except Exception:  # noqa: BLE001
                 pass
+            _release_worker(worker)
 
 
 def main(argv: list) -> int:

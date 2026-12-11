@@ -53,6 +53,7 @@ import json
 import os
 import sys
 import time
+from functools import partial
 from pathlib import Path
 from typing import Any, Optional
 
@@ -237,12 +238,26 @@ PLUGIN_INSTALL_DONE_FMT = "插件：安装完成 · 游戏版本 %s · 目标 %s
 PLUGIN_INSTALL_DONE_VERSION_FMT = "插件：安装完成 · 游戏版本 %s（重启游戏后生效）"
 PLUGIN_INSTALL_DONE_TEXT = "插件：安装完成（重启游戏后生效）"
 PLUGIN_INSTALL_FAILED_FMT = "插件：%s"
+# 回环鉴权常驻小字（P0-2 尾巴，2026-12-10）：正常 / 降级 / 等待三种口径。
+# 设计口径：**禁止静默** —— 只要本局放行过未鉴权消息，就必须一直看得见条数与来源；
+# 兼容开关（Config.allow_legacy_no_token）当前是开是关也要写在行尾，用户才知道自己能关。
+AUTH_LINE_NORMAL_FMT = "鉴权：token 正常｜兼容老插件：%s"
+AUTH_LINE_DEGRADED_FMT = "鉴权：已降级（收到未鉴权消息 %d 条 / %s）｜兼容老插件：%s"
+AUTH_LINE_WAITING_FMT = "鉴权：等待插件消息（%s）｜兼容老插件：%s"
+AUTH_LINE_TOOLTIP = (
+    "本机回环鉴权状态：正常时每条消息都校验 token；降级表示放行了未带 token 的消息"
+    "（老插件 v1，或本机没有 token 文件），这类消息不能证明来源。\n"
+    "「兼容老插件」= config.local.json 的 allow_legacy_no_token（默认开）；"
+    "设为 false 后重启工具，v1 无 token 消息会被直接拒绝。")
+AUTH_SWITCH_ON_TEXT = "开"
+AUTH_SWITCH_OFF_TEXT = "关"
 # 安装知情同意弹窗（2026-12-01 用户要求：**绝不允许静默安装**，点了按钮还要再点同意）。
-# 文案口径与 README「风险如实说明」一致：它做什么 / 它不做什么 / 风险如实说 / 怎么卸载。
+# 文案口径（2026-12-10 主人定稿，以视频稿为准）：它做什么 / 它不做什么 / **合规边界**（如实
+# 说明它属信息展示类、只读、本机回环，不是去草压树激光炮线那类曾被判违规的插件）/ 怎么卸载。
 PLUGIN_CONSENT_TITLE = "安装实时对局插件 · 请先了解"
 PLUGIN_CONSENT_HEADING = "安装实时对局插件（只读 · 本机回环）"
 PLUGIN_CONSENT_INTRO = (
-    "安装前请先看清它做什么、不做什么，以及不能承诺的部分。"
+    "安装前请先看清它做什么、不做什么，以及合规边界。"
     "确认后才会把插件文件复制到游戏目录。"
 )
 PLUGIN_CONSENT_SECTIONS = (
@@ -257,9 +272,11 @@ PLUGIN_CONSENT_SECTIONS = (
         "不读视野外信息、不执行任何自动化操作、不发外网。",
     ),
     (
-        "风险如实说明",
-        "360 官方对「只读展示历史记录」类插件未明文表态，检测标准不透明，"
-        "不承诺零风险；担心时可只在训练局使用，或打完即删。",
+        "合规边界（如实说明）",
+        "插件属信息展示类、只读、只本机回环通信，不修改游戏数据、不提供任何战斗优势；"
+        "插件行为不违反官方准则，按正常方式在标准对局中使用即可；"
+        "它不是「去草 / 压树 / 激光炮线」这类曾被判定违规的插件，更不是自瞄、透视这类外挂；"
+        "如果仍有顾虑，可以不装插件，只用录像回放与查昵称（功能不受影响）。",
     ),
     (
         "怎么卸载",
@@ -318,6 +335,9 @@ DETAIL_SCOPE_NOTE = "实时对局不抓取战斗数据；只展示官方公开�
 
 # 筛选控件变化时重建选中行的兜底（与录像页一致的交互）。
 LEVEL_FILTER_COUNT = 3
+# 关窗时等待后台线程结束的上限（毫秒）：原实现每个 worker 固定 1500ms（插件安装必然等不到），
+# 拉长到 8s 并只在超时时记日志，覆盖「本机磁盘复制 / 归档导入」这类秒级收尾。
+SHUTDOWN_WAIT_MS = 8000
 
 
 # ---------------------------------------------------------------- 数据转换辅助
@@ -506,11 +526,11 @@ class PluginConsentDialog(QDialog):
     """插件安装知情 / 同意弹窗（**安装前的唯一闸门**，默认焦点在「取消」）。
 
     用户口径（2026-12-01）：插件安装绝不允许静默进行 —— 检测到未安装或版本不匹配时
-    只显示「安装插件」按钮，点按钮后必须先看到「它做什么 / 它不做什么 / 风险如实说 /
-    怎么卸载」四块说明，再点「我了解，继续安装」才会真正起安装 worker。
+    只显示「安装插件」按钮，点按钮后必须先看到「它做什么 / 它不做什么 / 合规边界（如实
+    说明）/ 怎么卸载」四块说明，再点「我了解，继续安装」才会真正起安装 worker。
 
     ``reason`` 传 ``PLUGIN_REASON_MISMATCH`` 时用「游戏版本已更新」的短文案
-    （其余四块风险说明照常保留，不能因为版本更新就少给一次知情）。
+    （其余四块说明照常保留，不能因为版本更新就少给一次知情）。
     """
 
     def __init__(self, parent: Any = None, reason: str = "",
@@ -549,7 +569,10 @@ class PluginConsentDialog(QDialog):
             title_label = QLabel(title)
             title_label.setObjectName("MetaValue")
             body_label = QLabel(body)
-            body_label.setObjectName("WarnHint" if title.startswith("风险") else "MetaHint")
+            # 需要**加重提醒**的那一块（旧标题「风险如实说明」→ 2026-12-10 起「合规边界
+            # （如实说明）」）：两种标题都套 WarnHint 样式，改文案不至于把强调一起弄丢。
+            highlight = title.startswith("风险") or title.startswith("合规")
+            body_label.setObjectName("WarnHint" if highlight else "MetaHint")
             body_label.setWordWrap(True)
             layout.addWidget(title_label)
             layout.addWidget(body_label)
@@ -613,7 +636,7 @@ def plugin_consent_sections(reason: str = "", game_version: str = "") -> tuple:
 
     放在模块级便于测试与文档直接引用（不在函数内嵌套定义）。
     2026-12-02：``version_updated``（游戏升级后首次安装）与 ``mismatch`` 同属「重装」语境，
-    共用同一套短文案（四块风险说明照常给，不能因为版本更新就少给一次知情）。
+    共用同一套短文案（四块说明照常给，不能因为版本更新就少给一次知情）。
     """
     if reason not in (PLUGIN_REASON_MISMATCH, PLUGIN_REASON_VERSION_UPDATED) \
             or not game_version:
@@ -654,6 +677,8 @@ class LiveBattlePage(QWidget):
         self._controller_factory = controller_factory
         self._controller_connected = False
         self._controller_status_raw = ""
+        # 最近一次 auth_state_changed 的原文（降级状态要常驻，不能只靠一次性提示）。
+        self._auth_state_raw = ""
         self._match_worker: Any = None
         self._pending_battle: Any = None
         self._battle_seq = 0
@@ -689,6 +714,10 @@ class LiveBattlePage(QWidget):
             self.service, self.detail_panel, parent=self,
             status_cb=self._emit_status_message, auto_query=False)
         self._connect_signals()
+        # 注入的 controller（主窗口 / 测试）也要立即接线：否则 auth_state_changed 等信号
+        # 要等第一次 start_listener 才被订阅，页面开场的降级状态就会漏掉。
+        if controller is not None:
+            self._connect_controller(controller)
         # 初始化也检测一次插件状态（切页时 showEvent 会再次检测）。
         self.refresh_plugin_state()
 
@@ -739,6 +768,15 @@ class LiveBattlePage(QWidget):
         plugin_layout.addWidget(self.plugin_label, 1)
         plugin_layout.addWidget(self.install_plugin_button)
         card_layout.addLayout(plugin_layout)
+
+        # 回环鉴权常驻小字（P0-2 尾巴）：正常 MetaHint / 降级 WarnHint；**常驻不隐藏**，
+        # 降级时一直显示「已接收 N 条未鉴权消息 + 最近来源」，并把兼容开关状态写在行尾。
+        self.auth_label = QLabel("")
+        self.auth_label.setObjectName("MetaHint")
+        self.auth_label.setWordWrap(True)
+        self.auth_label.setToolTip(AUTH_LINE_TOOLTIP)
+        card_layout.addWidget(self.auth_label)
+        self._refresh_auth_line()
 
         # 监听失败警示条（2026-12-01）：端口被占用时不弹窗、不臆测，直接在页面上说清
         # 「没在监听 ⇒ 下面是缓存、不会更新」，并给一个「重试监听」按钮（关掉另一个窗口后点）。
@@ -914,19 +952,48 @@ class LiveBattlePage(QWidget):
             module = self._controller_module()
             cls = getattr(module, "LiveBattleController", None) if module is not None else None
             if cls is not None:
-                try:
-                    controller = cls(parent=self)
-                except TypeError:
-                    try:
-                        controller = cls()
-                    except Exception:  # noqa: BLE001 - 构造失败按不可用降级
-                        controller = None
-                except Exception:  # noqa: BLE001
-                    controller = None
+                controller = self._construct_controller(cls)
         self._controller = controller
         if controller is not None:
             self._connect_controller(controller)
         return controller
+
+    def _construct_controller(self, cls: Any) -> Any:
+        """构造 controller，并把「老插件兼容开关」传进去（P0-2 尾巴）。
+
+        Controller 的构造签名新增了 ``allow_legacy_no_token``（默认 True）；测试替身 /
+        旧嵌入方可能只接受 ``parent`` 甚至无参数，因此按「全参 → parent → 无参」逐级降级，
+        任何构造异常都按「桥接模块不可用」处理（与修复前口径一致，不把页面搞崩）。
+        """
+        attempts = (
+            {"parent": self, "allow_legacy_no_token": self._configured_allow_legacy()},
+            {"parent": self},
+            {},
+        )
+        for kwargs in attempts:
+            try:
+                return cls(**kwargs)
+            except TypeError:
+                continue
+            except Exception:  # noqa: BLE001 - 构造失败按不可用降级
+                return None
+        return None
+
+    def _configured_allow_legacy(self) -> bool:
+        """配置里的老插件兼容开关（``Config.allow_legacy_no_token``，默认 True）。"""
+        cfg = getattr(self.service, "cfg", None)
+        return bool(getattr(cfg, "allow_legacy_no_token", True)) if cfg is not None else True
+
+    def _allow_legacy_no_token(self) -> bool:
+        """当前生效的兼容开关：优先问 controller（嵌入方可能传了不同值），否则读配置。"""
+        controller = self._controller
+        probe = getattr(controller, "allow_legacy_no_token", None) if controller is not None else None
+        if callable(probe):
+            try:
+                return bool(probe())
+            except Exception:  # noqa: BLE001 - 取不到就退回配置值
+                pass
+        return self._configured_allow_legacy()
 
     @staticmethod
     def _controller_module() -> Any:
@@ -944,13 +1011,18 @@ class LiveBattlePage(QWidget):
                 return None
 
     def _connect_controller(self, controller: Any) -> None:
-        """接线 controller 三个信号（幂等：同一实例只接一次）。"""
+        """接线 controller 四个信号（幂等：同一实例只接一次）。
+
+        2026-12-10（P0-2 尾巴）：补 ``auth_state_changed`` —— 此前该信号在 ``src/`` 全仓
+        **零订阅**，降级只进日志，用户在界面上看不见。
+        """
         if controller is None or self._controller_connected:
             return
         for signal_name, slot in (
                 ("battle_started", self._on_battle_started),
                 ("battle_ended", self._on_battle_ended),
-                ("status_changed", self._on_controller_status)):
+                ("status_changed", self._on_controller_status),
+                ("auth_state_changed", self._on_auth_state)):
             signal = getattr(controller, signal_name, None)
             connect = getattr(signal, "connect", None)
             if connect is None:
@@ -1193,6 +1265,77 @@ class LiveBattlePage(QWidget):
         if raw:
             self._set_status(STATUS_ERROR_FMT % raw)
 
+    # ------------------------------------------------------------ 鉴权常驻小字（P0-2 尾巴）
+    def _auth_detail(self) -> dict:
+        """当前鉴权状态（优先 controller.auth_detail()；旧接口 / 无 controller 时逐项兜底）。"""
+        controller = self._controller
+        probe = getattr(controller, "auth_detail", None) if controller is not None else None
+        if callable(probe):
+            try:
+                detail = probe()
+            except Exception:  # noqa: BLE001 - 取状态失败不得影响页面
+                detail = None
+            if isinstance(detail, dict):
+                return detail
+        detail: dict = {
+            "mode": "unknown",
+            "note": "",
+            "degraded_count": 0,
+            "degraded_source": "",
+            "allow_legacy_no_token": self._allow_legacy_no_token(),
+        }
+        for name in ("auth_mode", "auth_note", "degraded_count", "last_degraded_source"):
+            probe = getattr(controller, name, None) if controller is not None else None
+            if not callable(probe):
+                continue
+            try:
+                value = probe()
+            except Exception:  # noqa: BLE001
+                continue
+            key = {"auth_mode": "mode", "auth_note": "note",
+                   "degraded_count": "degraded_count",
+                   "last_degraded_source": "degraded_source"}[name]
+            detail[key] = value
+        return detail
+
+    def _refresh_auth_line(self) -> None:
+        """重画鉴权小字：正常 MetaHint、降级 WarnHint（颜色由主题 QSS 区分）。"""
+        label = getattr(self, "auth_label", None)
+        if label is None:
+            return
+        detail = self._auth_detail()
+        try:
+            degraded = int(detail.get("degraded_count") or 0)
+        except (TypeError, ValueError):
+            degraded = 0
+        label.setText(self._auth_line_text(detail, degraded))
+        wanted = "WarnHint" if degraded > 0 else "MetaHint"
+        if label.objectName() != wanted:
+            label.setObjectName(wanted)
+            style = label.style()
+            if style is not None:
+                style.unpolish(label)
+                style.polish(label)
+            label.update()
+
+    @staticmethod
+    def _auth_line_text(detail: dict, degraded: int) -> str:
+        """鉴权小字文案：正常 / 降级（条数 + 最近来源）/ 等待，行尾都带兼容开关状态。"""
+        switch = AUTH_SWITCH_ON_TEXT if detail.get("allow_legacy_no_token", True) \
+            else AUTH_SWITCH_OFF_TEXT
+        if degraded > 0:
+            source = str(detail.get("degraded_source") or "").strip() or "老插件或未带 token"
+            return AUTH_LINE_DEGRADED_FMT % (degraded, source, switch)
+        if str(detail.get("mode") or "") == "token":
+            return AUTH_LINE_NORMAL_FMT % switch
+        note = str(detail.get("note") or "").strip() or "尚未收到插件消息"
+        return AUTH_LINE_WAITING_FMT % (note, switch)
+
+    def _on_auth_state(self, text: Any = "") -> None:
+        """controller 鉴权状态变化（payload 已带降级条数与最近来源）⇒ 刷新常驻小字。"""
+        self._auth_state_raw = str(text or "")
+        self._refresh_auth_line()
+
     def _safe_environment(self) -> Any:
         """安全读取本机环境（``service.current_environment()``）：探测异常不得中断页面。"""
         if self.service is None:
@@ -1312,7 +1455,9 @@ class LiveBattlePage(QWidget):
         self._match_worker = worker
         worker.succeeded.connect(lambda rows: self._on_match_succeeded(seq, rows))
         worker.failed.connect(lambda message: self._on_match_failed(seq, message))
-        worker.finished.connect(self._on_match_worker_finished)
+        # P2-9/P1-5：槽里带 worker 身份（旧 worker 的 finished 不得清掉新 worker 引用），
+        # 并在结束时 deleteLater（原来只把属性置 None，C++ 对象一直挂在页面下累积）。
+        worker.finished.connect(partial(self._on_match_worker_finished, worker))
         worker.start()
 
     def _worker_running(self) -> bool:
@@ -1324,13 +1469,25 @@ class LiveBattlePage(QWidget):
         except RuntimeError:  # C++ 对象已销毁
             return False
 
-    def _on_match_worker_finished(self) -> None:
-        self._match_worker = None
+    def _on_match_worker_finished(self, worker: Any = None) -> None:
+        if worker is None or self._match_worker is worker:
+            self._match_worker = None
+        # 结束即回收（QThread 是页面子对象，不 deleteLater 会随每局累积）。
+        self._release_worker(worker)
         pending = self._pending_battle
         self._pending_battle = None
         if pending is not None and self._listen_requested:
             players, seq = pending
             self._schedule_match(players, seq)
+
+    def _release_worker(self, worker: Any) -> None:
+        """把已结束的 worker 交回 Qt 销毁（None / 已销毁一律安全跳过）。"""
+        if worker is None:
+            return
+        try:
+            worker.deleteLater()
+        except RuntimeError:  # C++ 对象已经没了
+            pass
 
     def _on_match_succeeded(self, seq: int, rows: Any) -> None:
         if seq != self._battle_seq:
@@ -1402,11 +1559,15 @@ class LiveBattlePage(QWidget):
 
     # ------------------------------------------------------------ 筛选 / 选中 / 汇总
     def _on_filters_changed(self, *_args: Any) -> None:
-        """筛选项变化：重建左右可见行、刷新汇总、尽量保持原选中玩家。"""
+        """筛选项变化：**只恢复选中**，不再重复 ``apply_filters()``。
+
+        P1-3：``LiveTeamsPanel._on_filter_widget_changed`` 已经按新条件重建过两侧模型
+        并刷新了汇总（一次交互原本要做两遍全量重建：4 次 ``modelReset`` + 16 次
+        ``apply_density``）；这里再做一遍只会让表格闪两下、选中滚动位置丢两次。
+        """
         selected = self.teams_panel.selected_player()
         if selected is None:
             selected = self.teams_panel.last_selected_player()
-        self.teams_panel.apply_filters()
         self._reselect(selected)
 
     def _refresh_summary(self) -> None:
@@ -1589,13 +1750,35 @@ class LiveBattlePage(QWidget):
         button.setText(PLUGIN_BUTTON_BUSY_TEXT)
         self.plugin_label.setText(PLUGIN_CHECKING_TEXT)
         logger = get_logger("ui.live_battle")
-        fn = lambda progress, should_cancel: module.install_plugin(cfg=cfg, logger=logger)  # noqa: E731
+
+        def fn(progress: Any, should_cancel: Any) -> Any:
+            """安装（P1-6）：下载 / 复制分块级响应取消 —— ``cancel_cb=should_cancel``。
+
+            取消一旦在边界处发现就不开工；开工之后中途取消由 ``plugin_install`` 的分块
+            检查负责（下载与复制各一处，``.part`` 会清掉、游戏目录零残留）。返回体带
+            ``cancelled=True``，且 ``ServiceWorker`` 会因为取消标记已置位发 ``cancelled``，
+            不会把「没装完」当成 ``succeeded``。
+            """
+            if callable(should_cancel) and should_cancel():
+                return {"ok": False, "cancelled": True,
+                        "message": "插件：安装已取消（未写入游戏目录）"}
+            return module.install_plugin(cfg=cfg, logger=logger, cancel_cb=should_cancel)
+
         worker = ServiceWorker(fn, title="安装插件", parent=self)
         self._plugin_install_worker = worker
         worker.succeeded.connect(self._on_plugin_install_succeeded)
         worker.failed.connect(self._on_plugin_install_failed)
-        worker.finished.connect(self._on_plugin_install_worker_finished)
+        worker.cancelled.connect(self._on_plugin_install_cancelled)
+        worker.finished.connect(partial(self._on_plugin_install_worker_finished, worker))
         worker.start()
+
+    def _on_plugin_install_cancelled(self) -> None:
+        """安装被取消（关窗 / 主动取消）：恢复按钮，状态行说清「未完成」。"""
+        self.plugin_label.setText("插件：安装已取消（未完成的文件不会生效）")
+        button = self.install_plugin_button
+        button.setText(PLUGIN_BUTTON_TEXT)
+        button.setEnabled(True)
+        button.show()
 
     def _on_plugin_install_succeeded(self, result: Any) -> None:
         """安装 worker 成功：隐藏按钮并显示中文成功信息（游戏版本 / 目标路径 / 重启生效）。"""
@@ -1628,8 +1811,11 @@ class LiveBattlePage(QWidget):
         button.setEnabled(True)
         button.show()
 
-    def _on_plugin_install_worker_finished(self) -> None:
-        self._plugin_install_worker = None
+    def _on_plugin_install_worker_finished(self, worker: Any = None) -> None:
+        """安装 worker 结束：清引用（按身份判断）+ deleteLater（P1-5）。"""
+        if worker is None or self._plugin_install_worker is worker:
+            self._plugin_install_worker = None
+        self._release_worker(worker)
 
     # ------------------------------------------------------------ 状态 / 主题 / 生命周期
     def _status_tooltip(self, text: str) -> str:
@@ -1669,7 +1855,14 @@ class LiveBattlePage(QWidget):
             pass
 
     def shutdown(self) -> None:
-        """窗口关闭：先停匹配 / 插件安装 / 明细联网线程（QThread 未结束就析构会崩），再停本机监听。"""
+        """窗口关闭：先停匹配 / 插件安装 / 明细联网线程（QThread 未结束就析构会崩），再停本机监听。
+
+        P1-6：原实现每个 worker 只 ``wait(1500)`` 就丢引用 —— 插件下载动辄几分钟，1.5 秒
+        必然等不到，随后 ``setattr(None)`` 等于把仍在跑的 QThread 交给解释器析构（生产入口
+        靠 ``os._exit`` 掩盖了，测试 / 脚本会踩「QThread: Destroyed while thread is still
+        running」）。现在：等待上限拉长到 ``SHUTDOWN_WAIT_MS``，超时只记日志（不再静默丢弃），
+        已结束的 worker 统一 deleteLater。
+        """
         self._listen_requested = False
         self._pending_battle = None
         panel_query = getattr(self, "_panel_query", None)
@@ -1682,6 +1875,7 @@ class LiveBattlePage(QWidget):
                 dialog.close()
             except Exception:  # noqa: BLE001 - 退出路径不得抛异常
                 pass
+        logger = get_logger("ui.live_battle")
         for attribute_name in ("_match_worker", "_plugin_install_worker"):
             worker = getattr(self, attribute_name, None)
             setattr(self, attribute_name, None)
@@ -1692,10 +1886,17 @@ class LiveBattlePage(QWidget):
             except Exception:  # noqa: BLE001 - 退出路径不得抛异常
                 pass
             try:
-                if worker.isRunning():
-                    worker.wait(1500)
+                if worker.isRunning() and not worker.wait(SHUTDOWN_WAIT_MS):
+                    # 真的等不到（插件下载 / 远端拉取）：只记录，不假装已经停干净。
+                    try:
+                        logger.warning(
+                            "实时对局页关闭时仍有后台线程未结束：%s（已等待 %d ms）",
+                            attribute_name, SHUTDOWN_WAIT_MS)
+                    except Exception:  # noqa: BLE001 - 日志失败同样吞掉
+                        pass
             except Exception:  # noqa: BLE001
                 pass
+            self._release_worker(worker)
         controller = self._controller
         self._controller = None
         self._controller_connected = False

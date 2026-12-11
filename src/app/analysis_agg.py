@@ -405,11 +405,19 @@ def _reason_text(counts: list) -> str:
 
 
 # ---------------------------------------------------------------- 取数小工具
+# 流式取数的块大小（4096 行/块 ≈ 几百 KB：既压住峰值内存，又保留 ``fetchmany`` 的批量优势）。
+_ITER_CHUNK_ROWS = 4096
+
+
 def _fetch_rows(conn: Any, sql: str) -> list:
     """全量取行（**tuple 行**，不走 ``sqlite3.Row`` 包装）。
 
     连接由 ``AppService`` 按线程创建且 ``row_factory = sqlite3.Row``；这里只改本线程
     这条连接上的**游标**行工厂，不碰连接级设置，也不影响其它线程。
+
+    ⚠️ 只给结果集小的查询用（``replays`` 1.3 万行 / ``aliases``）。32 万行的 ``bans``
+    与 36 万行的 ``battle_players`` 一律走 ``_iter_rows``（流式），否则峰值内存随名单
+    库线性增长（审计 P1-4：全量 fetchall 时 ``load_cube`` 峰值 283.2 MB）。
     """
     cursor = conn.execute(sql)
     try:
@@ -417,6 +425,31 @@ def _fetch_rows(conn: Any, sql: str) -> list:
     except (AttributeError, TypeError):  # pragma: no cover - 老 Python 兜底
         return cursor.fetchall()
     return cursor.fetchall()
+
+
+def _iter_rows(conn: Any, sql: str) -> Any:
+    """**流式**遍历结果集（tuple 行，逐行出，不建全量列表）。
+
+    与 ``_fetch_rows`` 的区别只有「不一次性把所有行读进内存」：返回的迭代器一直持有
+    游标，读到哪算到哪。``conn.execute`` 仍然**立即**执行（保持调用方 ``try`` 能捕获
+    建游标阶段的错误），所以本函数返回的是 ``iter(cursor)`` 而不是生成器。
+
+    判据：``tests/test_fix_20261210_app.py`` 用「拦截 fetchall 的连接代理」锁这一条 ——
+    把这里改回 ``fetchall()``（或调用方改回 ``_fetch_rows``）该用例立即变红。
+    """
+    cursor = conn.execute(sql)
+    try:
+        cursor.row_factory = None
+    except (AttributeError, TypeError):  # pragma: no cover - 老 Python 兜底
+        return iter(cursor.fetchall())
+    return _iter_cursor_chunks(cursor)
+
+
+def _iter_cursor_chunks(cursor: Any) -> Any:
+    """按 ``_ITER_CHUNK_ROWS`` 一块一块地取（``fetchmany`` 比逐行迭代省 Python 层开销）。"""
+    for chunk in iter(lambda: cursor.fetchmany(_ITER_CHUNK_ROWS), []):
+        for row in chunk:
+            yield row
 
 
 def _parse_day(value: Any) -> Optional[date]:
@@ -546,12 +579,15 @@ def _load_cube_inner(
 ) -> dict:
     """``load_cube`` 的实现体（拆出来只为用 ``try/finally`` 恢复 GC 状态）。"""
     started = started if started is not None else time.perf_counter()
+    # 大表**流式遍历**（审计 P1-4）：bans 32 万行 + battle_players 36 万行，以前四张表
+    # 全量 ``fetchall``，实测冷态峰值 283.2 MB；现在这两张最大的表边读边累计。
+    # 小表（replays 1.3 万 / aliases）仍一次取完 —— 后面要两遍扫，取值成本可忽略。
     try:
         replay_rows = _fetch_rows(
             conn, "SELECT id, battle_time, parse_status, player_count FROM replays")
-        ban_rows = _fetch_rows(conn, "SELECT batch_day, nickname, reason, wgid FROM bans")
+        ban_rows = _iter_rows(conn, "SELECT batch_day, nickname, reason, wgid FROM bans")
         alias_rows = _fetch_rows(conn, "SELECT account_id, nickname FROM aliases")
-        player_rows = _fetch_rows(
+        player_rows = _iter_rows(
             conn, "SELECT replay_id, dbid, nickname, team, tank FROM battle_players")
     except Exception as exc:  # noqa: BLE001 - 库不可读要给中文提示
         raise AnalysisSnapshotError("读取对局分析数据失败：%s" % exc) from exc
@@ -708,6 +744,10 @@ def _load_cube_inner(
             unique_alias[key] = account_id
         elif previous != account_id:
             unique_alias[key] = -1
+
+    # 规范化缓存只在「载入 + 归一化」阶段有用（少归一几次重复昵称）；定局 / 聚合阶段
+    # 会新建上百万个短命对象，先把这几十万个键放掉，峰值更低（审计 P1-4）。
+    memo.clear()
 
     # ---------------- 5) 定局：严格口径 + 命中事件
     events: list = []

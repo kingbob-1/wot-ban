@@ -776,7 +776,13 @@ def test_replay_panel_fits_14_columns_without_horizontal_scrollbar(qapp, temp_st
 
     弄红法：把 ``ResultTablePanel.resizeEvent`` 里的 ``_fit_widths()`` 删掉或去掉封顶
     ⇒ 合计 != 视口 / 原因列 > 150 断言红。
+
+    时序（2026-12-10 收尾，ui-b P1-5）：``resizeEvent`` 里的「铺满」已改成 150ms 去抖
+    ⇒ 断言前**等去抖到点**（``QTest.qWait``）/ 调用 ``flush_pending_widths()`` 立刻结算。
+    期望值一个字没放宽。
     """
+    from PySide6.QtTest import QTest
+
     from src.ui.result_table import ResultTablePanel
 
     panel = ResultTablePanel(layout_store=temp_store)
@@ -788,6 +794,8 @@ def test_replay_panel_fits_14_columns_without_horizontal_scrollbar(qapp, temp_st
         panel.show_table()           # 空态页时表格是隐藏的（几何滞后），切到结果表页
         settle(qapp, 6)
         panel.resize(1249, 700)
+        QTest.qWait(220)             # 等列宽去抖到点（150ms + 余量），再断言
+        panel.flush_pending_widths()
         settle(qapp, 6)
         viewport = panel.table.viewport().width()
         widths = panel.current_column_widths()

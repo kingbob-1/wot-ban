@@ -146,6 +146,11 @@ BLOCK_SPACING = 16
 TWO_COLUMN_BREAKPOINT = 1500   # ≥ 该宽度两列；否则单列（任何宽度都不出横向滚动条）
 KPI_HEIGHT = 122               # 5 张卡 + 一行块标题（2026-12-01 加序号）
 TREND_CARD_HEIGHT = 520
+# 内容高度自校正（见 ``_sync_content_height``）：
+# ``QScrollArea`` 只看 ``sizeHint()``，wordWrap 标签的 ``heightForWidth`` 要自己算；
+# 一次重排后「两列 / 单列」可能再变，所以要补算几轮——但必须有上限，否则会抖成死循环。
+SYNC_MAX_PASSES = 4            # 连续补算的最大轮数（2026-12-10 从散落的魔数提取）
+SYNC_DELAY_MS = 140            # 交互式缩放的延迟校正（布局要过几轮才稳定）
 
 # ---------------------------------------------------------------- 区块序号
 #: 页面块序（**从上到下 = 序号顺序**，用户 2026-12-01 要求「每个图表标题前加序号，
@@ -422,8 +427,32 @@ class AnalysisPage(QWidget):
         self._loaded = False
         self._last_error = ""
         self._worker: Any = None
+        # 在飞 / 待发请求（P0 修复 2026-12-10）：取数在飞时用户切范围**不能丢请求**，
+        # 否则旧结果因 key 不匹配被丢弃后页面会永久停在骨架屏（见 ``_start_load``）。
+        self._inflight_key = ""
+        self._pending_key = ""
+        self._pending_getter: Any = None
+        self._pending_force = False
         self._theme_signal: Any = None
         self._blocks: list = []
+        # 高度自校正的定时器（P1 修复 2026-12-10）：由页面持有时序，
+        # 不再用裸 ``QTimer.singleShot`` ⇒ 页面销毁后不会再有迟到回调，
+        # 也不必靠 ``RuntimeError`` 兜底当生命周期管理。
+        self._sync_pass = 0
+        self._syncing = False
+        self._sync_timer: Any = None
+        self._sync_delay_timer: Any = None
+        if QTimer is not None:
+            try:
+                self._sync_timer = QTimer(self)
+                self._sync_timer.setSingleShot(True)
+                self._sync_timer.timeout.connect(self._sync_content_height)
+                self._sync_delay_timer = QTimer(self)
+                self._sync_delay_timer.setSingleShot(True)
+                self._sync_delay_timer.timeout.connect(self._sync_content_height)
+            except (TypeError, RuntimeError):   # 无 Qt 事件循环的静态检查环境
+                self._sync_timer = None
+                self._sync_delay_timer = None
         self._build_ui()
         self._connect_signals()
         self._connect_theme()
@@ -777,11 +806,34 @@ class AnalysisPage(QWidget):
         """强制重取快照（「刷新」/「重试」按钮）。"""
         self.refresh(force=True)
 
-    def _start_load(self, key: str, getter: Any) -> None:
+    def _start_load(self, key: str, getter: Any, force: bool = False) -> None:
+        """发起一次后台取数；在飞时把请求记为 pending（**绝不静默丢弃**）。
+
+        2026-12-10 P0 修复：原实现 ``if self._loading: return`` 会把「加载中切范围」的
+        请求直接吞掉，而旧请求回来时又因 ``range_key`` 不匹配在复位 ``_loading`` 之前
+        early-return ⇒ ``_loading`` 永远为 True、整页永久骨架屏、连「刷新」都救不回来。
+        现在的口径：
+        - 在飞 + 请求的是**别的范围**（或强制刷新）⇒ 记 ``_pending_*``，本次结束后补发；
+        - 在飞 + 请求的就是在飞的那个范围（且非强制）⇒ 在飞结果即可满足，不重复查库。
+        """
+        key = str(key)
         if self._loading:
+            if force or key != self._inflight_key:
+                self._pending_key = key
+                self._pending_getter = getter
+                self._pending_force = bool(force)
+            else:
+                # 当前在飞的就是这个范围：它的结果就是答案，顺带清掉更早的 pending
+                self._pending_key = ""
+                self._pending_getter = None
+                self._pending_force = False
             return
+        self._pending_key = ""
+        self._pending_getter = None
+        self._pending_force = False
         self._loading = True
         self._loaded = True
+        self._inflight_key = key
         self._apply_view()
 
         def fetch() -> Any:
@@ -794,24 +846,69 @@ class AnalysisPage(QWidget):
         self._worker = loader
         loader.start()
 
-    def _on_loaded(self, key: str, snapshot: Any) -> None:
-        if key != self.range_key():   # 切范围太快，旧请求晚到 → 丢弃
-            return
+    def _finish_load(self) -> None:
+        """取数收尾：**先**复位在飞状态（判 key 之前），再决定是否补发 pending。
+
+        P0 修复的关键：任何一条 ``_on_loaded`` / ``_on_failed`` 路径都必须先把
+        ``_loading`` 置回 False，绝不允许「key 不匹配就 return、loading 留着」。
+        """
         self._loading = False
         self._worker = None
+        self._inflight_key = ""
+
+    def _start_pending(self) -> None:
+        """补发在飞期间记下的 pending 请求（没有就什么都不做）。"""
+        key = self._pending_key
+        getter = self._pending_getter
+        force = self._pending_force
+        self._pending_key = ""
+        self._pending_getter = None
+        self._pending_force = False
+        if not key or getter is None:
+            return
+        if (not force and self._snapshot is not None
+                and self._snapshot_key == key and key == self.range_key()):
+            return          # 已有同范围数据且范围没再变 ⇒ 不必再查一次
+        self._start_load(key, getter, force=force)
+
+    def _on_loaded(self, key: str, snapshot: Any) -> None:
+        self._finish_load()           # ← 必须先复位 _loading（P0 修复）
+        if key != self.range_key():   # 切范围太快，旧请求晚到 → 丢弃结果
+            self._resume_after_stale()    # ← 但请求不能丢：立刻补发最新范围
+            return
         self._snapshot = snapshot if isinstance(snapshot, dict) else None
         self._snapshot_key = key if self._snapshot is not None else ""
         self._last_error = ""
         self._apply_snapshot_to_cards()
         self._apply_view()
+        self._start_pending()
 
     def _on_failed(self, key: str, message: str) -> None:
+        self._finish_load()           # ← 必须先复位 _loading（P0 修复）
         if key != self.range_key():
+            self._resume_after_stale()
             return
-        self._loading = False
-        self._worker = None
         self._last_error = str(message or ERROR_TITLE)
         self._apply_view()
+        self._start_pending()
+
+    def _resume_after_stale(self) -> None:
+        """过期结果被丢弃后的兜底：**当前范围必须还有一次请求在飞**。
+
+        P0 的成因就是「丢结果 + 没有新请求」⇒ 页面停在骨架屏。这里先补发 pending；
+        若仍没有请求、当前范围也没有已加载的快照，就再强制取一次当前范围，
+        保证最终一定落到「有数据」或「明确失败态」。
+        """
+        self._start_pending()
+        if self._loading:
+            return
+        current = self.range_key()
+        if self._snapshot is not None and self._snapshot_key == current:
+            self._apply_view()
+            return
+        self.refresh(force=True)
+        if not self._loading:         # 服务不可用等早退路径：按当前状态重画，不留骨架屏
+            self._apply_view()
 
     def _apply_snapshot_to_cards(self) -> None:
         """把快照喂给各图（缺字段一律走空态，不抛异常）。"""
@@ -1417,11 +1514,10 @@ class AnalysisPage(QWidget):
             if changed:
                 content.setMinimumHeight(height)
                 content.updateGeometry()
-                # 高度变化会让"两列 / 单列"再重排一次 ⇒ 再算一遍（最多 4 轮，防抖死循环）
-                passes = int(getattr(self, "_sync_pass", 0))
-                if passes < 4:
-                    self._sync_pass = passes + 1
-                    self._schedule_sync(reset=False)
+                # 高度变化会让"两列 / 单列"再重排一次 ⇒ 再算一遍
+                # （轮数上限由 ``_schedule_sync`` 统一把关，见 ``SYNC_MAX_PASSES``）
+                self._sync_pass = int(getattr(self, "_sync_pass", 0)) + 1
+                self._schedule_sync(reset=False)
             else:
                 self._sync_pass = 0
         except RuntimeError:          # 页面销毁过程中的迟到调用：忽略
@@ -1432,17 +1528,31 @@ class AnalysisPage(QWidget):
     def _schedule_sync(self, reset: bool = True) -> None:
         """把高度重算推迟到本轮布局结束之后（否则算到的是"子控件还没重排"的旧高度）。
 
-        ``reset=True``：外部触发（窗口尺寸变化）⇒ 重新给满 4 轮重算额度；
+        ``reset=True``：外部触发（窗口尺寸变化）⇒ 重新给满 ``SYNC_MAX_PASSES`` 轮额度；
         ``reset=False``：内部续算，额度用完就停（防抖死循环）。
+
+        2026-12-10（P1 修复）：定时器改成页面自有的 ``QTimer`` 实例（``_sync_timer`` /
+        ``_sync_delay_timer``），``closeEvent`` 里停掉；轮数上限收敛到本方法一处。
         """
         if reset:
             self._sync_pass = 0
+        elif int(getattr(self, "_sync_pass", 0)) > SYNC_MAX_PASSES:
+            # 已连补 SYNC_MAX_PASSES 轮还是不稳定：停手（宁可高度差几像素也不抖）
+            return
+        if self._sync_timer is not None:
+            try:
+                self._sync_timer.start(0)
+                if reset and self._sync_delay_timer is not None:
+                    # 交互式缩放时布局要过几轮才稳定：再补一次延迟校正
+                    self._sync_delay_timer.start(SYNC_DELAY_MS)
+                return
+            except (RuntimeError, TypeError):
+                pass
         if QTimer is not None:
             try:
                 QTimer.singleShot(0, self._sync_content_height)
                 if reset:
-                    # 交互式缩放时布局要过几轮才稳定：再补一次延迟校正（140 ms 后）
-                    QTimer.singleShot(140, self._sync_content_height)
+                    QTimer.singleShot(SYNC_DELAY_MS, self._sync_content_height)
                 return
             except (RuntimeError, TypeError):
                 pass
@@ -1498,6 +1608,16 @@ class AnalysisPage(QWidget):
             self._apply_progress_style()
             self.refresh()
         self._sync_content_height()
+
+    def closeEvent(self, event: Any) -> None:  # noqa: N802 - Qt 命名
+        """关窗时停掉高度自校正定时器（页面销毁后不得再有回调）。"""
+        for timer in (self._sync_timer, self._sync_delay_timer):
+            try:
+                if timer is not None and timer.isActive():
+                    timer.stop()
+            except RuntimeError:
+                pass
+        super().closeEvent(event)
 
 
 # ---------------------------------------------------------------- 小工具

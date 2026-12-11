@@ -53,6 +53,9 @@ import importlib.util
 import inspect
 import json
 import copy
+import logging
+import sqlite3
+import tempfile
 import threading
 import time
 import urllib.error
@@ -93,6 +96,19 @@ REQUIRED_CAPABILITIES = ("bans", "parser", "scanner", "matcher")
 
 MODE_MOCK = "mock"
 MODE_REAL = "real"
+
+_LOGGER = logging.getLogger(__name__)
+
+# 盒子接口（偶游盒子）的合规下限：相邻请求 ≥ 2 s（AGENTS.md「仅点查、≥2s/请求」）。
+# 配置只能把间隔调**大**，不能调到 0 以下（与军团接口的 ``CLAN_MIN_INTERVAL_S`` 同口径）。
+BOX_MIN_REQUEST_INTERVAL_S = 2.0
+
+# 重建名单库时的临时库文件名后缀：先建临时库 → 成功后单事务替换 ``bans`` 表。
+REBUILD_TMP_SUFFIX = ".rebuild.tmp"
+
+# 仅供测试 / 口径对账（独立真值）使用的方法：**界面层不得调用**（界面走
+# ``get_analysis_snapshot``）。判据见 tests/test_fix_20261210_app.py。
+TEST_ORACLE_METHODS = ("get_battle_hit_series",)
 
 MATCH_TYPE_LABELS = {
     models.MATCH_TYPE_ID: "ID 确认",
@@ -302,8 +318,23 @@ def _load_module(dotted: str, label: str) -> Any:
         raise ServiceError("数据模块尚未就绪：%s（%s）；请等待 T2/T3 完成后重试" % (label, exc)) from exc
 
 
-def _call_adaptive(func: Callable, **kwargs: Any) -> Any:
-    """按目标函数签名过滤参数后调用（兼容 T2/T3 不同的参数命名）。"""
+def _call_adaptive(func: Callable, *, required: tuple = (), strict: bool = False,
+                   **kwargs: Any) -> Any:
+    """按目标函数签名过滤参数后调用（兼容 T2/T3 不同的参数命名）。
+
+    ⚠️ **不再静默丢参数**（审计 P1-3）：名字对不上时按下面两条处理，而不是直接忽略——
+
+    1. 所有被丢弃的参数名都会记一条 WARNING 日志（``适配层丢弃参数``），排查时能看见；
+    2. ``required`` 里列出的**关键参数**（例：``days`` / ``force``）若目标函数不接受，
+       就是「集成期改过名」的硬错误：``strict=True`` 时抛 ``ServiceError``（中文可直接
+       展示），否则至少再记一条 WARNING。以前这种情况会静默按默认值跑 —— 「最近 7 天」
+       变成「扫全部」、「强制刷新」变成普通检查，用户只看到「怎么这么慢」。
+
+    参数
+    ----
+    required: 必须被目标函数接受的参数名（缺失即视为接口不匹配）。
+    strict: required 缺失时是否抛 ``ServiceError``（默认只告警）。
+    """
     try:
         signature = inspect.signature(func)
     except (TypeError, ValueError):
@@ -312,6 +343,17 @@ def _call_adaptive(func: Callable, **kwargs: Any) -> Any:
     if any(item.kind == inspect.Parameter.VAR_KEYWORD for item in parameters.values()):
         return func(**kwargs)
     accepted = {name: value for name, value in kwargs.items() if name in parameters}
+    dropped = sorted(name for name in kwargs if name not in parameters)
+    label = getattr(func, "__qualname__", None) or getattr(func, "__name__", None) or repr(func)
+    if dropped:
+        _LOGGER.warning("适配层丢弃参数：%s（目标 %s 不接受这些名字）", dropped, label)
+    missing = [name for name in required if name not in accepted]
+    if missing:
+        message = ("接口参数不匹配：%s 不接受 %s（可能在集成期改过名）；"
+                   "为免静默降级，已中止本次调用" % (label, "、".join(missing)))
+        if strict:
+            raise ServiceError(message)
+        _LOGGER.warning("%s；继续按默认值调用", message)
     return func(**accepted)
 
 
@@ -390,6 +432,12 @@ def _as_float(value: Any) -> Optional[float]:
         return float(value)
     except (TypeError, ValueError):
         return None
+
+
+def _rate_limit_sleep(seconds: float) -> None:
+    """限流等待（单独抽出来只为可注入：测试里替换它就能「不真睡」还能量到间隔）。"""
+    if seconds > 0:
+        time.sleep(seconds)
 
 
 # ---------------------------------------------------------------- 胜负平 / 地图名
@@ -628,6 +676,11 @@ class AppService:
     # 军团接口全局限流（跨线程 / 跨实例共用）：相邻请求 ≥ wg_clan_request_interval_s（默认 2s）。
     _clan_rate_lock = threading.Lock()
     _last_clan_request_ts = 0.0
+    # 盒子接口全局限流（**类级**：跨线程 / 跨 AppService 实例共用；审计 P1-2）。
+    # 以前这两个字段是实例级，而门面每个请求都新建 ``BoxClient`` ⇒ 客户端自己的限流
+    # 永远从 0 开始，等于没有限流。放到类上才真的「跨线程 / 跨实例」。
+    _box_rate_lock = threading.Lock()
+    _last_box_request_ts = 0.0
 
     def __init__(self, cfg: Optional[Config] = None, mock: bool = False, logger: Any = None) -> None:
         self.cfg = cfg if cfg is not None else load_config()
@@ -637,8 +690,12 @@ class AppService:
         self._mock = self._force_mock or not all(self._capabilities.get(key) for key in REQUIRED_CAPABILITIES)
         self._local = threading.local()
         self._lock = threading.RLock()
-        self._box_rate_lock = threading.Lock()
-        self._last_box_request_ts = 0.0
+        # 名单索引：进程内共享映射表 + 每个线程自己的连接 / 记录缓存（审计 P1-1）。
+        # ``_ban_index_generation`` 每清一次缓存加一，线程侧的视图按它判活。
+        self._ban_index_lock = threading.Lock()
+        self._ban_index_shared: Any = None
+        self._ban_index_shared_gen = -1
+        self._ban_index_generation = 0
         self._mock_replays = mock_data.build_replays() if self._mock else []
         self._mock_status = mock_data.build_data_status() if self._mock else None
         self._environment: Optional[EnvironmentInfo] = None
@@ -868,45 +925,103 @@ class AppService:
             self._local.conn = conn
         return conn
 
-    def _thread_ban_index(self) -> Any:
-        """按线程获取名单索引（首次调用时由 store.bans.load_ban_index 构建）。"""
-        cached = getattr(self._local, "ban_index", None)
-        if cached is not None:
-            return cached
+    def _load_ban_index(self) -> Any:
+        """调 ``store.bans.load_ban_index`` 构建**一次**索引（进程内共享；见 ``_thread_ban_index``）。"""
         module = _load_module("src.store.bans", CAPABILITY_MODULES["bans"][1])
         func = getattr(module, "load_ban_index", None)
         if not callable(func):
             raise ServiceError(
                 "名单库模块接口不匹配：src.store.bans 未提供 load_ban_index(conn)（T2 契约）"
             )
-        index = _call_adaptive(func, conn=self._thread_conn(), db_path=self.cfg.db_path, path=self.cfg.db_path)
-        self._local.ban_index = index
-        return index
+        return _call_adaptive(func, conn=self._thread_conn(),
+                              db_path=self.cfg.db_path, path=self.cfg.db_path)
+
+    def _shared_ban_index(self) -> tuple:
+        """进程内共享的名单索引：``(generation, index)``；构建时持有 ``_ban_index_lock``。
+
+        为什么共享（审计 P1-1）：界面每个动作都新开一个 ``QThread``，索引原来挂在
+        ``threading.local`` 上 ⇒ **每查一局都重建 32 万行索引**（实测 1.2 s / 125 MB）。
+        索引的映射表（``by_wgid`` / ``by_nickname`` / ``days``）在 ``reload()`` 之后只读，
+        可以安全共享；**不能共享的是连接与记录缓存**，因此每个线程拿到的是一份
+        「同一批映射表 + 本线程连接 + 本线程记录缓存」的浅拷贝视图（见 ``_thread_ban_index``）。
+        """
+        with self._ban_index_lock:
+            generation = self._ban_index_generation
+            if self._ban_index_shared is not None and self._ban_index_shared_gen == generation:
+                return generation, self._ban_index_shared
+            shared = self._load_ban_index()
+            self._ban_index_shared = shared
+            self._ban_index_shared_gen = generation
+            return generation, shared
+
+    def _thread_ban_index(self) -> Any:
+        """按线程获取名单索引视图（映射表进程内共享，连接 / 记录缓存按线程隔离）。
+
+        视图 = 共享索引的浅拷贝 + 本线程 ``conn`` + 空 ``_cache``：
+        ``lookup()`` / ``records_for_*()`` 的 SQL 都落在本线程连接上（SQLite 连接不能跨线程用），
+        而「32 万行 → 映射表」这一步全进程只做一次。
+        """
+        bundle = getattr(self._local, "ban_index_bundle", None)
+        if bundle is not None:
+            with self._ban_index_lock:
+                generation = self._ban_index_generation
+            if bundle[0] == generation:
+                return bundle[1]
+        generation, shared = self._shared_ban_index()
+        view = copy.copy(shared)
+        view.conn = self._thread_conn()
+        view._cache = {}
+        self._local.ban_index_bundle = (generation, view)
+        return view
 
     def _invalidate_cache(self) -> None:
-        """名单库更新后清掉本线程索引缓存（各线程下次重建）。"""
-        self._local.ban_index = None
-        # 对局分析的全量序列缓存一并失效：内存缓存直接清空，跨进程缓存（meta）删除该键。
-        # 签名只覆盖「行数 / 最大 id / 字段长度和 / 带 wgid 条数」，就地改写（非本软件写入）
-        # 察觉不到，所以软件自己的写入口必须显式失效。
+        """名单库 / 录像库写入后清掉本实例的**全部**查询缓存（跨线程生效）。
+
+        清四样东西：① 名单索引共享体与各线程视图（生成号 +1，其它线程下次自动重建）；
+        ② 对局分析全量序列内存缓存；③ 整页快照内存缓存；④ 两个跨进程缓存键。
+
+        审计 P1-5 / §2.4-2：以前只清序列缓存 + 只清**本线程**的索引；整页快照缓存
+        （``analysis_snapshot_v1``）与就地改写（非本软件写入）察觉不到，会静默陈旧。
+        """
+        with self._ban_index_lock:
+            self._ban_index_generation += 1
+            self._ban_index_shared = None
+            self._ban_index_shared_gen = -1
+        self._local.ban_index_bundle = None
         with self._series_lock:
             self._series_cache = {}
+        with self._analysis_lock:
+            self._analysis_cache = {}
         try:
-            try:
-                from ..store import db as db_module
-            except ImportError:
-                from src.store import db as db_module  # type: ignore[no-redef]
             conn = self._thread_conn()
-            conn.execute("DELETE FROM meta WHERE key = ?", (BATTLE_HIT_SERIES_META_KEY,))
+            conn.execute(
+                "DELETE FROM meta WHERE key IN (?, ?)",
+                (BATTLE_HIT_SERIES_META_KEY, ANALYSIS_SNAPSHOT_META_KEY),
+            )
             conn.commit()
-        except Exception:  # noqa: BLE001 - 清缓存失败不影响主流程（签名仍会兜底）
-            return
+        except Exception as exc:  # noqa: BLE001 - 清缓存失败不影响主流程，但必须能看见
+            _LOGGER.warning("清缓存失败（库变更签名仍会兜底）：%s", exc)
 
     # ------------------------------------------------------------ 数据状态
     def get_data_status(self) -> DataStatus:
-        """读取名单库状态（批次数 / 条数 / 更新时间 / wgid 覆盖 / 缺失批次）。"""
+        """读取名单库状态（批次数 / 条数 / 更新时间 / wgid 覆盖 / 缺失批次）。
+
+        **异常契约**（审计 P1-6）：任何失败（库不可读 / ``meta`` 行损坏）一律转成
+        ``ServiceError``（中文可直接展示），不再漏出 ``'str' object has no attribute
+        'get'`` 这种原生异常 —— 本方法在界面**主线程**被多处同步调用。
+        """
         if self._mock:
             return DataStatus(**self._mock_status)
+        try:
+            return self._read_data_status()
+        except ServiceError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 对外只抛中文 ServiceError
+            raise ServiceError("读取名单库状态失败：%s（数据库：%s）"
+                               % (exc, getattr(self.cfg, "db_path", ""))) from exc
+
+    def _read_data_status(self) -> DataStatus:
+        """``get_data_status`` 的实现体（库读失败一律冒泡，由上面统一转 ServiceError）。"""
         conn = self._thread_conn()
         try:
             rows = conn.execute(
@@ -936,7 +1051,12 @@ class AppService:
         wgid_coverage = db.get_meta(conn, "wgid_coverage", {}) or {}
         last_update_at = db.get_meta(conn, "last_update_at", "") or last_check_at
         archive_import = db.get_meta(conn, "archive_import", {}) or {}
-        official_count = int(archive_import.get("source_rows_physical_target") or 0)
+        # meta 行可能是旧版本 / 半截写入留下的非 dict（审计 P1-6：以前直接 .get() 会
+        # AttributeError，用户看到英文堆栈）。
+        official_count = int(archive_import.get("source_rows_physical_target") or 0) \
+            if isinstance(archive_import, dict) else 0
+        if not isinstance(days_json, (list, tuple)):
+            days_json = []
         try:
             replay_index_count = int(
                 conn.execute("SELECT COUNT(*) AS n FROM replays").fetchone()["n"] or 0
@@ -949,7 +1069,7 @@ class AppService:
         present_days = {item["batch_day"] for item in batches}
         missing_days = [str(day) for day in days_json if str(day) not in present_days]
         if record_count <= 0:
-            message = "名单库为空：请点击「更新名单」从官方接口导入（首次约 5-6 分钟）"
+            message = "名单库为空：请点击「更新名单」导入官方名单（首次从包内归档本地导入，不需要在线下载）"
         elif missing_days:
             message = "名单库有 %d 个批次缺失，建议点击「更新名单」补漏" % len(missing_days)
         else:
@@ -1373,8 +1493,17 @@ class AppService:
     # ------------------------------------------------------------ 数据管理（M6）
     @property
     def update_interval_seconds(self) -> float:
-        """A1：运行期自动检查间隔（秒），来自配置 ``update_interval_hours``。"""
-        return max(1.0, float(self.cfg.update_interval_hours or 6.0)) * 3600.0
+        """A1：运行期自动检查间隔（秒），来自配置 ``update_interval_hours``。
+
+        审计 P1-6：配置被改坏（``"abc"``）时以前直接 ``float()`` 抛原生 ``ValueError``，
+        现在用 ``_as_float`` 兜底成默认 6 小时（并留一条告警），界面不会因配置损坏报错。
+        """
+        hours = _as_float(getattr(self.cfg, "update_interval_hours", None))
+        if hours is None:
+            _LOGGER.warning("配置 update_interval_hours=%r 不是数字，按默认 6 小时处理",
+                            getattr(self.cfg, "update_interval_hours", None))
+            hours = 6.0
+        return max(1.0, hours) * 3600.0
 
     def data_dir(self) -> Path:
         """数据目录（打开数据目录用）。"""
@@ -1445,10 +1574,23 @@ class AppService:
         progress_cb: Optional[Callable[[int, str], None]] = None,
         cancel_cb: Optional[Callable[[], bool]] = None,
     ) -> dict:
-        """从本地归档重建名单库（96 期 CSV + 18 期 xlsx + wgid）。
+        """从本地归档重建名单库（**先建临时库，成功后单事务替换** ``bans`` 表）。
 
-        说明：重建为单次归档导入，进度可见；中途取消仅在开始前生效（导入过程由
-        T2 ``store.bans.import_archive`` 控制，不提供中断点）。
+        审计 P0-1：原实现是「先 ``clear_ban_library()``（已 commit）→ 再导入 → 不看
+        ``report.ok``」，于是归档缺失 / 空 / 半坏时：32 万条名单被清空、导入直接返回、
+        函数照样返回「重建完成：去重入库 0 条」，用户看到的是「成功」。现在改成：
+
+        1. **动库之前先校验归档**：目录存在，且 ``csv`` / ``xlsx`` / ``wgid`` 至少一期文件；
+        2. **导入到临时库** ``<db>.rebuild.tmp``，主库全程不动；
+        3. 读 ``report.ok`` / ``report.errors`` / ``report.db_rows``：失败或 0 条 ⇒
+           ``ServiceError``（中文可直接展示），**库内名单原样保留**；
+        4. 成功 ⇒ 单事务 ``DELETE FROM bans`` + ``INSERT … SELECT`` 从临时库搬入；
+           替换后条数与临时库不符就回滚（不会留半截库）；
+        5. 重写 ``days_json`` / ``latest_day`` / ``wgid_coverage`` / ``archive_import`` 等
+           meta，并清掉所有查询缓存。
+
+        消息里的「官方源 X 条」取自 ``report.source_rows_physical``（实测值，不再写死
+        322,941）。进度可见；中途取消仅在开始前生效（导入本身无中断点）。
         """
         if self._mock:
             steps = [
@@ -1470,28 +1612,194 @@ class AppService:
         func = getattr(module, "import_archive", None)
         if not callable(func):
             raise ServiceError("名单库模块接口不匹配：src.store.bans 未提供 import_archive()（T2 契约）")
-        if progress_cb is not None:
-            progress_cb(1, "正在清空旧名单库…")
-        self.clear_ban_library()
-        conn = self._thread_conn()
+        # ① 归档校验必须在任何写库动作之前（空归档 ⇒ 这里就抛，主库一条都没动）
+        root = self._validate_archive_root()
+        rows = 0
+        physical = 0
+        tmp_path = self._rebuild_temp_db_path()
         try:
-            report = _call_adaptive(
+            # ② 先在临时库上跑一次全量导入
+            report = self._import_archive_into_temp_db(func, root, tmp_path, progress_cb)
+            # ③ 读导入结果：失败 / 0 条都不许替换
+            if not getattr(report, "ok", False):
+                errors = [str(item) for item in (getattr(report, "errors", None) or [])]
+                raise ServiceError(
+                    "重建未完成（库内名单未改动）：%s"
+                    % ("；".join(errors[:3]) or "归档导入报告为失败"))
+            rows = int(getattr(report, "db_rows", 0) or 0)
+            if rows <= 0:
+                raise ServiceError(
+                    "重建未完成（库内名单未改动）：归档导入后库内 0 条，"
+                    "请先「更新名单」补齐本地归档")
+            physical = int(getattr(report, "source_rows_physical", 0) or 0)
+            # ④ 单事务替换 bans 表
+            if progress_cb is not None:
+                progress_cb(96, "正在替换名单库：%s 条…" % "{:,}".format(rows))
+            self._swap_bans_from_temp_db(tmp_path, rows)
+            # ⑤ 重写 meta + 清缓存
+            self._refresh_ban_meta_after_rebuild(module, report)
+            self._invalidate_cache()
+        finally:
+            self._cleanup_rebuild_temp(tmp_path)
+        if progress_cb is not None:
+            progress_cb(100, "重建完成：去重入库 %s 条" % "{:,}".format(rows))
+        message = "重建完成：去重入库 %s 条" % "{:,}".format(rows)
+        if physical > 0:
+            message += "（官方源 %s 物理行口径）" % "{:,}".format(physical)
+        return {"imported": rows, "message": message}
+
+    # ---------------------------------------------------- 重建名单库：归档 / 临时库 / 替换
+    def _validate_archive_root(self) -> Path:
+        """校验本地归档：目录存在且 ``csv`` / ``xlsx`` / ``wgid`` 至少有一期文件。
+
+        失败抛 ``ServiceError``；**本方法不写库**，调用方保证在动库之前调用。
+        """
+        value = getattr(self.cfg, "archive_dir", None)
+        root = Path(str(value)) if value else Path("")
+        if not str(root) or not root.is_dir():
+            raise ServiceError(
+                "本地归档缺失：%s；请先「更新名单」下载归档后再重建名单库（库内名单未改动）"
+                % (str(root) or "未配置 archive_dir"))
+        counts = {}
+        for name, pattern in (("csv", "*.csv"), ("xlsx", "*.xlsx"), ("wgid", "*.json")):
+            sub = root / name
+            files = list(sub.glob(pattern)) if sub.is_dir() else []
+            if name == "wgid":
+                files = [path for path in files if not path.name.startswith("_")]
+            counts[name] = len(files)
+        if not any(counts.values()):
+            raise ServiceError(
+                "本地归档为空：%s（csv / xlsx / wgid 三期目录里都没有文件）；"
+                "请先「更新名单」下载归档后再重建（库内名单未改动）" % root)
+        return root
+
+    def _rebuild_temp_db_path(self) -> Path:
+        """临时库路径（与主库同目录，便于同盘 ATTACH；``:memory:`` 时退到系统临时目录）。"""
+        db_path = Path(str(getattr(self.cfg, "db_path", "") or ""))
+        if not str(db_path) or str(db_path) == ":memory:":
+            return Path(tempfile.gettempdir()) / ("wotban" + REBUILD_TMP_SUFFIX + ".db")
+        return db_path.with_name(db_path.name + REBUILD_TMP_SUFFIX)
+
+    @staticmethod
+    def _cleanup_rebuild_temp(tmp_path: Any) -> None:
+        """删掉临时库（含 WAL / SHM 旁文件）；删不掉只在日志里留痕，不影响结果。"""
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                Path(str(tmp_path) + suffix).unlink()
+            except OSError:
+                pass
+
+    def _import_archive_into_temp_db(
+        self,
+        func: Callable,
+        root: Path,
+        tmp_path: Path,
+        progress_cb: Optional[Callable[[int, str], None]],
+    ) -> Any:
+        """在**临时库**上跑一次全量归档导入（主库此时完全不动），返回 ``ImportReport``。"""
+        try:
+            from ..store import db
+        except ImportError:
+            from src.store import db
+        self._cleanup_rebuild_temp(tmp_path)          # 上次失败留下的临时库先删干净
+        if progress_cb is not None:
+            progress_cb(1, "正在构建临时名单库（主库暂不动）…")
+        try:
+            tmp_conn = db.connect(tmp_path)
+        except Exception as exc:  # noqa: BLE001 - 建临时库失败要给中文提示
+            raise ServiceError("重建名单库失败：无法创建临时库 %s（%s）" % (tmp_path, exc)) from exc
+        try:
+            return _call_adaptive(
                 func,
-                conn=conn,
-                archive_dir=str(self.cfg.archive_dir),
+                conn=tmp_conn,
+                archive_dir=str(root),
                 cfg=self.cfg,
                 progress_cb=progress_cb,
                 quiet=True,
             )
+        except ServiceError:
+            raise
         except Exception as exc:  # noqa: BLE001 - 导入失败转中文提示
             raise ServiceError("重建名单库失败：%s" % exc) from exc
-        self._invalidate_cache()
-        imported = int(getattr(report, "db_rows", 0) or 0)
-        return {
-            "imported": imported,
-            "message": "重建完成：去重入库 %s 条（官方源 322,941 物理行口径）"
-            % "{:,}".format(imported),
-        }
+        finally:
+            try:
+                tmp_conn.close()
+            except Exception:  # noqa: BLE001 - 关闭失败不影响结果
+                pass
+
+    def _swap_bans_from_temp_db(self, tmp_path: Path, expect_rows: int) -> None:
+        """单事务把临时库的 ``bans`` 搬进主库；任何异常都回滚（主库保持原样）。
+
+        P2-4（2026-12-10）：``PRAGMA ... table_info`` 与 ``BEGIN IMMEDIATE`` 原先在 ``try``
+        之外 —— 库被别的写者占住（``busy_timeout`` 超时）或磁盘满时，裸
+        ``sqlite3.OperationalError`` 会穿出服务层（界面只看到英文原文），违反「对外只抛
+        ``ServiceError``」的契约。现在整段事务（含 PRAGMA / BEGIN）统一收口成中文
+        ``ServiceError``；条数核对失败那条 ``ServiceError`` 原样透传（已在回滚后抛）。
+        """
+        conn = self._thread_conn()
+        if getattr(conn, "in_transaction", False):
+            conn.commit()
+        try:
+            conn.execute("ATTACH DATABASE ? AS rebuild_src", (str(tmp_path),))
+        except Exception as exc:  # noqa: BLE001 - 挂载失败要给中文提示
+            raise ServiceError("重建名单库失败：无法挂载临时库（%s）" % exc) from exc
+        try:
+            try:
+                columns = [row[1] for row in conn.execute("PRAGMA rebuild_src.table_info(bans)")]
+                if not columns:
+                    raise ServiceError("重建名单库失败：临时库里没有 bans 表")
+                column_sql = ", ".join('"%s"' % name for name in columns)
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    conn.execute("DELETE FROM bans")
+                    conn.execute("INSERT INTO bans (%s) SELECT %s FROM rebuild_src.bans"
+                                 % (column_sql, column_sql))
+                    actual = int(conn.execute("SELECT COUNT(*) FROM bans").fetchone()[0] or 0)
+                    if actual != int(expect_rows):
+                        raise ServiceError(
+                            "重建名单库失败：替换后条数不符（临时库 %d / 主库 %d），已回滚"
+                            % (expect_rows, actual))
+                    conn.commit()
+                except Exception:
+                    try:
+                        conn.rollback()
+                    except sqlite3.Error as rollback_exc:  # pragma: no cover - 极端环境
+                        _LOGGER.warning("重建名单库回滚失败：%s", rollback_exc)
+                    raise
+            except ServiceError:
+                raise
+            except sqlite3.Error as exc:
+                raise ServiceError(
+                    "重建名单库失败：名单库忙或磁盘不可写（%s），主库保持原样" % exc) from exc
+        finally:
+            try:
+                conn.execute("DETACH DATABASE rebuild_src")
+            except Exception as exc:  # noqa: BLE001 - 卸载失败只在日志里留痕
+                _LOGGER.warning("卸载临时库失败：%s", exc)
+
+    def _refresh_ban_meta_after_rebuild(self, module: Any, report: Any) -> None:
+        """替换完成后重写名单相关 meta（优先复用 store 的导入后写法，失败则写最小集）。"""
+        conn = self._thread_conn()
+        writer = getattr(module, "_write_meta_after_import", None)
+        if callable(writer):
+            try:
+                writer(conn, report)
+                return
+            except Exception as exc:  # noqa: BLE001 - 落到下面的最小集兜底
+                _LOGGER.warning("重写名单 meta 失败，改用最小集：%s", exc)
+        try:
+            from ..store import db
+        except ImportError:
+            from src.store import db
+        try:
+            rows = conn.execute("SELECT batch_day FROM bans GROUP BY batch_day"
+                                " ORDER BY batch_day DESC").fetchall()
+        except Exception as exc:  # noqa: BLE001 - 库读失败要给中文提示
+            raise ServiceError("重建完成但读取名单批次失败：%s" % exc) from exc
+        days = [row[0] for row in rows]
+        db.set_meta(conn, "days_json", days)
+        db.set_meta(conn, "latest_day", days[0] if days else "")
+        db.set_meta(conn, "record_count", int(getattr(report, "db_rows", 0) or 0))
 
     # ------------------------------------------------------------ 更新名单
     def update_ban_list(
@@ -1545,6 +1853,9 @@ class AppService:
                 continue
             raw = _call_adaptive(
                 func,
+                # force / cancel_cb 是「语义参数」：被目标函数改名丢掉就会静默变成
+                # 「普通检查 / 取消按钮没反应」（审计 P1-3）。这里要求 force 必须被接受。
+                required=("force",),
                 conn=self._thread_conn(),
                 force=force,
                 progress_cb=progress_cb,
@@ -1677,7 +1988,9 @@ class AppService:
         for name in ("scan_replays", "scan", "scan_directory", "list_replays"):
             func = getattr(module, name, None)
             if callable(func):
-                return _call_adaptive(func, **kwargs)
+                # ``days`` 是语义参数：扫描器把它改名（例：window_days）时以前会被静默丢弃，
+                # 「最近 7 天」变成「扫全部」，用户只看到「扫描很久」（审计 P1-3）。
+                return _call_adaptive(func, required=("days",), strict=True, **kwargs)
         scanner_cls = getattr(module, "ReplayScanner", None)
         if scanner_cls is not None:
             instance = self._instantiate_adaptive(scanner_cls, **kwargs)
@@ -1960,6 +2273,8 @@ class AppService:
             "replay": detail,
             "force_refresh": False,
         }
+        # 审计 P1-2：battleLog 反查同样是盒子请求，必须过门面级全局限流（≥2s）。
+        self._wait_box_rate_limit()
         client = self._make_box_client(module, kwargs)
         before = int(getattr(client, "request_count", 0) or 0) if client is not None else 0
         raw = None
@@ -2026,6 +2341,8 @@ class AppService:
             "detail": detail,
             "replay": detail,
         }
+        # 审计 P1-2：battledetail 请求也必须过门面级全局限流（以前这条路径完全不限流）。
+        self._wait_box_rate_limit()
         client = self._make_box_client(module, kwargs)
         before = int(getattr(client, "request_count", 0) or 0) if client is not None else 0
         raw = None
@@ -2067,19 +2384,27 @@ class AppService:
                 return None
 
     def _wait_box_rate_limit(self) -> None:
-        """跨线程 / 跨客户端实例的盒子 index 限流：相邻请求 ≥ request_interval_s（默认 2s）。
+        """盒子接口全局限流：相邻请求 ≥ ``max(2.0, request_interval_s)``。
 
-        T3 的 ``BoxClient`` 每个实例自带限流，但门面按调用新建实例（线程安全需要），
-        因此在门面层再做一次全局限流，保证「仅点查、≥2s/请求」口径真正生效。
+        审计 P1-2：以前 ① 锁与时间戳是**实例级**、② 配置可以填 0 把下限关掉、
+        ③ 只有 ``get_player_stats`` 调它 —— 而 ``battledetail`` / ``battleLog`` 两条路径
+        （``_battle_stats_real`` / ``_battle_stats_partial``）完全没限流，且门面每个请求
+        都新建 ``BoxClient``（客户端自带的实例级限流永远从 0 开始）。结果是「连开几局
+        → 触发盒子风控 / 熔断 → 战绩一直不可用」，也违反 AGENTS.md 的「仅点查、≥2s」。
+
+        现在：类级锁 + 类级时间戳（跨线程 / 跨实例共用）+ 硬下限 2 s，三条请求路径都过这里。
         """
-        interval = max(0.0, float(self.cfg.request_interval_s or 2.0))
-        with self._box_rate_lock:
+        configured = _as_float(getattr(self.cfg, "request_interval_s", None))
+        interval = max(BOX_MIN_REQUEST_INTERVAL_S,
+                       configured if configured is not None else BOX_MIN_REQUEST_INTERVAL_S)
+        with AppService._box_rate_lock:
             now = time.monotonic()
-            if self._last_box_request_ts > 0.0:
-                elapsed = now - self._last_box_request_ts
+            last = AppService._last_box_request_ts
+            if last > 0.0:
+                elapsed = now - last
                 if elapsed < interval:
-                    time.sleep(interval - elapsed)
-            self._last_box_request_ts = time.monotonic()
+                    _rate_limit_sleep(interval - elapsed)
+            AppService._last_box_request_ts = time.monotonic()
 
     def _battle_stats_from_raw(self, raw: Any, detail: models.ReplayDetail, client: Any) -> BattleStatsResult:
         """归一当局战绩返回值并转成中文结果。"""
@@ -2271,7 +2596,21 @@ class AppService:
         limit: Optional[int] = None,
         complete_only: bool = False,
     ) -> list:
-        """按局统计「本局命中历史封禁名单的玩家数」（「对局分析」页的唯一数据源）。
+        """按局统计「本局命中历史封禁名单的玩家数」（**仅供测试 / 口径对账，界面不要调用**）。
+
+        ⚠️ 本方法的定位（审计 P1-5）
+        ---------------------------
+        「对局分析」页的生产数据源是 ``get_analysis_snapshot``（``app/analysis_agg.py``，
+        一次载入 + 一次匹配 + 全页聚合）。本方法 + 下面 5 个 ``_battle_hit_*`` 私有函数
+        是**另一套独立实现**，``src/`` 内已无生产调用点：留着它是为了给 ``load_cube``
+        当独立真值（口径对账，SOP-5「期望值独立重写」），由 ``tests/`` 消费。
+
+        - ⛔ 界面 / 新代码**不要**调用它（判据：``tests/test_fix_20261210_app.py`` 会扫
+          ``src/ui`` 里是否出现这个名字，出现即红）；
+        - 它自己还带一份 ``meta`` 跨进程缓存（``battle_hit_series_v1``），生产路径不调用
+          时不会写入；``_invalidate_cache`` 与整页快照一起清；
+        - 若将来口径只剩一套，整段（含 ``_mock_battle_hit_series``）应整体搬到
+          ``tests/_oracle_hit_series.py``。
 
         **只读、纯查询**（不写库、不联网、不改任何既有行为），返回结构化列表。
 
@@ -2789,7 +3128,7 @@ class AppService:
             except Exception:  # noqa: BLE001 - 关闭失败不影响退出
                 pass
             self._local.conn = None
-        self._local.ban_index = None
+        self._local.ban_index_bundle = None
 
     def __del__(self) -> None:  # pragma: no cover - 析构兜底
         try:

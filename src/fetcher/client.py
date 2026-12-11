@@ -34,6 +34,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import time
 import urllib.error
 import urllib.parse
@@ -165,6 +166,14 @@ class RateLimitedClient:
             self._log_failure(diagnosis, target, attempt)
             raise FetchError(diagnosis.user_text(), diagnosis=diagnosis) from exc
         except OSError as exc:
+            diagnosis = net_errors.classify_exception(
+                exc, url=target, risk_status_codes=self.abort_codes)
+            self._log_failure(diagnosis, target, attempt)
+            raise FetchError(diagnosis.user_text(), diagnosis=diagnosis) from exc
+        except http.client.HTTPException as exc:
+            # 审计 P1-5：urllib 的 do_open 只把 OSError 包成 URLError，http.client 家族
+            # （IncompleteRead / BadStatusLine / LineTooLong …）原样冒出 —— 旧 except 链接不住，
+            # 半截响应既不分类、也不重试、也不落诊断日志。
             diagnosis = net_errors.classify_exception(
                 exc, url=target, risk_status_codes=self.abort_codes)
             self._log_failure(diagnosis, target, attempt)

@@ -1,0 +1,28 @@
+# =============================================================================
+# 坦克世界国服案底簿（wot-ban）依赖清单  Copyright (c) 2026 kingbob-1
+#
+# 这份文件有三个用途：
+#   ① 源码运行：python -m pip install -r requirements.txt
+#   ② CI（.github/workflows/ci.yml）里的依赖安装与 pip 缓存键
+#   ③ 便携包构建的依赖口径参照（scripts/build_portable.py 的
+#      RUNTIME_PIP_PACKAGES / runtime_package_specs 必须与本文件「运行期依赖」
+#      那一段保持一致，改一边就要同步另一边）
+#
+# 版本口径：
+#   - PySide6 钉 6.12.0 —— 与 scripts/build_portable.py 的 --pyside-version 默认值
+#     一致（便携包用户装的就是这个版本，CI 要与发行包同版本才验得准）；
+#   - requests / openpyxl 不写下界 —— 与便携包构建脚本的安装口径完全相同
+#     （requests 是盒子战绩链路硬依赖，openpyxl 用于 xlsx 期名单导入）；
+#   - pytest / Pillow 只在测试与构建脚本里用，不进产品运行期。
+# =============================================================================
+
+# ---- 运行期依赖（产品运行时必须有）----
+PySide6==6.12.0
+requests
+openpyxl
+
+# ---- 测试 / 构建脚本依赖（产品运行期不需要）----
+# pytest：tests/ 全量回归；Pillow：scripts/build_launcher.py 画原创图标、
+# tests/test_launcher.py 回读 ICO 校验六种尺寸。
+pytest
+Pillow

@@ -30,10 +30,16 @@
   非法值回退默认；写入配置时保留目标文件里既有的未知字段。
 - 表格列布局 ``column_layouts``（2026-12-01）：用户拖拽调整的列顺序 / 列宽，按页面
   分别记忆（``replay_result`` / ``live_teams``），结构非法时静默丢弃并回到内置默认。
+- 实时对局鉴权 ``allow_legacy_no_token``（2026-12-10，P0-2 尾巴）：老插件（协议 v1、
+  无 token）兼容开关，**默认 True**（保持对 0.1.1 老插件的兼容，不静默放行 —— 界面上有
+  常驻小字标注降级与条数）。设为 ``False`` 时 v1 无 token 消息一律拒绝并给中文原因；
+  改法：``config.local.json`` 里写 ``{"allow_legacy_no_token": false}``（重启生效）。
 """
 from __future__ import annotations
 
 import json
+import os
+import time
 import warnings
 from dataclasses import dataclass, field, fields
 from pathlib import Path
@@ -41,6 +47,8 @@ from typing import Any, Optional, Union
 
 CONFIG_FILE_NAME = "config.json"
 CONFIG_LOCAL_FILE_NAME = "config.local.json"
+#: 原子写的临时文件后缀（与 ``src/live/persistence.py`` 同口径）。
+_CONFIG_TMP_SUFFIX = ".tmp"
 PATH_FIELD_NAMES = ("project_root", "data_dir", "log_dir", "db_path", "archive_dir",
                     "game_dir", "replay_dir")
 # 允许为 None 的路径字段（未探测/未设置）
@@ -70,6 +78,25 @@ def normalize_ui_theme(value: Any) -> str:
         if normalized in UI_THEME_MODES:
             return normalized
     return UI_THEME_DEFAULT
+
+
+def normalize_bool_flag(value: Any, default: bool = True) -> bool:
+    """把配置里的布尔开关规范成 ``bool``；非法值回退 ``default``。
+
+    配置是手工可改的 JSON：这里同时接受 ``true/false``、``1/0`` 与常见中英文文本，
+    避免用户写 ``"false"`` 时被 ``bool("false") == True`` 反向误解。
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value != 0
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("1", "true", "yes", "on", "开", "是"):
+            return True
+        if text in ("0", "false", "no", "off", "关", "否"):
+            return False
+    return default
 
 
 def normalize_column_layouts(value: Any) -> dict:
@@ -216,6 +243,16 @@ class Config:
     # 读写与校验在 ``src/ui/columns_config.py``，本字段只负责持久化（config.local.json）。
     column_layouts: dict = field(default_factory=dict)
 
+    # ------------------------------------------------------------ 实时对局
+    # 老插件（协议 v1，无 token）兼容开关（P0-2 尾巴，2026-12-10）：
+    #   True（默认） = 保持对 0.1.1 老插件的兼容；降级会在实时对局页**常驻小字**显示
+    #                  「鉴权：已降级（收到未鉴权消息 N 条 / 来源）」+「兼容老插件：开」。
+    #   False        = v1 无 token 消息一律拒绝（中文原因写进日志 / 鉴权拒绝事件），
+    #                  需要配合 1.0.0 新插件（安装时生成 token）。
+    # 改法：在 config.local.json 里写 ``{"allow_legacy_no_token": false}``（重启工具生效）；
+    # ⛔ 不要默认关掉兼容 —— 会直接断掉还在用老插件的用户；先让用户看得见，再允许他关。
+    allow_legacy_no_token: bool = True
+
     def __post_init__(self) -> None:
         """把路径字段统一解析为绝对路径（相对路径基于 project_root）；None 保持 None。
 
@@ -234,6 +271,8 @@ class Config:
             setattr(self, name, path)
         self.ui_theme = normalize_ui_theme(self.ui_theme)
         self.column_layouts = normalize_column_layouts(self.column_layouts)
+        # 老插件兼容开关（P0-2 尾巴）：手工改配置时写 "false"/"off" 也能正确关掉。
+        self.allow_legacy_no_token = normalize_bool_flag(self.allow_legacy_no_token, True)
 
     def ensure_dirs(self) -> list:
         """创建数据 / 日志目录（运行产物目录，不入库），返回本次新建的目录。"""
@@ -314,6 +353,47 @@ def _validate_keys(overrides: dict) -> None:
         warnings.warn("忽略未知配置项: %s" % ", ".join(unknown), stacklevel=3)
 
 
+def _atomic_write_text(path: Path, content: str) -> None:
+    """原子写文本文件（同目录 ``.tmp`` → flush + fsync → ``os.replace``）。
+
+    P0-3（2026-12-10）：修复前 ``save_config`` / ``strip_app_constants_from_file`` 都是
+    ``Path.write_text`` 直接覆盖目标文件；写盘窗口内断电/被杀/磁盘满会留下截断 JSON，
+    下次启动读配置就抛 ``ValueError``，程序直接起不来。写法与
+    ``src/live/persistence.py`` 的正解保持一致（同目录临时文件 + 原子替换）。
+    """
+    target = Path(path)
+    tmp_path = target.with_name(target.name + _CONFIG_TMP_SUFFIX)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with open(tmp_path, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target)
+    except OSError:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _quarantine_broken_config(path: Path) -> Path:
+    """把损坏的配置文件改名留证（``<name>.broken-<时间戳>``），返回新路径。
+
+    **不删除用户文件**：改名留证便于排障/手工抢救；程序按「空配置」继续跑。
+    改名失败（占用/无权限）时返回原路径（调用方按「保留坏文件」处理）。
+    """
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    broken = path.with_name("%s.broken-%s" % (path.name, stamp))
+    try:
+        os.replace(str(path), str(broken))
+    except OSError:
+        return path
+    return broken
+
+
 def strip_app_constants_from_file(path: Path) -> bool:
     """把程序常量键（``app_name`` / ``app_version``）从配置文件里摘掉，返回是否有改动。
 
@@ -334,8 +414,7 @@ def strip_app_constants_from_file(path: Path) -> bool:
     if not changed:
         return False
     try:
-        target.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n",
-                          encoding="utf-8", newline="\n")
+        _atomic_write_text(target, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
     except OSError:
         return False
     return True
@@ -343,7 +422,8 @@ def strip_app_constants_from_file(path: Path) -> bool:
 
 def load_config(config_path: Optional[Union[str, Path]] = None,
                 auto_detect: Optional[bool] = None,
-                verbose: bool = True) -> Config:
+                verbose: bool = True,
+                persist_cleanup: bool = True) -> Config:
     """加载配置对象（v0.2：启动时自动探测本机环境，不写死任何机器路径）。
 
     参数
@@ -352,6 +432,9 @@ def load_config(config_path: Optional[Union[str, Path]] = None,
         显式传入时只读该文件（叠加内置默认值）。
     auto_detect: 覆盖 ``Config.auto_detect``（测试可显式关掉探测）。
     verbose: 探测到结果时打印中文提示（默认 True）。
+    persist_cleanup: ``True``（默认，正常启动/界面）时顺手把 ``config.local.json`` 里的
+        程序常量残留键摘掉并**写回**；``False`` 用于**只读路径**（``detect_plugin_state`` /
+        ``resolve_bridge_token`` / dry-run），保证「只读探测确实不写盘」（P1-7，2026-12-10）。
 
     流程：内置默认 -> config.json -> config.local.json -> 若 auto_detect 且
     replay_dir/game_dir 缺失或不存在 -> ``src.detect.detect_environment()`` 探测并写回。
@@ -359,11 +442,26 @@ def load_config(config_path: Optional[Union[str, Path]] = None,
     程序常量（``app_name`` / ``app_version``）**不取自配置文件**：即使旧版本把旧名写进了
     ``config.local.json``，这里也一律以内置默认值为准；若读到的本机配置文件里残留这两个键，
     会在加载后静默摘掉（见 ``strip_app_constants_from_file``）。
+
+    损坏容错（P0-3，2026-12-10）：某个配置文件不是合法 JSON / 顶层不是对象时**不再抛异常**
+    （旧行为：``ValueError`` 冒到 ``main``，程序带英文 traceback 起不来），而是
+    ``warnings.warn`` 中文提示 + 把该文件改名留证（``<name>.broken-<时间戳>``，**不删**）
+    + 按「空配置」继续。
     """
     paths = _config_file_paths(config_path)
     overrides: dict = {}
     for path in paths:
-        overrides.update(_read_config_file(path))
+        try:
+            overrides.update(_read_config_file(path))
+        except ValueError as exc:
+            warnings.warn("配置读取失败，按空配置继续：%s" % (exc,), stacklevel=2)
+            # 只对**本机配置文件**改名留证：仓库内的 config.json 是受版本管理的文件，
+            # 绝不能因为读坏就把它挪走（否则用户下次 git status 一脸问号）。
+            if Path(path).name == CONFIG_LOCAL_FILE_NAME:
+                quarantined = _quarantine_broken_config(Path(path))
+                if str(quarantined) != str(path):
+                    warnings.warn("已把损坏的配置文件改名留证：%s" % (quarantined,), stacklevel=2)
+            continue
     # 程序常量强制校正：不是「文件里没有才用默认」，而是「文件里有也丢掉」。
     for name in APP_CONSTANT_FIELD_NAMES:
         overrides.pop(name, None)
@@ -378,9 +476,11 @@ def load_config(config_path: Optional[Union[str, Path]] = None,
         overrides.setdefault("project_root", _default_project_root())
     # 旧配置清理：只动本机配置文件（config.local.json），仓库内的 config.json 一律不改；
     # 静默收敛，不弹窗、不打印，失败也只是「这次没清掉」。
-    for path in paths:
-        if Path(path).name == CONFIG_LOCAL_FILE_NAME:
-            strip_app_constants_from_file(path)
+    # P1-7：只读路径传 ``persist_cleanup=False``，绝不在「状态检测 / dry-run」时写盘。
+    if persist_cleanup:
+        for path in paths:
+            if Path(path).name == CONFIG_LOCAL_FILE_NAME:
+                strip_app_constants_from_file(path)
     cfg = Config(**overrides) if overrides else Config()
     if auto_detect is not None:
         cfg.auto_detect = bool(auto_detect)
@@ -482,7 +582,8 @@ def save_config(config: Config, config_path: Optional[Union[str, Path]] = None) 
         known = {item.name for item in fields(Config)}
         extra = {key: value for key, value in existing.items() if key not in known}
     content = json.dumps({**extra, **payload}, ensure_ascii=False, indent=2) + "\n"
-    target.write_text(content, encoding="utf-8", newline="\n")
+    # P0-3：原子写（同目录 .tmp → fsync → os.replace），半写不会留下截断 JSON。
+    _atomic_write_text(target, content)
     return target
 
 
@@ -504,6 +605,10 @@ def main(argv: list) -> int:
           % (cfg.replay_dir or "未检测到", bool(cfg.replay_dir) and Path(cfg.replay_dir).exists()))
     print("auto_detect  : %s" % cfg.auto_detect)
     print("ui_theme     : %s" % cfg.ui_theme)
+    print("legacy_auth  : allow_legacy_no_token=%s（%s；实时对局页常驻小字会显示当前口径）"
+          % (cfg.allow_legacy_no_token,
+             "兼容 0.1.1 老插件（无鉴权消息会在界面标注）"
+             if cfg.allow_legacy_no_token else "已关闭兼容：v1 无 token 一律拒绝"))
     print("column_layouts: %s"
           % ("、".join("%s(%d 列/顺序%s)" % (
               key, len(item.get("order") or []), "已记" if item.get("order") else "默认")

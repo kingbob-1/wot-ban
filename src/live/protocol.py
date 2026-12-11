@@ -23,10 +23,21 @@
 - ``v=2``（新）：**每条消息都必须带** ``token`` 字段（32 个十六进制字符，由桌面端安装插件时
   生成并写到 ``<游戏目录>/mods/<版本>/wotban_bridge.token``，插件启动时读同目录文件）。
   服务端用 :func:`hmac.compare_digest` 做常量时间比对 —— **禁止用 ``==``** 比对 token。
-- ``v=1``（旧插件，``MOD_VERSION <= 0.1.1``）：不带 ``token``，**不拒绝**，但必须由调用方
+- ``v=1``（旧插件，``MOD_VERSION <= 0.1.1``）：不带 ``token``，**默认不拒绝**，但必须由调用方
   显式标注「无鉴权模式」（:class:`AuthVerdict` 的 ``mode=no_auth``），禁止静默接受。
+  **兼容开关**：``Config.allow_legacy_no_token``（默认 ``True``）关闭后，v1 无 token 消息
+  一律拒绝（:data:`AUTH_REJECT_LEGACY_DISABLED`，中文原因写在 ``detail`` 里）—— 这是
+  「让用户看得见、能关掉」的显式出口，默认关掉会断老用户，⛔ 不得默认 False。
 - ``v=2`` 缺 token / token 格式非法 / token 与服务端不一致 ⇒ **拒绝该条消息**（不抛异常、
   不断开连接，与坏行同口径）。
+
+降级来源（``AuthVerdict.source``）
+---------------------------------
+每次「放行但无鉴权」都会带上来源，供界面常驻小字 / ``stats()["auth"]["degraded_source"]``
+显示「最近一条未鉴权消息是哪种」：
+
+- :data:`AUTH_SOURCE_LEGACY_V1`：老插件发的 v1 消息（协议本身没有 token 字段）；
+- :data:`AUTH_SOURCE_SERVER_NO_TOKEN`：消息带了 token，但本机没有可比对的 token 文件。
 
 为什么不把 token 放 TCP 连接握手而是每行都带：插件侧是「队列 + 断线重连 + 满队列丢最旧」
 的发送模型（``plugin/mod/.../client.py``），一旦丢的是握手行，整条连接就再也发不出有效数据；
@@ -78,6 +89,14 @@ AUTH_OK_SERVER_NO_TOKEN = "ok_server_no_token"
 AUTH_REJECT_MISSING = "reject_token_missing"
 AUTH_REJECT_MALFORMED = "reject_token_malformed"
 AUTH_REJECT_MISMATCH = "reject_token_mismatch"
+#: 本连接已用合法 token 通过鉴权后，又收到「自称 v1 / 无 token」的消息（P0-2：降级不得被洗白）。
+AUTH_REJECT_DOWNGRADE = "reject_token_downgrade"
+#: 关闭老插件兼容（``allow_legacy_no_token=false``）后，v1 无 token 消息的拒绝原因。
+AUTH_REJECT_LEGACY_DISABLED = "reject_legacy_no_token_disabled"
+
+#: 降级来源（``AuthVerdict.source``：界面常驻小字 / ``stats()["auth"]["degraded_source"]``）。
+AUTH_SOURCE_LEGACY_V1 = "v=1（老插件）"
+AUTH_SOURCE_SERVER_NO_TOKEN = "本机无 token"
 
 
 class ProtocolError(ValueError):
@@ -141,10 +160,32 @@ def _clean_text(value: Any, limit: int = 96) -> str:
 
 
 def _as_int(value: Any, default: int = 0) -> int:
+    # bool 是 int 的子类（True == 1）：`"v": true` 会被读成协议 v1 从而绕过 v2 的 token 要求，
+    # 因此整数值字段一律不接受 bool（P0-2，2026-12-10）。
+    if isinstance(value, bool):
+        return default
     try:
         return int(value)
     except (TypeError, ValueError):
         return default
+
+
+def _as_float(value: Any, default: float = 0.0) -> float:
+    """浮点字段兜底（P0-1）：非法/缺失一律返回 ``default``，**绝不抛异常**。
+
+    修复前 ``validate_message`` 里直接 ``float(data.get("ts") or 0.0)``：一条
+    ``{"ts": "abc"}`` 就抛裸 ``ValueError`` 冒到监听线程顶部，把线程打死。
+    """
+    if isinstance(value, bool):
+        return default
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return default
+    # NaN/Inf 会让下游算时间差时得到无意义结果，按缺失处理。
+    if result != result or result in (float("inf"), float("-inf")):
+        return default
+    return result
 
 
 def _as_bool(value: Any, default: bool = False) -> bool:
@@ -183,7 +224,7 @@ def validate_message(data: Dict[str, Any]) -> Dict[str, Any]:
         # v 保留**对端实际发送的版本**（不强行改写），鉴权判定依赖它区分新旧插件。
         "v": version,
         "type": message_type,
-        "ts": float(data.get("ts") or 0.0),
+        "ts": _as_float(data.get("ts"), 0.0),
         # token 只原样带过来给 verify_auth 用，不参与结构校验（格式在 verify_auth 里判）。
         TOKEN_FIELD: _as_text(data.get(TOKEN_FIELD), TOKEN_HEX_LENGTH * 2),
     }
@@ -217,13 +258,26 @@ def validate_message(data: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def decode_message(line: bytes) -> Dict[str, Any]:
+    """一行字节 → 已校验的消息 dict；任何畸形输入都只抛 :class:`ProtocolError`。
+
+    P0-1（2026-12-10）：修复前 ``validate_message`` 里的裸 ``TypeError`` / ``ValueError``
+    （如 ``"ts": "abc"``）会直接冒到监听线程顶部把线程打死。这里把**结构校验**也纳入
+    收口：调用方只需处理 ``ProtocolError`` 一种异常，永远接得到下一行。
+    """
     try:
         data = json.loads(line.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as exc:
         raise ProtocolError("JSON 解析失败：%r" % (exc,)) from exc
+    except RecursionError as exc:  # 1 MB 深嵌套 JSON
+        raise ProtocolError("JSON 嵌套过深：%r" % (exc,)) from exc
     if not isinstance(data, dict):
         raise ProtocolError("消息必须是 JSON 对象")
-    return validate_message(data)
+    try:
+        return validate_message(data)
+    except ProtocolError:
+        raise
+    except (TypeError, ValueError, RecursionError, AttributeError, KeyError) as exc:
+        raise ProtocolError("消息字段类型非法：%r" % (exc,)) from exc
 
 
 # ================================================================ 鉴权
@@ -239,6 +293,8 @@ class AuthVerdict:
     mode: str = AUTH_MODE_UNKNOWN
     reason: str = ""
     detail: str = ""
+    #: 降级来源（仅 ``ok=True, mode=no_auth`` 时有值，见 :data:`AUTH_SOURCE_LEGACY_V1`）。
+    source: str = ""
 
     def __bool__(self) -> bool:  # 便于 `if not verdict:`
         return bool(self.ok)
@@ -281,15 +337,26 @@ def tokens_equal(expected: Any, actual: Any) -> bool:
     return hmac.compare_digest(left, right)
 
 
-def verify_auth(message: Dict[str, Any], expected_token: Any) -> AuthVerdict:
+def verify_auth(message: Dict[str, Any], expected_token: Any,
+                allow_legacy_no_token: bool = True) -> AuthVerdict:
     """判定一条已通过结构校验的消息是否允许进入业务链路。
 
     规则（对应任务口径「兼容降级」）：
     - v2 + 服务端有 token + 相等 → 放行，``mode=token``；
     - v2 + 服务端有 token + 不相等/缺失/格式非法 → **拒绝**；
     - v2 + 服务端无 token（token 文件不在）→ 放行但 ``mode=no_auth``（显式降级）；
-    - v1（旧插件，无 token）→ 放行但 ``mode=no_auth``（显式降级）；
+    - v1（旧插件，无 token）→ 放行但 ``mode=no_auth``（显式降级），``source`` 标成
+      :data:`AUTH_SOURCE_LEGACY_V1`；
     - v1 但带了 token → 按 v2 的 token 规则判定（便于灰度）。
+
+    ``allow_legacy_no_token``（默认 ``True``，对应 ``Config.allow_legacy_no_token``）：
+    ``False`` 时 v1 无 token 消息**一律拒绝**，原因 :data:`AUTH_REJECT_LEGACY_DISABLED`
+    + 中文 ``detail``（供日志 / 界面显示）—— 这是「兼容老插件」可以显式关掉的出口。
+
+    注意（P0-2，2026-12-10）：本函数只判**单条消息**，不知道连接的历史。调用方
+    （``server.py``）必须按连接记鉴权等级：本连接一旦用合法 token 通过过，就不得再接受
+    本连接的降级消息（见 :data:`AUTH_REJECT_DOWNGRADE`）；降级状态也不得被后续合法
+    消息洗白。
     """
     expected = normalize_token(expected_token)
     raw_token = message.get(TOKEN_FIELD) or ""
@@ -303,11 +370,23 @@ def verify_auth(message: Dict[str, Any], expected_token: Any) -> AuthVerdict:
                 reason=AUTH_REJECT_MISSING,
                 detail="协议 v%d 必须携带 token，但该消息没有 %s 字段" % (version, TOKEN_FIELD),
             )
+        if not allow_legacy_no_token:
+            return AuthVerdict(
+                ok=False,
+                mode=AUTH_MODE_UNKNOWN,
+                reason=AUTH_REJECT_LEGACY_DISABLED,
+                detail=(
+                    "已关闭老插件兼容（allow_legacy_no_token=false）：协议 v%d 未携带 token "
+                    "的消息一律拒绝；请安装 1.0.0 新插件（会写 token），或把配置项 "
+                    "allow_legacy_no_token 改回 true" % version
+                ),
+            )
         return AuthVerdict(
             ok=True,
             mode=AUTH_MODE_NO_AUTH,
             reason=AUTH_OK_LEGACY,
             detail="旧版插件（协议 v%d）未携带 token，已按无鉴权模式接收" % version,
+            source=AUTH_SOURCE_LEGACY_V1,
         )
 
     actual = normalize_token(raw_token)
@@ -326,6 +405,7 @@ def verify_auth(message: Dict[str, Any], expected_token: Any) -> AuthVerdict:
             mode=AUTH_MODE_NO_AUTH,
             reason=AUTH_OK_SERVER_NO_TOKEN,
             detail="本机没有可用于比对的 token 文件，已按无鉴权模式接收（请重装插件以生成 token）",
+            source=AUTH_SOURCE_SERVER_NO_TOKEN,
         )
 
     if tokens_equal(expected, actual):

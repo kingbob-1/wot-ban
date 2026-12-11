@@ -666,8 +666,12 @@ def test_partial_replay_outcome_async(qapp, monkeypatch):
 
 
 # ---------------------------------------------------------------- 地图中文名
-def test_map_name_localized(qapp):
-    """「当前对局」显示地图中文名：detail.map_display_name 优先，缺失用 game_names 兜底。"""
+def test_map_name_localized(qapp, real_game_localization):
+    """「当前对局」显示地图中文名：detail.map_display_name 优先，缺失用 game_names 兜底。
+
+    需要真实游戏本地化：``real_game_localization`` 探测不到游戏目录 / ``.mo`` 时 skip
+    （CI 干净克隆无游戏客户端；本机有游戏目录时照常跑）。
+    """
     from src.ui import main_window as main_window_module
 
     pytest.importorskip("src.game_names")
@@ -1006,8 +1010,11 @@ def test_selection_does_not_cover_ban_background(qapp):
         window.close()
 
 
-def test_current_replay_label_contains_recorder_vehicle(qapp):
-    """「当前对局」文案在时间/地图后插入本人本局车名（只显示名称、绝不显示代码）。"""
+def test_current_replay_label_contains_recorder_vehicle(qapp, real_game_localization):
+    """「当前对局」文案在时间/地图后插入本人本局车名（只显示名称、绝不显示代码）。
+
+    需要真实游戏本地化（地图 + 车辆 ``.mo``）：探测不到就 skip，不静默 pass。
+    """
     from src.ui.main_window import MainWindow
 
     pytest.importorskip("src.game_names")
@@ -1041,8 +1048,11 @@ def test_current_replay_label_contains_recorder_vehicle(qapp):
     assert "五式重战" not in label_failed
 
 
-def test_combo_items_include_vehicle_from_filename(qapp):
-    """下拉列表条目：从录像文件名提取车辆代码映射车名；失败不加且绝不显示代码。"""
+def test_combo_items_include_vehicle_from_filename(qapp, real_game_localization):
+    """下拉列表条目：从录像文件名提取车辆代码映射车名；失败不加且绝不显示代码。
+
+    需要真实游戏本地化（地图 + 车辆 ``.mo``）：探测不到就 skip，不静默 pass。
+    """
     from src.ui.main_window import MainWindow
 
     pytest.importorskip("src.game_names")
@@ -1863,7 +1873,8 @@ def test_first_run_confirm_scan_then_update_dialog(qapp, monkeypatch, tmp_path):
             "确认弹窗②后才启动强制更新，且 silent=True（不得弹系统消息框）"
         assert window._first_run_flow_active is False
         assert window._first_run_update_active is True
-        assert "正在下载官方封禁名单" in window.progress_label.text(), window.progress_label.text()
+        assert "正在从包内归档导入官方名单" in window.progress_label.text(), \
+            window.progress_label.text()
     finally:
         window.close()
         service.dispose()
@@ -2706,7 +2717,11 @@ def test_plugin_consent_dialog_wording_and_safe_default(qapp):
     try:
         body = dialog.body_text()
         # 弄红：删掉任意一句 ⇒ 本条红
-        for token in ("不写内存", "不注入", "不承诺零风险", "127.0.0.1:39301",
+        # 2026-12-10：块名/正文由「风险如实说明 + 不承诺零风险」改为「合规边界（如实说明）」，
+        # 断言换成新口径关键词（强度不降：仍是「只读 + 不写内存 + 不注入 + 本机回环 +
+        # 不违反官方准则 + 不提供战斗优势 + 怎么卸载 + 卸载文件名」八项都在）。
+        for token in ("不写内存", "不注入", "合规边界（如实说明）", "不违反官方准则",
+                      "不提供任何战斗优势", "127.0.0.1:39301",
                       "怎么卸载", "wotban_bridge"):
             assert token in body, (token, body)
         # 安全默认：默认焦点 / 默认按钮都在「取消」上，回车不会误装
@@ -2723,7 +2738,8 @@ def test_plugin_consent_dialog_wording_and_safe_default(qapp):
     try:
         text = mismatch.body_text()
         assert "游戏版本已更新到 2.4.3.0" in text, text
-        for token in ("不写内存", "不注入", "不承诺零风险"):
+        # 版本不匹配时正文变短，但「只读 / 不注入 / 合规边界」三要素照旧（2026-12-10 新口径）。
+        for token in ("不写内存", "不注入", "不违反官方准则"):
             assert token in text, (token, text)
     finally:
         mismatch.deleteLater()
@@ -2747,7 +2763,9 @@ def test_plugin_install_requires_consent_and_cancel_writes_nothing(qapp, tmp_pat
             message="插件：未安装")
         install_calls = []
         stub = SimpleNamespace(
-            install_plugin=lambda cfg=None, logger=None: install_calls.append(cfg) or {},
+            # 2026-12-10：安装链路新增 ``cancel_cb``（下载 / 复制分块级取消）；替身按新签名收下。
+            install_plugin=lambda cfg=None, logger=None, cancel_cb=None: (
+                install_calls.append(cfg) or {}),
             detect_plugin_state=lambda cfg=None: page._plugin_state,
         )
         monkeypatch.setattr(live_battle_module, "_plugin_install_module", lambda: stub)

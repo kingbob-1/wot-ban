@@ -19,7 +19,11 @@
 本模块只管一件事：**让用户看得见操作结果**。不含界面装配、不含业务编排。
 
 1. ``StatusHintLabel``：右侧内容区底部那条**四页共用**的轻量提示条
-   （文本非空才显示，无消息时不占空间）；
+   （文本非空才显示）。2026-12-10（P1-7 收尾 + 合规修复）起它是**浮层**：
+   由宿主 ``MainWindow._position_status_hint`` 摆在页脚**第一行固定留白行**里、
+   不参与布局 —— 显隐不会改变 ``page_stack`` 高度（页面不再被挤压 / 抖动），
+   且**永远不与第二行的免责声明矩形相交**（免责声明不可被操作提示遮挡）；
+   无消息时页脚保留一行留白，这是「页面高度恒定」与「免责不可盖」的取舍；
 2. 状态栏消息出口与镜像：``_show_status_message`` 是全窗口**唯一**的临时消息出口
    （既有 20+ 处 ``statusBar().showMessage`` 反过来经 ``messageChanged`` 镜像到提示条）；
 3. 更新失败保留窗口：失败文案在 60 秒内不被扫描 / 查询进度静默覆盖
@@ -56,11 +60,27 @@ class StatusHintLabel(QLabel):
 
     2026-12-01 外壳改造：底部状态栏仍隐藏，但「更新成功 / 失败 / 扫描中 / 已取消」这类
     操作结果必须有可见位置，于是统一显示在录像页这条提示条上（``MainWindow.status_hint``）。
+
+    2026-12-10（P2-2）：构造时就按文本决定可见性 —— ``QLabel("")`` 走的是 QLabel 的
+    构造参数、**绕过**这里重写的 ``setText``，于是空文本的提示条在窗口 show 时会先跟着
+    父窗口显示一次（首屏页脚上方多一条空白行），直到第一条消息出现 / 超时才被隐藏。
+    另外 ``setVisible`` 只在可见性真的变化时调用，避免每条状态消息都白触发一次布局。
     """
 
-    def setText(self, text: Any) -> None:  # noqa: N802 - Qt 命名
-        super().setText("" if text is None else str(text))
+    def __init__(self, text: Any = "", parent: Any = None) -> None:
+        super().__init__("" if text is None else str(text), parent)
         self.setVisible(bool(str(text or "").strip()))
+
+    def setText(self, text: Any) -> None:  # noqa: N802 - Qt 命名
+        value = "" if text is None else str(text)
+        super().setText(value)
+        wanted = bool(value.strip())
+        # 用 isHidden()（显式隐藏态）而不是 isVisible()：父窗口未显示时 isVisible() 恒为 False，
+        # 拿它做比较会在「窗口还藏着的时候清空消息」漏掉 setVisible(False)，窗口一显示就留一条空白。
+        if wanted and self.isHidden():
+            self.setVisible(True)
+        elif not wanted and not self.isHidden():
+            self.setVisible(False)
 
     def clear_text(self) -> None:
         """清空并隐藏（超时 / 切页时用）。"""
@@ -108,14 +128,24 @@ class NoticeMixin:
         self.statusBar().showMessage(message, timeout)
 
     def _on_status_message_changed(self, message: str) -> None:
-        """状态栏消息 → 录像页可见提示条（空消息 = 超时清除，提示条一并隐藏）。"""
+        """状态栏消息 → 录像页可见提示条（空消息 = 超时清除，提示条一并隐藏）。
+
+        P1-7 收尾（2026-12-10）：提示条是**浮层**（不参与布局），文本变化后要让宿主重摆
+        一次几何；宿主没提供 ``_position_status_hint`` 时（例如轻量替身）跳过即可。
+        """
         label = getattr(self, "status_hint", None)
         if label is None:
             return
         try:
             label.setText("" if message is None else str(message))
         except RuntimeError:  # 窗口销毁阶段
-            pass
+            return
+        position = getattr(self, "_position_status_hint", None)
+        if callable(position):
+            try:
+                position()
+            except RuntimeError:  # 窗口销毁阶段
+                pass
 
     def _show_error(self, title: str, message: str) -> None:
         self.statusBar().showMessage("%s：%s" % (title, message), 15000)

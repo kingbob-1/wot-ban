@@ -45,8 +45,14 @@ def msg_db_missing(db_path) -> str:
 
 
 def msg_db_empty() -> str:
-    """库内 0 条记录。"""
-    return "名单库为空：请点击「更新名单」导入 96 期 CSV + 18 期 xlsx 名单（首次约 5-6 分钟）。"
+    """库内 0 条记录。
+
+    2026-12-10：口径与首启弹窗②/`DataStatus.message` 对齐 —— 首次是**从包内归档本地导入**，
+    不再有「在线下载好几分钟」这一步（真正的联网增量在导入之后才发生）。
+    本函数当前全仓无引用（保留 API，避免外部脚本按名导入时炸）。
+    """
+    return ("名单库为空：请点击「更新名单」导入官方名单"
+            "（首次从包内归档本地导入，不需要在线下载）。")
 
 
 def msg_db_ok(records: int, batches: int, latest_day: str = "") -> str:

@@ -76,13 +76,19 @@ def level_for_count(ban_count: int) -> str:
 
 
 def _as_index(ban_index: Any = None, conn: Any = None) -> BanIndex:
-    """把调用方传入的索引/连接归一为 ``BanIndex``（应用层契约两种都传）。"""
+    """把调用方传入的索引/连接归一为「可 lookup 的名单索引」。
+
+    审计 P1-3：旧实现在两者都为空时会 ``load_ban_index(None)`` → ``db.connect()`` 打开
+    **真实库**、建表建索引、建全量索引（约 3.4 s / 65 MB），返回的索引还持有那个连接
+    且**永不关闭**；中间还有一句 ``if conn is None and ban_index is None: conn = None``
+    的死代码。现在缺参立刻抛 ``ValueError``，让「漏传」在调用点暴露，而不是静默付代价。
+    """
     if isinstance(ban_index, BanIndex):
         return ban_index
-    if ban_index is not None and hasattr(ban_index, "lookup"):
+    if ban_index is not None and callable(getattr(ban_index, "lookup", None)):
         return ban_index
-    if conn is None and ban_index is None:
-        conn = None
+    if conn is None:
+        raise ValueError("match_replay/match_players 需要传入 ban_index 或 conn（不能都为空）")
     return load_ban_index(conn)
 
 
@@ -124,11 +130,18 @@ def match_replay(detail: Any, ban_index: Any = None, conn: Any = None) -> list:
     """匹配一局录像的全部参战玩家（应用层契约主入口）。
 
     detail: ``models.ReplayDetail``（也接受带 ``players`` 属性的对象）。
-    ban_index: ``load_ban_index`` 返回的索引；为空时用 conn / 默认库现建。
+    ban_index: ``load_ban_index`` 返回的索引；为空时必须给 ``conn``（两者皆空抛 ``ValueError``，
+               见 ``_as_index``：不再静默打开默认库建索引）。
     """
     players = list(getattr(detail, "players", None) or [])
     index = _as_index(ban_index, conn)
-    partial = bool(getattr(detail, "is_partial", False)) or (getattr(detail, "block_count", 2) or 2) < 2
+    # partial 判定：数据块 < 2 即 partial（旧写法 ``x or 2`` 把 0 当 2 ⇒ 0 反被判成非 partial，
+    # 与 models.ReplayDetail.is_partial 的语义相反，见审计 P2-15）。
+    try:
+        block_count = int(getattr(detail, "block_count", 2) or 0)
+    except (TypeError, ValueError):
+        block_count = 2
+    partial = bool(getattr(detail, "is_partial", False)) or block_count < 2
     return [match_player(player, index, partial_replay=partial) for player in players]
 
 

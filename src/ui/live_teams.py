@@ -179,6 +179,25 @@ def _player_team(player: Any) -> Optional[int]:
     return _to_int(_field(player, "team"))
 
 
+def _same_font(first: Any, second: Any) -> bool:
+    """两个 ``QFont`` 是否等价（族名 / 字号 / 粗细 / 斜体；P1-4 幂等判断用）。
+
+    只用 ``QFont`` 的公开取值比较，不比较内部缓存对象；任一侧不是字体 / 取不到值时
+    一律返回 False（宁可多做一次刷新，也不能漏刷）。
+    """
+    if first is None or second is None:
+        return False
+    try:
+        return (
+            str(first.family()) == str(second.family())
+            and abs(float(first.pointSizeF()) - float(second.pointSizeF())) < 0.01
+            and int(first.weight()) == int(second.weight())
+            and bool(first.italic()) == bool(second.italic())
+        )
+    except (AttributeError, TypeError, ValueError, RuntimeError):
+        return False
+
+
 # ---------------------------------------------------------------- 本人识别（§2.10）
 @dataclass
 class SelfIdentity:
@@ -579,10 +598,17 @@ class TeamTableModel(QAbstractTableModel):
 
     # ------------------------------------------------------------ 数据 / 筛选 / 排序
     def set_base_font(self, font: Any) -> None:
-        """设置当前密度字号（加粗行从它克隆，保证字号不被 FontRole 重置）。"""
-        if font is not None:
-            self._base_font = QFont(font)
-            self._emit_changed()
+        """设置当前密度字号（加粗行从它克隆，保证字号不被 FontRole 重置）。
+
+        2026-12-10（P1-4）：**字号没变就不发整表 ``dataChanged``** —— 原实现每次
+        ``apply_density`` 都无条件重发，一次筛选 / 一次 resize 会把整张表刷好几遍。
+        """
+        if font is None:
+            return
+        if self._base_font is not None and _same_font(self._base_font, font):
+            return
+        self._base_font = QFont(font)
+        self._emit_changed()
 
     def set_players(self, players: list, self_identity: Optional[SelfIdentity] = None,
                     nickname_overrides: Optional[dict] = None) -> None:
@@ -644,6 +670,10 @@ class TeamTableModel(QAbstractTableModel):
         self.endResetModel()
 
     # ------------------------------------------------------------ 只读查询
+    def is_user_sorted(self) -> bool:
+        """当前排序链是否来自用户点表头（False = 内置默认链「封禁次数降序」）。"""
+        return bool(self._user_sorted)
+
     def player_at(self, row: int) -> Any:
         if 0 <= row < len(self._players):
             return self._players[row]
@@ -800,12 +830,19 @@ class TeamBlock(QFrame):
     """一侧队伍块：队伍头（队名 + 人数/命中 + 排序提示）+ 7 列表格 + 占位态。"""
 
     player_selected = Signal(object) if Signal is not None else None
+    # 用户点表头排序后发一次（面板据此刷新底部汇总里的「按 X ↑/↓」，P2-1 第二步）。
+    sort_changed = Signal() if Signal is not None else None
 
     def __init__(self, side: str, parent: Any = None) -> None:
         super().__init__(parent)
         self.side = "own" if side == "own" else "enemy"
         self.setObjectName("TeamCard")
         self._min_height_applied = False
+        # 密度幂等缓存（P1-4）：(行高, 字号) 没变就不动模型 / 表头（避免整表 dataChanged）。
+        self._density_state: Any = None
+        # 排序 / 筛选重建（model reset）期间的选中保持：重建前记住玩家，重建后按对象找回。
+        self._resetting = False
+        self._selected_before_reset: Any = None
         self.model = TeamTableModel(self.side, self)
         self._build_ui()
         self._connect_signals()
@@ -885,6 +922,10 @@ class TeamBlock(QFrame):
     def _connect_signals(self) -> None:
         self.table.selectionModel().currentRowChanged.connect(self._on_current_row_changed)
         self.table.horizontalHeader().sortIndicatorChanged.connect(self._on_sort_indicator_changed)
+        # 排序 / 筛选都是 beginResetModel/endResetModel：视图会在 reset 时把当前行清成
+        # 无效 ⇒ 先记住玩家、reset 完按对象找回来（P2-1：点表头排序不再清空右侧明细）。
+        self.model.modelAboutToBeReset.connect(self._on_model_about_to_be_reset)
+        self.model.modelReset.connect(self._on_model_reset)
 
     def default_title(self) -> str:
         # 颜色语义固定：我方 = 绿、敌方 = 红，与游戏内红绿阵营无关（用户原话「无论红绿」）。
@@ -925,8 +966,21 @@ class TeamBlock(QFrame):
         self.meta_label.setText(text)
 
     # ------------------------------------------------------------ 密度 / 列宽
-    def apply_density(self, row_height: int, font_pt: float) -> None:
-        self.table.verticalHeader().setDefaultSectionSize(int(row_height))
+    def apply_density(self, row_height: int, font_pt: float) -> bool:
+        """落行高 + 字号 + 表头高度；**参数没变就什么都不做**（P1-4 幂等）。返回是否真的落了。
+
+        原实现每次调用都 ``model.set_base_font``（整表 ``dataChanged``）+ 重设字体 +
+        重算表头高度：一次 resize 事件固定 8 次这样的全量刷新，拖动窗口/提示条显隐时
+        表格必然闪。现在把 (行高, 字号) 做成幂等档位：只有真的变了才动模型。
+        """
+        row_height = int(row_height)
+        font_pt = float(font_pt)
+        state = (row_height, round(font_pt, 2))
+        if self._density_state == state:
+            return False
+        self._density_state = state
+        if int(self.table.verticalHeader().defaultSectionSize()) != row_height:
+            self.table.verticalHeader().setDefaultSectionSize(row_height)
         # 密度变化会触发 QSS 重抛光（会把控件字体重置回样式表默认字号）：先完成重抛光，
         # 再设置字号，保证此处设置的字号不被样式表覆盖。
         density = density_name_for(font_pt)
@@ -937,7 +991,7 @@ class TeamBlock(QFrame):
                 style.unpolish(widget)
                 style.polish(widget)
         font = QFont(theme.FONT_FAMILY)
-        font.setPointSizeF(float(font_pt))
+        font.setPointSizeF(font_pt)
         header_font = QFont(font)
         header_font.setBold(True)
         self.model.set_base_font(font)
@@ -948,11 +1002,18 @@ class TeamBlock(QFrame):
         relayout = getattr(header, "relayout_height", None)
         if callable(relayout):
             relayout()
+        return True
 
-    def apply_column_widths(self, widths: dict) -> None:
+    def apply_column_widths(self, widths: dict) -> bool:
+        """按 key 落 7 列宽；**宽度没变就不 setColumnWidth**（P1-4 幂等）。返回是否有改动。"""
+        changed = False
         for column in TEAM_COLUMNS:
-            self.table.setColumnWidth(COLUMN_INDEX[column["key"]],
-                                      int(widths[column["key"]]))
+            key = column["key"]
+            width = int(widths[key])
+            if int(self.table.columnWidth(COLUMN_INDEX[key])) != width:
+                self.table.setColumnWidth(COLUMN_INDEX[key], width)
+                changed = True
+        return changed
 
     def viewport_height_hint(self) -> int:
         """自算「表格可视区高」（表高 − 表头 − 横向滚动条）；不读滞后一帧的视口几何。"""
@@ -991,8 +1052,39 @@ class TeamBlock(QFrame):
         self.table.horizontalHeader().viewport().update()
 
     # ------------------------------------------------------------ 交互
+    def _on_model_about_to_be_reset(self) -> None:
+        """重建（排序 / 筛选 / 换局）前记住当前选中玩家，便于 reset 后按对象找回。"""
+        self._resetting = True
+        self._selected_before_reset = self.current_player()
+
+    def _on_model_reset(self) -> None:
+        """重建完成：把重建前的选中玩家找回来（还在可见行里才恢复，绝不乱跳）。
+
+        P2-1：点表头排序会触发 ``model.sort`` → ``beginResetModel``，视图随即把当前行
+        清成无效并发 ``currentRowChanged(invalid)``。原实现把这个「无效」当成用户清空
+        选中 ⇒ 右侧明细被清空且不恢复。现在：重建期间的「无效」一律不发信号，重建后
+        按玩家对象恢复到新行号；玩家被筛掉时什么都不发，由页面 ``_reselect`` 兜底。
+        """
+        self._resetting = False
+        player = self._selected_before_reset
+        self._selected_before_reset = None
+        if player is None:
+            return
+        if self.model.row_for_player(player) >= 0:
+            self.select_player(player)
+
+    def current_player(self) -> Any:
+        """当前选中行对应的玩家（无选中 / 行号失效返回 None）。"""
+        index = self.table.currentIndex()
+        if index is None or not getattr(index, "isValid", lambda: False)():
+            return None
+        return self.model.player_at(index.row())
+
     def _on_current_row_changed(self, current: Any, _previous: Any = None) -> None:
         if self.player_selected is None:
+            return
+        if self._resetting:
+            # 模型重建过程中的「清空选中」是 Qt 行为，不是用户操作：不要拿它去清明细。
             return
         if current is None or not getattr(current, "isValid", lambda: False)():
             self.player_selected.emit(None)
@@ -1004,6 +1096,18 @@ class TeamBlock(QFrame):
             return
         arrow = "↑" if order == Qt.SortOrder.AscendingOrder else "↓"
         self.sort_label.setText("按 %s %s" % (TEAM_COLUMNS[int(column)]["title"], arrow))
+        # 底部汇总里的排序口径必须跟着变（P2-1：不能一边按车型排序、一边写「默认封禁次数」）。
+        if self.sort_changed is not None:
+            try:
+                self.sort_changed.emit()
+            except RuntimeError:  # 宿主已销毁
+                pass
+
+    def sort_hint_text(self) -> str:
+        """底部汇总用的排序口径：用户没点过表头 = 内置默认链。"""
+        if not self.model.is_user_sorted():
+            return DEFAULT_SUMMARY_SORT_HINT
+        return self.sort_label.text()
 
     def select_player(self, player: Any) -> int:
         row = self.model.row_for_player(player)
@@ -1020,15 +1124,24 @@ class TeamBlock(QFrame):
 
 
 # ---------------------------------------------------------------- 汇总文案
+# 底部汇总里的排序口径：用户没点过表头时就用这一句（P2-1 修复前是硬编码，点了表头也不变）。
+DEFAULT_SUMMARY_SORT_HINT = "默认按封禁次数降序"
+
+
 def live_summary_text(total: int, hits: int, id_hits: int, nickname_hits: int,
                       yellow: int, red: int, own_total: int, enemy_total: int,
                       visible_count: Optional[int] = None, degraded_note: str = "",
-                      ended: bool = False) -> str:
-    """页面底部汇总（信息量与录像页对齐：命中构成 / 敌我人数 / 排序 / 筛选 / 降级 / 结束）。"""
+                      ended: bool = False, sort_hint: str = "") -> str:
+    """页面底部汇总（信息量与录像页对齐：命中构成 / 敌我人数 / 排序 / 筛选 / 降级 / 结束）。
+
+    ``sort_hint`` 传当前实际排序口径（``TeamBlock.sort_hint_text()``）；不传时仍是默认链
+    文案，既有调用 / 断言（「默认按封禁次数降序」）保持不变。
+    """
+    hint = str(sort_hint or "").strip() or DEFAULT_SUMMARY_SORT_HINT
     text = ("本局 %d 人 · 命中 %d 人（ID 确认 %d / 昵称匹配 %d / 黄标 %d / 红标 %d）"
-            " · 我方 %d 人 / 敌方 %d 人 · 默认按封禁次数降序"
+            " · 我方 %d 人 / 敌方 %d 人 · %s"
             % (int(total), int(hits), int(id_hits), int(nickname_hits),
-               int(yellow), int(red), int(own_total), int(enemy_total)))
+               int(yellow), int(red), int(own_total), int(enemy_total), hint))
     if visible_count is not None and int(visible_count) != int(total):
         text += " · 当前筛选显示 %d 人" % int(visible_count)
     note = str(degraded_note or "").strip()
@@ -1057,6 +1170,8 @@ class LiveTeamsPanel(QWidget):
         self._degraded_note = ""
         self._last_selected_player: Any = None
         self._interactions_connected = False
+        # P1-4：上一轮「密度 / 列宽」用的几何签名；完全没变就直接跳过整轮重排。
+        self._density_signature: Any = None
         # 列布局存储（None = 按宿主窗口的 service.cfg 解析；测试 / 脚本可显式注入）
         self._layout_store = layout_store
         self._build_ui()
@@ -1153,6 +1268,8 @@ class LiveTeamsPanel(QWidget):
         for block in (self.own_block, self.enemy_block):
             block.table.clicked.connect(
                 lambda index, b=block: self._on_cell_clicked(b, index))
+            if block.sort_changed is not None:
+                block.sort_changed.connect(self.refresh_summary)
 
     def _apply_custom_widths(self, widths: dict) -> None:
         """按用户设定列宽铺满两侧（原因列吃剩余宽；每块按自己的可用宽算）。"""
@@ -1254,7 +1371,11 @@ class LiveTeamsPanel(QWidget):
                     own_team: Optional[int], ended: bool = False,
                     degraded_note: str = "", nickname_overrides: Optional[dict] = None) -> None:
         """填左右两块；``identity`` 只用于我方块「本人加粗」，不改左右归属；
-        ``nickname_overrides`` 为「对象 -> 昵称显示文案」映射（机器人/匿名占位，只影响显示）。"""
+        ``nickname_overrides`` 为「对象 -> 昵称显示文案」映射（机器人/匿名占位，只影响显示）。
+
+        P1-3：``TeamBlock.set_players`` 内部已经按**当前筛选条件**重建过一次模型（含占位态与
+        页切换），这里不再调 ``apply_filters()``（那是第二遍全量重建），只刷新汇总。
+        """
         self._identity = identity if identity is not None else SelfIdentity()
         self._own_team = own_team
         self._ended = bool(ended)
@@ -1265,7 +1386,7 @@ class LiveTeamsPanel(QWidget):
         self.own_block.set_players(own_players, effective, overrides)
         self.enemy_block.set_players(enemy_players, self._identity, overrides)
         self.stack.setCurrentIndex(1)
-        self.apply_filters()
+        self.refresh_summary()
         self._apply_density_and_widths()
 
     def _resolve_own_identity(self, identity: SelfIdentity, own_players: list) -> tuple:
@@ -1310,6 +1431,11 @@ class LiveTeamsPanel(QWidget):
 
     # ------------------------------------------------------------ 筛选 / 汇总
     def apply_filters(self) -> int:
+        """按筛选控件重建两侧可见行（每侧一次 ``modelReset``）+ 刷新汇总。
+
+        P1-3：这里**不再**调 ``_apply_density_and_widths()`` —— 筛选不改变可用宽，行高 /
+        字号 / 列宽一点都不需要重算（原实现因此每次筛选多跑 2 遍 × 8 次 ``apply_density``）。
+        """
         level_index = self.level_combo.currentIndex()
         if 0 <= level_index < len(LEVEL_FILTER_VALUES):
             level = LEVEL_FILTER_VALUES[level_index]
@@ -1324,7 +1450,6 @@ class LiveTeamsPanel(QWidget):
             block._sync_placeholder()
             block.stack.setCurrentIndex(1 if block.model.visible_count() else 0)
         self.refresh_summary()
-        self._apply_density_and_widths()
         return self.visible_count()
 
     def refresh_summary(self) -> None:
@@ -1352,7 +1477,8 @@ class LiveTeamsPanel(QWidget):
             yellow=yellow, red=red,
             own_total=self.own_block.model.total_count(),
             enemy_total=self.enemy_block.model.total_count(),
-            visible_count=visible, degraded_note=self._degraded_note, ended=self._ended))
+            visible_count=visible, degraded_note=self._degraded_note, ended=self._ended,
+            sort_hint=self.own_block.sort_hint_text()))
         self.own_block.update_meta(self.own_block.model.total_count(), own_stats["hits"],
                                    own_stats["red"], own_stats["yellow"],
                                    self.own_block.model.visible_count(), self._ended)
@@ -1380,14 +1506,37 @@ class LiveTeamsPanel(QWidget):
         return self.own_block.model.visible_count() + self.enemy_block.model.visible_count()
 
     # ------------------------------------------------------------ 密度 / 列宽
-    def _apply_density_and_widths(self) -> None:
+    def _density_geometry(self, rows: int, custom: dict) -> tuple:
+        """本轮重排要用的几何指纹：任一项变了才值得重排（P1-4 的关键去重手段）。"""
+        own, enemy = self.own_block, self.enemy_block
+        return (
+            int(own.table.width()), int(own.table.height()),
+            int(enemy.table.width()), int(enemy.table.height()),
+            int(own.table.horizontalHeader().height()),
+            int(rows),
+            tuple(sorted((str(key), int(value)) for key, value in (custom or {}).items())),
+        )
+
+    def _apply_density_and_widths(self, force: bool = False) -> bool:
+        """按当前几何重算行高 / 字号 / 列宽；**几何没变就直接返回**（P1-4）。
+
+        返回是否真的跑了一轮重排。原实现每个 ``resizeEvent`` 都要跑「2 遍 × 2 侧 × 2 次
+        ``apply_density``」；窗口拖动、提示条显隐、切页都会连续投递 resize，表格因此反复
+        整表 ``dataChanged`` + 表头重算。现在两道闸：
+        ① 本方法的几何指纹（宽 / 高 / 行数 / 自定义列宽）没变 ⇒ 整轮跳过；
+        ② 真跑时 ``apply_density`` / ``apply_column_widths`` 自身也是幂等的（参数没变不动）。
+        """
         blocks = (self.own_block, self.enemy_block)
         binder = getattr(self, "_layout", None)
+        rows = max(1, self.own_block.model.rowCount(), self.enemy_block.model.rowCount())
+        custom = binder.custom_widths() if binder is not None else {}
+        signature = self._density_geometry(rows, custom)
+        if not force and signature == self._density_signature:
+            return False
+        self._density_signature = signature
         # 这一段全是**程序化**改列宽（随窗口尺寸 / 密度重算）：必须屏蔽列布局记录，
         # 否则「窗口一变大」就会被当成「用户改过列宽」写进配置。
         with (binder.suspended() if binder is not None else contextlib.nullcontext()):
-            rows = max(1, self.own_block.model.rowCount(), self.enemy_block.model.rowCount())
-            custom = binder.custom_widths() if binder is not None else {}
             row_height = self.own_block.table.verticalHeader().defaultSectionSize()
             # 两轮（2026-12-01：表头改成双行后**必须**先定表头再算行高）：
             #   ① 按可用宽选字号 ⇒ 落表头字体与（双行）表头高度；
@@ -1409,6 +1558,7 @@ class LiveTeamsPanel(QWidget):
                     widths = (column_widths_from(custom, available) if custom
                               else column_widths_for(available))
                     block.apply_column_widths(widths)
+        return True
 
     def _viewport_height_for_rows(self) -> int:
         """按当前几何自算「表格可视区高」（已扣表头与横向滚动条；不读滞后视口值）。"""
@@ -1423,6 +1573,12 @@ class LiveTeamsPanel(QWidget):
         return max(0, int(height))
 
     def resizeEvent(self, event: Any) -> None:  # noqa: N802 - Qt 命名
+        """几何变化：重算行高 / 列宽（几何指纹没变时内部直接返回，不再重复整表刷新）。
+
+        2026-12-10（P1-4/P1-7）：原实现每个 resize 事件固定跑 8 次 ``apply_density``
+        （含整表 ``dataChanged``）。提示条显隐只改高度，现在只会重算行高；列宽 / 字号
+        没变就不动（见 ``_apply_density_and_widths`` 的两道闸）。
+        """
         super().resizeEvent(event)
         self._apply_density_and_widths()
 
@@ -1465,7 +1621,9 @@ class LiveTeamsPanel(QWidget):
         """主题切换：队伍底色 / 封禁色重新取色，表头/QSS 由全局样式重刷。"""
         self.own_block.refresh_theme()
         self.enemy_block.refresh_theme()
-        self._apply_density_and_widths()
+        # 主题切换不改几何，但需要按新配色重新落一遍行高 / 列宽（force 越过几何指纹闸）。
+        self._density_signature = None
+        self._apply_density_and_widths(force=True)
         self.update()
 
 

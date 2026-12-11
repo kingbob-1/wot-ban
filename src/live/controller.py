@@ -24,13 +24,22 @@
   - ``status_changed(str)``：``"listening:<port>"`` / ``"stopped"`` / ``"error:<中文>"``；
   - ``auth_state_changed(str)``（2026-12-01 新增）：``"token"`` / ``"no_auth:<中文原因>"``
     —— 回环鉴权状态；``no_auth`` 表示**放行但无鉴权**（旧插件或本机没有 token 文件），
-    界面应据此显式标注，不能当作正常状态。老页面不连这个信号也不受影响。
+    界面应据此显式标注，不能当作正常状态。P0-2 尾巴（2026-12-10）：降级时 payload 末尾带
+    ``（本局已接收 N 条未鉴权消息；最近来源：v=1（老插件））``，且**每新增一条未鉴权消息
+    都会再发一次**，界面常驻小字的计数不会停住。老页面不连这个信号也不受影响。
 - 方法：
   - ``start(port=39301) -> bool``：启动（同步 bind，端口冲突返回 False 并发出 ``error:<中文>``）；
   - ``stop()``；
   - ``is_running() -> bool``；
   - ``latest_battle() -> dict | None``（最新一局，含 ``ended`` 标记；无则 None）；
-  - ``auth_mode() -> str`` / ``auth_note() -> str``（鉴权只读状态，界面可直接展示）。
+  - ``auth_mode() -> str`` / ``auth_note() -> str``（鉴权只读状态，界面可直接展示）；
+  - ``degraded_count() -> int``（P0-2：本局「未鉴权放行」的消息条数，>0 时状态栏必须常驻显示）；
+  - ``auth_detail() -> dict``（P0-2 尾巴：``mode`` / ``degraded_count`` /
+    ``degraded_source`` / ``allow_legacy_no_token`` / ``note``，界面一次拿全）；
+  - ``allow_legacy_no_token() -> bool``（兼容开关当前状态；``False`` = v1 无 token 一律拒）；
+  - 存活看门狗（P0-1）：``status()`` 每次读取都会比对监听线程是否还活着，
+    线程已死而状态仍停在 ``listening:`` 时自动改成 ``error:<中文原因>`` 并再发一次
+    ``status_changed``（界面不会永久假报「监听中」）。
 
 实现要点
 --------
@@ -77,6 +86,7 @@ class LiveBattleController(QObject):
         logger: Any = None,
         token: Optional[str] = None,
         token_provider: Optional[Callable[[], Optional[str]]] = None,
+        allow_legacy_no_token: bool = True,
     ) -> None:
         super().__init__(parent)
         self._logger = logger or get_logger("live.controller")
@@ -93,6 +103,7 @@ class LiveBattleController(QObject):
             port=int(port),
             on_message=self._on_server_message,
             logger=self._logger,
+            allow_legacy_no_token=bool(allow_legacy_no_token),
             **kwargs,
         )
 
@@ -129,6 +140,8 @@ class LiveBattleController(QObject):
         return self._server.port
 
     def status(self) -> str:
+        """当前桥接状态；读取时先做存活看门狗（P0-1），界面不会假报「监听中」。"""
+        self._guard_listener_alive()
         with self._lock:
             return self._status
 
@@ -140,30 +153,83 @@ class LiveBattleController(QObject):
         """中文鉴权说明（``no_auth`` 时说明缺什么，可直接展示）。"""
         return self._server.auth_note()
 
+    def degraded_count(self) -> int:
+        """本局「未鉴权放行」的消息条数（P0-2：>0 时界面必须常驻显示）。"""
+        return self._server.degraded_count()
+
+    def allow_legacy_no_token(self) -> bool:
+        """老插件兼容开关当前状态（``False`` = v1 无 token 消息一律拒绝）。"""
+        return self._server.allow_legacy_no_token()
+
+    def last_degraded_source(self) -> str:
+        """最近一条未鉴权消息的来源（``"v=1（老插件）"`` / ``"本机无 token"``；无则空串）。"""
+        return self._server.last_degraded_source()
+
+    def auth_detail(self) -> Dict[str, Any]:
+        """鉴权状态一次性取全（P0-2 尾巴：界面常驻小字用）。
+
+        返回 ``{mode, note, degraded_count, degraded_source, allow_legacy_no_token}``；
+        其中 ``degraded_source`` 是最近一条未鉴权消息的来源（``v=1（老插件）`` /
+        ``本机无 token``），``allow_legacy_no_token`` 是兼容开关当前值。
+        """
+        return {
+            "mode": self._server.auth_mode(),
+            "note": self._server.auth_note(),
+            "degraded_count": self._server.degraded_count(),
+            "degraded_source": self._server.last_degraded_source(),
+            "allow_legacy_no_token": self._server.allow_legacy_no_token(),
+        }
+
     def stats(self) -> Dict[str, Any]:
         return {"status": self.status(), "server": self._server.stats()}
 
     # ------------------------------------------------------------ 内部
+    def _guard_listener_alive(self) -> None:
+        """存活看门狗（P0-1）：线程死了但状态还停在 ``listening:`` ⇒ 纠正成 ``error:``。
+
+        修复前监听线程被一条畸形消息打死，``is_running()`` 变 False，但 ``_status`` 仍是
+        「listening:39301」，界面永久显示「监听中 · 127.0.0.1:39301」，用户以为在等对局。
+        """
+        with self._lock:
+            current = self._status
+        if not current.startswith("listening:"):
+            return
+        if self._server.is_running:
+            return
+        reason = self._server.last_error() or "监听线程已退出（请重启监听）"
+        self._set_status("error:%s" % reason)
+
     def _on_server_message(self, kind: str, payload: Dict[str, Any]) -> None:
         if kind == "battle_start":
             self.battle_started.emit(payload)
         elif kind == "battle_end":
             self.battle_ended.emit(payload)
-        elif kind in ("auth_warning", "auth_rejected"):
+        elif kind in ("auth_warning", "auth_rejected", "auth_degraded"):
             # 鉴权降级/拒绝：属于安全相关状态，提升为独立信号（老页面不连也不报错）。
-            self._logger.warning("对局中鉴权事件：%s %s", kind, payload.get("detail", ""))
+            # 首条降级 / 拒绝用 WARNING；后续降级只刷新计数，用 INFO（不刷屏）。
+            if kind == "auth_degraded":
+                self._logger.info("对局中鉴权事件：%s %s", kind, payload.get("detail", ""))
+            else:
+                self._logger.warning("对局中鉴权事件：%s %s", kind, payload.get("detail", ""))
             self._report_auth(force=True)
         else:
             self._logger.debug("忽略事件：%s", kind)
 
     def _report_auth(self, force: bool = False) -> None:
-        """把鉴权状态作为一个独立信号发出去（同一状态只发一次，除非 ``force``）。"""
+        """把鉴权状态作为一个独立信号发出去（同一状态只发一次，除非 ``force``/降级计数变了）。"""
         mode = self._server.auth_mode()
         note = self._server.auth_note()
-        if mode == "token":
+        degraded = self._server.degraded_count()
+        source = self._server.last_degraded_source()
+        if mode == "token" and not degraded:
             text = "token"
         else:
             text = "no_auth:%s" % (note or "本机未配置 token")
+        # P0-2：降级条数 + 最近来源进 payload 文案 ⇒ 状态栏常驻可见，
+        # 且每次新增一条未鉴权消息都会再发一次信号（server 侧每条降级消息都通知）。
+        if degraded:
+            text = "%s（本局已接收 %d 条未鉴权消息；最近来源：%s）" % (
+                text, degraded, source or "老插件或未带 token")
         with self._lock:
             if not force and text == self._auth_reported:
                 return

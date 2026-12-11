@@ -297,6 +297,10 @@ def test_public_reimports_survive_split():
 
     判据 / 弄红：把 ``StatusHintLabel`` 从 ``main_window`` 的 import 行删掉 ⇒
     ``from src.ui.main_window import StatusHintLabel`` 抛 ImportError ⇒ 红。
+
+    末两条断言依赖真实游戏本地化（``99_poland`` → ``斯杜季昂奇``）：无游戏客户端
+    （CI 干净克隆）时会 skip —— 因此本用例只保留与游戏无关的 import 契约，那两条拆到
+    ``test_localized_names_after_split``（P2-2，2026-12-10 审计：不要把整条用例一起跳过）。
     """
     from src.ui import main_window as main_window_module
 
@@ -306,6 +310,16 @@ def test_public_reimports_survive_split():
         "latest": "刷新录像", "all": "全部录像", "file": "手动选择",
     }
     assert main_window_module.FIRST_RUN_FLOW_META_KEY == "first_run_flow_done"
+
+
+def test_localized_names_after_split(real_game_localization):
+    """拆分后仍可按类访问本地化入口（依赖真实游戏本地化 ⇒ CI 干净克隆 skip、不静默 pass）。
+
+    P2-2：这原先是 ``test_public_reimports_survive_split`` 的末两条断言，真正依赖游戏
+    本地化资源；拆出来单独守，前 5 条与游戏无关的 import 契约就能在 CI 上永远跑。
+    """
+    from src.ui import main_window as main_window_module
+
     # classmethod 经混入继承后仍可按类访问（既有测试直接这样调）
     assert main_window_module.MainWindow._localized_map_name("99_poland") == "斯杜季昂奇"
     assert main_window_module.MainWindow._game_vehicle_name("") == ""

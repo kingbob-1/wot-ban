@@ -45,8 +45,9 @@ from pathlib import Path
 from typing import Any, Optional
 
 try:
-    from PySide6.QtCore import QPointF, QRectF, Qt
-    from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen
+    from PySide6.QtCore import QEvent, QPointF, QRectF, Qt
+    from PySide6.QtGui import (QColor, QFont, QFontMetrics, QPainter, QPainterPath,
+                               QPen, QPixmap)
     from PySide6.QtWidgets import (
         QFrame,
         QHBoxLayout,
@@ -56,8 +57,8 @@ try:
         QWidget,
     )
 except ImportError:  # 便于无 PySide6 环境下静态检查（与 analysis_page 同一写法）
-    QPointF = QRectF = Qt = None  # type: ignore[assignment]
-    QColor = QFont = QFontMetrics = QPainter = QPainterPath = QPen = None  # type: ignore[assignment]
+    QEvent = QPointF = QRectF = Qt = None  # type: ignore[assignment]
+    QColor = QFont = QFontMetrics = QPainter = QPainterPath = QPen = QPixmap = None  # type: ignore[assignment]
     QFrame = QLabel = QSizePolicy = QWidget = object  # type: ignore[assignment]
     QHBoxLayout = QVBoxLayout = object  # type: ignore[assignment]
 
@@ -248,6 +249,11 @@ class ChartWidget(QWidget):
         self._hover_index: Optional[int] = None
         self._hover_pos: Optional[QPointF] = None
         self._empty_text = self.empty_text_default
+        # 静态层缓存（2026-12-10 收尾：ui-b P1-3）—— 不随 hover 变化的部分只画一次。
+        self._static_pixmap: Any = None
+        self._static_key: Any = None
+        self._static_dirty = True
+        self._static_render_count = 0
 
     # ------------------------------------------------------------ 数据 / 状态
     def has_data(self) -> bool:
@@ -257,7 +263,7 @@ class ChartWidget(QWidget):
     def set_empty_text(self, text: str) -> None:
         """空态文案（整页空库 / 筛选后为空 / 样本不足各有不同说法）。"""
         self._empty_text = str(text or self.empty_text_default)
-        self.update()
+        self._invalidate_static()
 
     def empty_text(self) -> str:
         return self._empty_text
@@ -339,14 +345,82 @@ class ChartWidget(QWidget):
         font.setBold(bool(bold))
         return font
 
+    # ------------------------------------------------------------ 静态层缓存
+    def static_render_count(self) -> int:
+        """静态层**真正重画**的累计次数（命中缓存时不变；判据与性能观测用）。"""
+        return int(self._static_render_count)
+
+    def static_pixmap(self) -> Any:
+        """当前静态层位图（还没画过 / 已作废时为 ``None``）。"""
+        return self._static_pixmap
+
+    def _static_cache_key(self) -> tuple:
+        """静态层缓存键：**像素尺寸 + 设备像素比**（任一变化都必须重建）。"""
+        try:
+            dpr = float(self.devicePixelRatioF())
+        except (AttributeError, RuntimeError):
+            dpr = 1.0
+        if dpr <= 0:
+            dpr = 1.0
+        return (max(1, int(self.width())), max(1, int(self.height())), round(dpr, 4))
+
+    def _invalidate_static(self, *, repaint: bool = True) -> None:
+        """作废静态层缓存（数据 / 尺寸 / 主题 / DPI 变化时调用）。
+
+        ``repaint=False`` 用在 Qt 已经在安排重绘的事件里（``resizeEvent`` /
+        ``changeEvent``），避免多做一次 ``update()``。
+        """
+        self._static_dirty = True
+        self._static_pixmap = None
+        if repaint:
+            self.update()
+
+    def _ensure_static_pixmap(self) -> Any:
+        """取静态层位图：命中缓存**返回同一个对象**，否则按当前尺寸重画一次。
+
+        缓存键含 DPI ⇒ 换屏 / 改缩放会自然失效（同时 ``changeEvent`` 也兜一层）；
+        尺寸变化由 ``resizeEvent`` 作废；数据 / 主题由各自的 ``set_*`` /
+        ``refresh_theme`` 作废。
+        """
+        if QPixmap is None or QPainter is None:
+            return None
+        key = self._static_cache_key()
+        cached = self._static_pixmap
+        if not self._static_dirty and cached is not None and self._static_key == key:
+            return cached
+        width, height, dpr = key
+        pixmap = QPixmap(max(1, int(round(width * dpr))), max(1, int(round(height * dpr))))
+        pixmap.setDevicePixelRatio(dpr)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        try:
+            painter.setRenderHints(
+                QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing)
+            self.paint_static(painter)
+        finally:
+            painter.end()
+        self._static_pixmap = pixmap
+        self._static_key = key
+        self._static_dirty = False
+        self._static_render_count += 1
+        return pixmap
+
     # ------------------------------------------------------------ 事件
     def mouseMoveEvent(self, event: Any) -> None:  # noqa: N802 - Qt 命名
+        """悬停：**只在悬停项变化时重绘**（2026-12-10 P1 修复）。
+
+        原来鼠标每移动一像素就 ``self.update()``，而 ``paintEvent`` 没有任何静态层缓存
+        ⇒ 整个图（网格 / 折线 / 面积 / 柱 / 端点标注 / X 轴标签）按事件率重画一遍。
+        现在同一项内移动只记位置（不重绘），跨越到另一项才重绘一次。
+        """
         position = event.position() if hasattr(event, "position") else None
         if position is None:
             return super().mouseMoveEvent(event)
         self._hover_pos = QPointF(position.x(), position.y())
-        self._hover_index = self.index_at_x(position.x())
-        self.update()
+        index = self.index_at_x(position.x())
+        if index != self._hover_index:
+            self._hover_index = index
+            self.update()
         super().mouseMoveEvent(event)
 
     def leaveEvent(self, event: Any) -> None:  # noqa: N802 - Qt 命名
@@ -356,24 +430,74 @@ class ChartWidget(QWidget):
         super().leaveEvent(event)
 
     def refresh_theme(self) -> None:
-        """主题切换后重绘（取色都在 paintEvent 里实时读 ``theme.color``）。"""
-        self.update()
+        """主题切换后重绘（静态层里的色值 / 字体都可能变 ⇒ 先作废缓存）。"""
+        self._invalidate_static()
+
+    def resizeEvent(self, event: Any) -> None:  # noqa: N802 - Qt 命名
+        """尺寸变化：静态层按像素尺寸缓存 ⇒ 尺寸真变了才作废。
+
+        注意：``QWidget.grab()`` / ``render()`` 也会给它自己发一次同尺寸的
+        ``resizeEvent``（Qt 内部实现），那边不能把缓存打掉，否则「同尺寸命中缓存」
+        就成了空话 —— 所以这里比的是**缓存键**，不是「有没有收到事件」。
+        """
+        super().resizeEvent(event)
+        cached_key = getattr(self, "_static_key", None)
+        if cached_key is not None and cached_key != self._static_cache_key():
+            self._invalidate_static(repaint=False)
+
+    def changeEvent(self, event: Any) -> None:  # noqa: N802 - Qt 命名
+        """字体 / 调色板 / 样式 / 设备像素比变化：静态层里的字形与色值都失效。"""
+        super().changeEvent(event)
+        if QEvent is None:
+            return
+        try:
+            kind = event.type()
+        except (AttributeError, RuntimeError):
+            return
+        for name in ("DevicePixelRatioChange", "FontChange", "PaletteChange",
+                     "StyleChange", "ApplicationFontChange", "ApplicationPaletteChange"):
+            if getattr(QEvent.Type, name, None) == kind:
+                self._invalidate_static(repaint=False)
+                return
 
     def paintEvent(self, event: Any) -> None:  # noqa: N802 - Qt 命名
+        """先贴静态层（缓存位图），再画悬停高亮层。
+
+        2026-12-10 收尾（ui-b P1-3）：原来每帧都把坐标轴 / 网格 / 标题 / 柱 / 折线
+        全部重画一遍；现在静态部分只在「数据 / 尺寸 / 主题 / DPI」变化时重画一次，
+        悬停移动只重画高亮层（``paint_hover``）。
+        """
         painter = QPainter(self)
         try:
             painter.setRenderHints(
                 QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing)
             if not self.has_data():
                 self.paint_empty(painter)
+                return
+            pixmap = self._ensure_static_pixmap()
+            if pixmap is None:          # 无 Qt 位图环境（静态检查）⇒ 退回全量绘制
+                self.paint_static(painter)
             else:
-                self.paint_chart(painter)
+                painter.drawPixmap(self.rect(), pixmap)
+            self.paint_hover(painter)
         finally:
             painter.end()
 
     # ------------------------------------------------------------ 绘制公益方法
+    def paint_static(self, painter: Any) -> None:
+        """静态层（不随 hover 变化的部分）：默认 = 整幅 ``paint_chart``。
+
+        子类把「悬停高亮」从 ``paint_chart`` 拆进 ``paint_hover`` 之后，这里就只剩
+        坐标轴 / 网格 / 标题 / 柱 / 折线 / 标注 —— 可以安全缓存成位图。
+        """
+        self.paint_chart(painter)
+
+    def paint_hover(self, painter: Any) -> None:
+        """悬停高亮层（竖线 / 高亮点 / 提示框）：默认什么都不画。"""
+        return None
+
     def paint_chart(self, painter: Any) -> None:
-        """怎么画（子类必实现）。"""
+        """怎么画**静态内容**（子类必实现；悬停部分放进 ``paint_hover``）。"""
         return None
 
     def paint_empty(self, painter: Any) -> None:
@@ -546,7 +670,7 @@ class TrendChart(ChartWidget):
         self._axis_b = nice_scale(peak_b) if peak_b > 0 else (4.0, 1.0, 4)
         if self._hover_index is not None and not self._index_valid(self._hover_index):
             self._hover_index = None
-        self.update()
+        self._invalidate_static()
 
     def months(self) -> list:
         return list(self._months)
@@ -765,8 +889,13 @@ class TrendChart(ChartWidget):
         self.paint_caption(painter, strip_caption, STRIP_CAPTION)
         self._paint_strip(painter, strip_bars)
         self._paint_x_labels(painter, rect_strip)
-        if self._hover_index is not None:
-            self._paint_hover(painter, rect_a, rect_b)
+
+    def paint_hover(self, painter: Any) -> None:
+        """悬停高亮层（跨面板竖线 + 高亮点 + 提示框）。"""
+        if self._hover_index is None:
+            return
+        rect_a, rect_b, _rect_strip = self.layout_rects()
+        self._paint_hover(painter, rect_a, rect_b)
 
     def _paint_gap_bands(self, painter: Any, rects: list) -> None:
         """空档带：连续无录像的月份画一条极浅的竖带（不补零、不连线）。"""
@@ -1229,7 +1358,7 @@ class HistogramChart(ChartWidget):
         self._axis = axis_scale(peak)
         if self._hover_index is not None and not self._index_valid(self._hover_index):
             self._hover_index = None
-        self.update()
+        self._invalidate_static()
 
     def bins(self) -> list:
         return list(self._bins)
@@ -1353,11 +1482,16 @@ class HistogramChart(ChartWidget):
         self._paint_markers(painter, rect)
         self._paint_bar_labels(painter, rect)
         self._paint_x_labels(painter, rect)
-        if self._hover_index is not None:
-            bar = self.bar_rect(self._hover_index)
-            self.paint_vertical_marker(painter, bar.center().x(), [rect])
-            anchor = self._hover_pos or QPointF(bar.center().x(), rect.top() + 24.0)
-            self.paint_tooltip(painter, anchor, self.hover_lines(self._hover_index), rect)
+
+    def paint_hover(self, painter: Any) -> None:
+        """悬停高亮层：竖线 + 提示框。"""
+        if self._hover_index is None:
+            return
+        rect = self.plot_rect()
+        bar = self.bar_rect(self._hover_index)
+        self.paint_vertical_marker(painter, bar.center().x(), [rect])
+        anchor = self._hover_pos or QPointF(bar.center().x(), rect.top() + 24.0)
+        self.paint_tooltip(painter, anchor, self.hover_lines(self._hover_index), rect)
 
     def _paint_markers(self, painter: Any, rect: Any) -> None:
         """均值 / 中位数两条竖线（错开标注，避免叠字）。"""
@@ -1482,11 +1616,28 @@ class HBarChart(ChartWidget):
         self._rows: list = []
         self._axis: tuple = (4.0, 1.0, 4)
         self._unit = "%"
+        # 尺寸测量缓存（2026-12-10 P1 修复）：``value_text_width`` 会 new 一个
+        # ``QFontMetrics`` 并对**所有行**做 ``horizontalAdvance``，而 ``bars_rect`` 每帧
+        # 会被每行调两次 ⇒ 原来是 O(N²) 文本测量/帧。这里缓存实测值 + 条形区几何，
+        # 数据 / 单位 / 字体 / 主题变化时作废。
+        self._value_text_w: Any = None
+        self._bars_cache: Any = None
+
+    def _invalidate_geometry(self) -> None:
+        """清尺寸缓存（``set_rows`` / ``set_unit`` / 主题切换后调用）。"""
+        self._value_text_w = None
+        self._bars_cache = None
+
+    def refresh_theme(self) -> None:
+        """主题切换：字体 / 颜色可能变，尺寸缓存一并作废再重绘。"""
+        self._invalidate_geometry()
+        super().refresh_theme()
 
     def set_unit(self, unit: str) -> None:
         """底部刻度的单位（车型图 = ``%``，我的视角 = ``局``）；只影响刻度文案。"""
         self._unit = str(unit or "")
-        self.update()
+        self._invalidate_geometry()
+        self._invalidate_static()
 
     def unit(self) -> str:
         return self._unit
@@ -1498,7 +1649,8 @@ class HBarChart(ChartWidget):
         self._axis = nice_scale(peak) if peak > 0 else (4.0, 1.0, 4)
         if self._hover_index is not None and not self._index_valid(self._hover_index):
             self._hover_index = None
-        self.update()
+        self._invalidate_geometry()
+        self._invalidate_static()
 
     def rows(self) -> list:
         return list(self._rows)
@@ -1530,12 +1682,21 @@ class HBarChart(ChartWidget):
         return str(state.get("value_text") or fmt_num(state.get("value"), 2))
 
     def value_text_width(self) -> float:
-        """数值列实际需要多宽：按**当前所有行**里最长的条尾文案实测（不截断）。"""
+        """数值列实际需要多宽：按**当前所有行**里最长的条尾文案实测（不截断）。
+
+        2026-12-10（P1 修复）：结果缓存到 ``_value_text_w``。``bars_rect()`` 每帧会被
+        每行调两次（``row_rect`` / ``bar_rect``），而本方法是 O(行数) 次文本测量 +
+        每次新建 ``QFontMetrics`` ⇒ 原来每帧约 4N² 次测量；现在每份数据只量一遍。
+        """
+        cached = self._value_text_w
+        if cached is not None:
+            return float(cached)
         metrics = QFontMetrics(self.font_of(AXIS_FONT_PT, bold=True))
         widest = 0.0
         for index in range(len(self._rows)):
             widest = max(widest, float(metrics.horizontalAdvance(self.value_text(index))))
-        return widest + HBAR_VALUE_PAD
+        self._value_text_w = widest + HBAR_VALUE_PAD
+        return float(self._value_text_w)
 
     def value_width(self) -> float:
         """数值列宽度：够放下最长标签就给它，最多占 ``HBAR_VALUE_MAX_RATIO``。
@@ -1556,13 +1717,23 @@ class HBarChart(ChartWidget):
         return max(100.0, min(HBAR_LABEL_MAX, width * 0.26, upper))
 
     def bars_rect(self) -> QRectF:
-        """条形区（扣除左标签列、右侧数值列、顶部图例行）。"""
+        """条形区（扣除左标签列、右侧数值列、顶部图例行）。
+
+        2026-12-10（P1 修复）：按 ``(宽, 高)`` 缓存几何 —— ``row_rect`` / ``bar_rect``
+        每行各调一次，原来每帧都重算（并顺带重算 ``label_width`` / ``value_width``）。
+        """
+        key = (int(self.width()), int(self.height()))
+        cached = self._bars_cache
+        if cached is not None and cached[0] == key:
+            return QRectF(cached[1])
         width = max(0.0, float(self.width()))
         left = self.label_width()
         right = width - self.value_width()
         top = PLOT_TOP
         height = max(1.0, float(self.height()) - PLOT_TOP - PLOT_BOTTOM + 8.0)
-        return QRectF(left, top, max(1.0, right - left), height)
+        rect = QRectF(left, top, max(1.0, right - left), height)
+        self._bars_cache = (key, QRectF(rect))
+        return rect
 
     def row_height(self) -> float:
         """单行占用高度（行高 + 行距）；行数少时按可用高度均分（不超过 34）。"""
@@ -1616,12 +1787,15 @@ class HBarChart(ChartWidget):
         return max(0, min(count - 1, index))
 
     def mouseMoveEvent(self, event: Any) -> None:  # noqa: N802 - Qt 命名
+        """按行悬停：**行号变了才重绘**（同一行内移动只更新位置，见基座注释）。"""
         position = event.position() if hasattr(event, "position") else None
         if position is None:
             return super().mouseMoveEvent(event)
         self._hover_pos = QPointF(position.x(), position.y())
-        self._hover_index = self.index_at_pos(position)
-        self.update()
+        index = self.index_at_pos(position)
+        if index != self._hover_index:
+            self._hover_index = index
+            self.update()
         super().mouseMoveEvent(event)
 
     def hover_lines(self, index: int) -> list:
@@ -1671,16 +1845,20 @@ class HBarChart(ChartWidget):
                        max(1.0, self.value_width() - HBAR_VALUE_PAD / 2.0 - 4.0), row.height()),
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, value_text)
             self._paint_marker(painter, state, row)
-        if self._hover_index is not None and 0 <= self._hover_index < len(self._rows):
-            row = self.row_rect(self._hover_index)
-            highlight = QPen(theme_color("accent", "#2563eb", alpha=90))
-            highlight.setWidthF(1.0)
-            highlight.setStyle(Qt.PenStyle.DashLine)
-            painter.setPen(highlight)
-            painter.drawLine(QPointF(2.0, row.center().y()), QPointF(float(self.width()) - 2.0,
-                                                                    row.center().y()))
-            anchor = self._hover_pos or QPointF(bars.center().x(), row.top())
-            self.paint_tooltip(painter, anchor, self.hover_lines(self._hover_index), self.rect())
+
+    def paint_hover(self, painter: Any) -> None:
+        """悬停高亮层：整行虚线 + 提示框。"""
+        if self._hover_index is None or not (0 <= self._hover_index < len(self._rows)):
+            return
+        row = self.row_rect(self._hover_index)
+        highlight = QPen(theme_color("accent", "#2563eb", alpha=90))
+        highlight.setWidthF(1.0)
+        highlight.setStyle(Qt.PenStyle.DashLine)
+        painter.setPen(highlight)
+        painter.drawLine(QPointF(2.0, row.center().y()),
+                         QPointF(float(self.width()) - 2.0, row.center().y()))
+        anchor = self._hover_pos or QPointF(self.bars_rect().center().x(), row.top())
+        self.paint_tooltip(painter, anchor, self.hover_lines(self._hover_index), self.rect())
 
     def _paint_axis(self, painter: Any, bars: Any) -> None:
         """底部刻度（0 到轴上限），只画底轴 + 3 个刻度，不画竖网格。"""
@@ -1774,7 +1952,7 @@ class LogBarChart(ChartWidget):
         self._axis_top = self._axis_ceiling(peak)
         if self._hover_index is not None and not self._index_valid(self._hover_index):
             self._hover_index = None
-        self.update()
+        self._invalidate_static()
 
     def bars(self) -> list:
         return list(self._bars)
@@ -1899,11 +2077,16 @@ class LogBarChart(ChartWidget):
         painter.setBrush(Qt.BrushStyle.NoBrush)
         self._paint_bar_labels(painter, rect)
         self._paint_x_labels(painter, rect)
-        if self._hover_index is not None:
-            bar = self.bar_rect(self._hover_index)
-            self.paint_vertical_marker(painter, bar.center().x(), [rect])
-            anchor = self._hover_pos or QPointF(bar.center().x(), max(rect.top(), bar.top() - 8.0))
-            self.paint_tooltip(painter, anchor, self.hover_lines(self._hover_index), rect)
+
+    def paint_hover(self, painter: Any) -> None:
+        """悬停高亮层：竖线 + 提示框。"""
+        if self._hover_index is None:
+            return
+        rect = self.plot_rect()
+        bar = self.bar_rect(self._hover_index)
+        self.paint_vertical_marker(painter, bar.center().x(), [rect])
+        anchor = self._hover_pos or QPointF(bar.center().x(), max(rect.top(), bar.top() - 8.0))
+        self.paint_tooltip(painter, anchor, self.hover_lines(self._hover_index), rect)
 
     def _paint_grid(self, painter: Any, rect: Any) -> None:
         """每个十的幂一条水平网格 + 左侧刻度（对数轴必须标出来，别让人误读成线性）。"""
@@ -2017,7 +2200,7 @@ class Stacked100Chart(ChartWidget):
         self._rows = [dict(item) for item in (rows or []) if isinstance(item, dict)]
         if self._hover_index is not None and not self._index_valid(self._hover_index):
             self._hover_index = None
-        self.update()
+        self._invalidate_static()
 
     def rows(self) -> list:
         return list(self._rows)
@@ -2094,12 +2277,15 @@ class Stacked100Chart(ChartWidget):
         return self.index_at_pos(self._hover_pos)
 
     def mouseMoveEvent(self, event: Any) -> None:  # noqa: N802 - Qt 命名
+        """按行悬停：**行号变了才重绘**（同一行内移动只更新位置，见基座注释）。"""
         position = event.position() if hasattr(event, "position") else None
         if position is None:
             return super().mouseMoveEvent(event)
         self._hover_pos = QPointF(position.x(), position.y())
-        self._hover_index = self.index_at_pos(position)
-        self.update()
+        index = self.index_at_pos(position)
+        if index != self._hover_index:
+            self._hover_index = index
+            self.update()
         super().mouseMoveEvent(event)
 
     def hover_lines(self, index: int) -> list:
@@ -2149,15 +2335,20 @@ class Stacked100Chart(ChartWidget):
                 QRectF(bars.right() + 8.0, row.top(), STACK_TOTAL_WIDTH - 8.0, row.height()),
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                 "n=%s" % fmt_count(state.get("n")))
-        if self._hover_index is not None and 0 <= self._hover_index < len(self._rows):
-            row = self.row_rect(self._hover_index)
-            highlight = QPen(theme_color("accent", "#2563eb", alpha=90))
-            highlight.setWidthF(1.0)
-            highlight.setStyle(Qt.PenStyle.DashLine)
-            painter.setPen(highlight)
-            painter.drawRect(QRectF(bars.left(), row.top(), bars.width(), row.height()))
-            anchor = self._hover_pos or QPointF(bars.left(), row.top())
-            self.paint_tooltip(painter, anchor, self.hover_lines(self._hover_index), self.rect())
+
+    def paint_hover(self, painter: Any) -> None:
+        """悬停高亮层：整行虚线框 + 提示框。"""
+        if self._hover_index is None or not (0 <= self._hover_index < len(self._rows)):
+            return
+        bars = self.bars_rect()
+        row = self.row_rect(self._hover_index)
+        highlight = QPen(theme_color("accent", "#2563eb", alpha=90))
+        highlight.setWidthF(1.0)
+        highlight.setStyle(Qt.PenStyle.DashLine)
+        painter.setPen(highlight)
+        painter.drawRect(QRectF(bars.left(), row.top(), bars.width(), row.height()))
+        anchor = self._hover_pos or QPointF(bars.left(), row.top())
+        self.paint_tooltip(painter, anchor, self.hover_lines(self._hover_index), self.rect())
 
     def _paint_legend(self, painter: Any, bars: Any) -> None:
         """顶部三色小标签（脚本 / 插件 / 其他违规），色块顺序与堆叠顺序一致。"""
@@ -2222,7 +2413,7 @@ class AreaChart(ChartWidget):
         self._axis = nice_scale(total) if total > 0 else (4.0, 1.0, 4)
         if self._hover_index is not None and not self._index_valid(self._hover_index):
             self._hover_index = None
-        self.update()
+        self._invalidate_static()
 
     def batches(self) -> list:
         return list(self._batches)
@@ -2344,12 +2535,17 @@ class AreaChart(ChartWidget):
         painter.drawPath(path)
         self._paint_x_labels(painter, rect)
         self._paint_annotations(painter, rect)
-        if self._hover_index is not None and 0 <= self._hover_index < len(self._batches):
-            x, y = self.point_at(self._hover_index)
-            self.paint_vertical_marker(painter, x, [rect])
-            self.paint_dot(painter, x, y, theme_color("accent", "#2563eb"), radius=4.0)
-            anchor = self._hover_pos or QPointF(x, y)
-            self.paint_tooltip(painter, anchor, self.hover_lines(self._hover_index), rect)
+
+    def paint_hover(self, painter: Any) -> None:
+        """悬停高亮层：竖线 + 高亮点 + 提示框。"""
+        if self._hover_index is None or not (0 <= self._hover_index < len(self._batches)):
+            return
+        rect = self.plot_rect()
+        x, y = self.point_at(self._hover_index)
+        self.paint_vertical_marker(painter, x, [rect])
+        self.paint_dot(painter, x, y, theme_color("accent", "#2563eb"), radius=4.0)
+        anchor = self._hover_pos or QPointF(x, y)
+        self.paint_tooltip(painter, anchor, self.hover_lines(self._hover_index), rect)
 
     def _paint_x_labels(self, painter: Any, rect: Any) -> None:
         """X 轴用真实日期：首、中、尾三个标签（月份粒度按跨度选）。"""

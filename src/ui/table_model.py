@@ -60,6 +60,20 @@ except ImportError:  # 便于无 PySide6 环境下静态检查
     QColor = QFont = None  # type: ignore[assignment]
     Qt = None  # type: ignore[assignment]
 
+# Qt 角色常量（P1 修复 2026-12-10）：``data()`` 是视图最热路径（每帧 × 每格调一次），
+# 原实现每次调用都在里面用三元表达式重新解析 6 个角色常量 —— 纯重复劳动。
+# 这里一次性解析到模块级；无 PySide6 时给官方数值兜底（与旧代码的三元兜底一致）。
+if Qt is not None:
+    _ROLE_DISPLAY = Qt.ItemDataRole.DisplayRole
+    _ROLE_TOOLTIP = Qt.ItemDataRole.ToolTipRole
+    _ROLE_BACKGROUND = Qt.ItemDataRole.BackgroundRole
+    _ROLE_FOREGROUND = Qt.ItemDataRole.ForegroundRole
+    _ROLE_FONT = Qt.ItemDataRole.FontRole
+    _ROLE_ALIGNMENT = Qt.ItemDataRole.TextAlignmentRole
+else:  # pragma: no cover - 仅无 Qt 的静态检查环境
+    _ROLE_DISPLAY, _ROLE_TOOLTIP, _ROLE_BACKGROUND = 0, 3, 9
+    _ROLE_FOREGROUND, _ROLE_FONT, _ROLE_ALIGNMENT = 10, 11, 7
+
 try:
     from .. import models
     from . import theme
@@ -231,19 +245,42 @@ def _stat_value(stats: Any, name: str) -> Any:
     return getattr(stats, name, None)
 
 
+# ``src.game_names`` 模块级缓存（P1 修复）：``_GAME_NAMES_UNSET`` = 还没解析过；
+# 解析结果（含失败的 ``None``）都缓存，避免每格都 try-import。
+_GAME_NAMES_UNSET = object()
+_GAME_NAMES_MODULE: Any = _GAME_NAMES_UNSET
+
+
 def _game_names_module() -> Any:
-    """惰性导入 ``src.game_names``（由 coder-names 交付）；缺失返回 None，不抛异常。"""
+    """惰性导入 ``src.game_names``（由 coder-names 交付）；缺失返回 None，不抛异常。
+
+    2026-12-10（P1 修复）：「车型」列在盒子战绩缺失时**每个可见格**都会走到这里，
+    原来每次都 ``try: from .. import game_names`` 两遍（走导入机制）；现在首次解析后
+    缓存到模块级（失败也缓存 ``None``，不反复付导入 / 异常开销）。
+    """
+    global _GAME_NAMES_MODULE
+    if _GAME_NAMES_MODULE is not _GAME_NAMES_UNSET:
+        return _GAME_NAMES_MODULE
+    module: Any = None
     try:
         from .. import game_names  # type: ignore[attr-defined]
 
-        return game_names
+        module = game_names
     except Exception:  # noqa: BLE001 - 模块未交付 / 导入失败时优雅降级
         try:
-            from src import game_names  # type: ignore[attr-defined]
+            from src import game_names  # type: ignore[attr-defined,no-redef]
 
-            return game_names
+            module = game_names
         except Exception:  # noqa: BLE001
-            return None
+            module = None
+    _GAME_NAMES_MODULE = module
+    return module
+
+
+def _reset_game_names_cache() -> None:
+    """清空 :func:`_game_names_module` 的缓存（测试用；运行期补装模块后也可调）。"""
+    global _GAME_NAMES_MODULE
+    _GAME_NAMES_MODULE = _GAME_NAMES_UNSET
 
 
 def _game_vehicle_name(tank_code: Any) -> Optional[str]:
@@ -452,6 +489,14 @@ class PlayerTableModel(QAbstractTableModel):
         self._recorder_team: Optional[int] = None
         self._recorder_dbid: Any = None
         self._recorder_name: Any = None
+        # 展示值缓存（P1 修复 2026-12-10）：``data()`` 每帧 × 每格调用，原来每个可见格
+        # 都重算格式化 / 车名映射 / 匹配说明。这里按 ``id(player)`` 缓存「玩家 → 列 →
+        # 展示串」，数据或过滤变化时整体作废（``_rebuild`` / ``set_stats``）。
+        self._display_cache: dict = {}
+        # 颜色 / 加粗字体缓存（同一批 P1 修复）：原来每个可见格都 new 一个 QColor / QFont。
+        # 主题切换（``refresh_theme``）时清空。
+        self._color_cache: dict = {}
+        self._bold_font: Any = None
 
     # ------------------------------------------------------------ Qt 接口
     def rowCount(self, parent: Any = None) -> int:  # noqa: N802 - Qt 命名
@@ -465,7 +510,7 @@ class PlayerTableModel(QAbstractTableModel):
         return len(COLUMNS)
 
     def headerData(self, section: int, orientation: Any, role: int = 0) -> Any:  # noqa: N802
-        if role != (Qt.ItemDataRole.DisplayRole if Qt is not None else 0):
+        if role != _ROLE_DISPLAY:
             return None
         if orientation == (Qt.Orientation.Horizontal if Qt is not None else 1):
             if 0 <= section < len(COLUMNS):
@@ -481,58 +526,37 @@ class PlayerTableModel(QAbstractTableModel):
         if not (0 <= row < len(self._entries) and 0 <= column < len(COLUMNS)):
             return None
         entry = self._entries[row]
-        display_role = Qt.ItemDataRole.DisplayRole if Qt is not None else 0
-        tooltip_role = Qt.ItemDataRole.ToolTipRole if Qt is not None else 3
-        background_role = Qt.ItemDataRole.BackgroundRole if Qt is not None else 9
-        foreground_role = Qt.ItemDataRole.ForegroundRole if Qt is not None else 10
-        font_role = Qt.ItemDataRole.FontRole if Qt is not None else 11
-        alignment_role = Qt.ItemDataRole.TextAlignmentRole if Qt is not None else 7
-
-        if role == tooltip_role:
+        if role == _ROLE_TOOLTIP:
             # 第二轮用户反馈：查询结果区域（含所有列）一律不提供鼠标悬停提示。
             return ""
         if entry[0] == "group":
-            return self._group_data(entry, column, role,
-                                    display_role, background_role, foreground_role,
-                                    font_role, alignment_role)
+            return self._group_data(entry, column, role)
         player = entry[1]
         key = COLUMNS[column]["key"]
-        if role == display_role:
+        if role == _ROLE_DISPLAY:
             return self._display_value(player, key)
-        if role == background_role:
+        if role == _ROLE_BACKGROUND:
             return self._background(player)
-        if role == foreground_role:
+        if role == _ROLE_FOREGROUND:
             return self._foreground(player, key)
-        if role == font_role:
+        if role == _ROLE_FONT:
             return self._font(player, key)
-        if role == alignment_role:
+        if role == _ROLE_ALIGNMENT:
             return self._alignment(column)
         return None
 
-    def _group_data(self, entry: tuple, column: int, role: int,
-                    display_role: int, background_role: int, foreground_role: int,
-                    font_role: int, alignment_role: int) -> Any:
+    def _group_data(self, entry: tuple, column: int, role: int) -> Any:
         """组头行：第 0 列显示组名（视图跨列合并），整行浅底 + 加粗（颜色随主题）。"""
         kind = entry[1]
-        if role == display_role:
+        if role == _ROLE_DISPLAY:
             return entry[2] if column == 0 else ""
-        if role == background_role:
-            if QColor is None:
-                return None
-            return QColor(theme.color("group_green_bg") if kind == GROUP_GREEN
-                          else theme.color("group_red_bg"))
-        if role == foreground_role:
-            if QColor is None:
-                return None
-            return QColor(theme.color("group_green_text") if kind == GROUP_GREEN
-                          else theme.color("group_red_text"))
-        if role == font_role:
-            if QFont is None:
-                return None
-            font = QFont()
-            font.setBold(True)
-            return font
-        if role == alignment_role:
+        if role == _ROLE_BACKGROUND:
+            return self._color("group_green_bg" if kind == GROUP_GREEN else "group_red_bg")
+        if role == _ROLE_FOREGROUND:
+            return self._color("group_green_text" if kind == GROUP_GREEN else "group_red_text")
+        if role == _ROLE_FONT:
+            return self._bold()
+        if role == _ROLE_ALIGNMENT:
             if Qt is None:
                 return None
             return Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
@@ -580,6 +604,7 @@ class PlayerTableModel(QAbstractTableModel):
         self._stats_map = dict(stats_map or {})
         self._stats_message = message
         self._box_notes = self._build_box_notes(box_matches)
+        self._display_cache.clear()      # 战绩 / 说明变了：展示值缓存作废
         if not self._entries:
             return
         if not self._user_sorted:
@@ -762,8 +787,28 @@ class PlayerTableModel(QAbstractTableModel):
 
     # ------------------------------------------------------------ 内部实现
     def _rebuild(self) -> None:
-        """按筛选条件、红绿分组与组内排序规则重建可见行。"""
-        self.beginResetModel()
+        """按筛选条件、红绿分组与组内排序规则重建可见行。
+
+        2026-12-10（P1 修复）：**纯重排**（行集合与组头都不变，只是组内顺序变 —— 表头
+        排序 / ``reset_sort`` / 战绩到达后的默认排序）不再走 ``beginResetModel``，
+        改用 ``layoutAboutToBeChanged`` + ``changePersistentIndexList`` +
+        ``layoutChanged`` 保住 ``currentIndex`` / 选中行 / 滚动锚点。
+        原来整表 reset 会让 ``currentRowChanged`` 带一个非法 index ⇒ 明细联动
+        （``detail_link``）把右侧面板清空，「点一下表头 → 右边明细没了」。
+        行集合真的变了（``set_rows`` / 勾筛选）才 reset —— 那时组头位置也可能变，
+        必须让 ``main_window`` 的 ``modelReset → apply_group_spans`` 重挂跨列合并。
+        """
+        self._display_cache.clear()
+        entries = self._compute_entries()
+        if self._can_reorder_in_place(entries):
+            self._apply_layout(entries)
+        else:
+            self.beginResetModel()
+            self._entries = entries
+            self.endResetModel()
+
+    def _compute_entries(self) -> list:
+        """按当前筛选 / 分组 / 排序算出可见行（不发任何模型信号）。"""
         players = list(self._all_rows)
         filters = self._filters
         if filters["id_only"]:
@@ -787,8 +832,47 @@ class PlayerTableModel(QAbstractTableModel):
             group_players.sort(key=comparator)
             entries.append(("group", kind, "%s（%d 人）" % (GROUP_LABELS[kind], len(group_players))))
             entries.extend(("player", player) for player in group_players)
+        return entries
+
+    def _can_reorder_in_place(self, entries: list) -> bool:
+        """新 entries 是否只是「同一批行的重排」（行集合 / 组头序列完全不变）。"""
+        old = self._entries
+        if not old or len(old) != len(entries):
+            return False
+        for before, after in zip(old, entries):
+            if before[0] != after[0]:
+                return False
+            if before[0] == "group" and (before[1] != after[1] or before[2] != after[2]):
+                return False
+        old_players = {id(entry[1]) for entry in old if entry[0] == "player"}
+        new_players = {id(entry[1]) for entry in entries if entry[0] == "player"}
+        return old_players == new_players
+
+    def _apply_layout(self, entries: list) -> None:
+        """纯重排：保留每行对应的玩家，把持久索引搬到新行号（选中 / 当前行不丢）。"""
+        old_entries = self._entries
+        persistent = list(self.persistentIndexList())
+        keys = [self._row_key(old_entries, index.row()) for index in persistent]
+        self.layoutAboutToBeChanged.emit()
         self._entries = entries
-        self.endResetModel()
+        row_of = {self._row_key(entries, row): row for row in range(len(entries))}
+        moved = []
+        for index, key in zip(persistent, keys):
+            row = row_of.get(key) if key is not None else None
+            moved.append(self.index(row, index.column()) if row is not None
+                         else self.index(-1, -1))
+        self.changePersistentIndexList(persistent, moved)
+        self.layoutChanged.emit()
+
+    @staticmethod
+    def _row_key(entries: list, row: int) -> Optional[tuple]:
+        """行标识：组头 = (kind)，玩家 = 玩家对象 id（纯重排前后不变）。"""
+        if not (0 <= row < len(entries)):
+            return None
+        entry = entries[row]
+        if entry[0] == "group":
+            return ("group", entry[1])
+        return ("player", id(entry[1]))
 
     def _split_groups(self, players: list) -> list:
         """按绿方（录像者队）在上、红方在下拆分玩家；无队伍信息时全部归绿方。"""
@@ -817,11 +901,49 @@ class PlayerTableModel(QAbstractTableModel):
         """主题切换后刷新颜色（黄/红/本人蓝/组头色均走 theme 动态取值）。
 
         视图不会自动感知 ``theme.color(...)`` 的变化，因此切主题后由主窗口调用
-        本方法 emit 一次 ``dataChanged``，让所有行按新调色板重绘。
+        本方法清掉取色 / 字体缓存并 emit 一次 ``dataChanged``，让所有行按新调色板重绘。
         """
+        self._clear_style_cache()
         self._emit_data_changed()
 
+    def _clear_style_cache(self) -> None:
+        """清空按语义名缓存的 QColor / 加粗 QFont（主题切换后必须重建）。"""
+        self._color_cache.clear()
+        self._bold_font = None
+
+    def _color(self, name: str) -> Any:
+        """按语义名取 QColor（**复用同一实例**；``data()`` 每帧每格都要返回它）。"""
+        if QColor is None:
+            return None
+        cached = self._color_cache.get(name)
+        if cached is None:
+            cached = QColor(theme.color(name))
+            self._color_cache[name] = cached
+        return cached
+
+    def _bold(self) -> Any:
+        """加粗字体（**复用同一实例**，不再每格 ``QFont()``）。"""
+        if QFont is None:
+            return None
+        if self._bold_font is None:
+            font = QFont()
+            font.setBold(True)
+            self._bold_font = font
+        return self._bold_font
+
     def _display_value(self, player: models.MatchedPlayer, key: str) -> str:
+        """某玩家某列的展示串（按玩家缓存：格式化 / 车名 / 匹配说明只算一次）。"""
+        cache = self._display_cache.get(id(player))
+        if cache is None:
+            cache = {}
+            self._display_cache[id(player)] = cache
+        if key in cache:
+            return cache[key]
+        value = self._compute_display_value(player, key)
+        cache[key] = value
+        return value
+
+    def _compute_display_value(self, player: models.MatchedPlayer, key: str) -> str:
         if key == "nickname":
             return player.nickname or "—"
         if key == "dbid":
@@ -855,42 +977,31 @@ class PlayerTableModel(QAbstractTableModel):
         return "—"
 
     def _background(self, player: models.MatchedPlayer) -> Any:
-        if QColor is None:
-            return None
         # 封禁黄 / 红标底色优先级最高（本人行高亮不得盖掉封禁标色）。
         if player.level == models.LEVEL_RED:
-            return QColor(theme.color("red_bg"))
+            return self._color("red_bg")
         if player.level == models.LEVEL_YELLOW:
-            return QColor(theme.color("yellow_bg"))
+            return self._color("yellow_bg")
         # 本人（录像者）行：浅蓝（深色主题自动换成深色系蓝），非封禁行才显示。
         if self.is_recorder(player):
-            return QColor(theme.color("recorder_bg"))
+            return self._color("recorder_bg")
         return None
 
     def _foreground(self, player: models.MatchedPlayer, key: str) -> Any:
-        if QColor is None:
-            return None
         if not player.is_hit:
             return None
         if key in ("ban_count", "match_type"):
-            return QColor(theme.color("red_text")) if player.level == models.LEVEL_RED \
-                else QColor(theme.color("yellow_text"))
+            return self._color("red_text" if player.level == models.LEVEL_RED else "yellow_text")
         return None
 
     def _font(self, player: models.MatchedPlayer, key: str) -> Any:
-        if QFont is None:
-            return None
         # 本人行昵称加粗（与封禁命中的加粗逻辑并存）。
         if key == "nickname" and self.is_recorder(player):
-            font = QFont()
-            font.setBold(True)
-            return font
+            return self._bold()
         if not player.is_hit:
             return None
         if key in ("ban_count", "match_type"):
-            font = QFont()
-            font.setBold(True)
-            return font
+            return self._bold()
         return None
 
     def _alignment(self, column: int) -> Any:
